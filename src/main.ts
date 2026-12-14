@@ -1,15 +1,18 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { createShipConfig } from './config/ships';
+import { getMapConfig } from './config/maps';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG, loadBattleConfig } from './config/battleConfig';
 import { OceanEnvironment } from './scene/OceanEnvironment';
+import { IslandTerrainManager } from './scene/IslandTerrain';
 import { Battleship } from './simulation/Battleship';
 import { FleetCommander } from './simulation/FleetCommander';
 import { AirWingManager } from './simulation/AirWing';
+import { AmphibiousManager } from './simulation/AmphibiousSystem';
 import { Projectile, setBallisticGravity, stepProjectile } from './simulation/Ballistics';
 import { EffectsManager } from './effects/EffectsManager';
 import { BattleHUD } from './ui/BattleHUD';
-import { BattleLogEntry, CameraMode, FleetRosterConfig, FleetSide } from './types';
+import { BattleLogEntry, CameraMode, FleetRosterConfig, FleetSide, MapId } from './types';
 
 class NavalBattleSimulation {
   private renderer: THREE.WebGLRenderer;
@@ -17,11 +20,14 @@ class NavalBattleSimulation {
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls;
   private ocean: OceanEnvironment;
+  private terrain: IslandTerrainManager;
   private effects: EffectsManager;
   private airWing: AirWingManager;
+  private amphibious: AmphibiousManager;
   private hud: BattleHUD;
 
   private battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG;
+  private currentMapId: MapId = 'open_ocean';
   private currentRoster: FleetRosterConfig = {
     teamA: ['bismarck', 'prinz_eugen'],
     teamB: ['hood', 'fletcher'],
@@ -101,8 +107,10 @@ class NavalBattleSimulation {
     });
 
     this.ocean = new OceanEnvironment(this.scene);
+    this.terrain = new IslandTerrainManager(this.scene);
     this.effects = new EffectsManager(this.scene);
     this.airWing = new AirWingManager(this.scene, this.effects);
+    this.amphibious = new AmphibiousManager(this.scene, this.terrain, this.effects);
 
     this.hud = new BattleHUD(hudRoot, {
       onCameraModeChange: (mode) => {
@@ -137,10 +145,15 @@ class NavalBattleSimulation {
         this.inSetupScreen = true;
         this.paused = true;
         this.hud.setPaused(true);
-        this.hud.showFleetSetupModal(this.currentRoster, this.battleConfig.simulation.maxShipsPerFleet);
+        this.hud.showFleetSetupModal(
+          this.currentRoster,
+          this.battleConfig.simulation.maxShipsPerFleet,
+          this.currentMapId
+        );
       },
-      onStartWithRoster: (roster) => {
+      onStartWithRoster: (roster, mapId) => {
         this.currentRoster = roster;
+        this.currentMapId = mapId;
         this.inSetupScreen = false;
         this.startNewBattle();
       },
@@ -224,6 +237,10 @@ class NavalBattleSimulation {
     this.logs.length = 0;
     this.hud.hideModal();
 
+    const mapCfg = getMapConfig(this.currentMapId);
+    this.terrain.loadMap(mapCfg);
+    this.amphibious.loadMap(mapCfg);
+
     this.battleTime = 0;
     this.continueUntilSunkMode = false;
     this.missionKillModalShown = false;
@@ -235,17 +252,35 @@ class NavalBattleSimulation {
     this.paused = openSetupOverlay;
     this.hud.setPaused(this.paused);
 
-    // Randomized battle axis & start distance
+    // Randomized battle axis on Open Ocean; structured offshore amphibious approach on Island Maps!
     const minD = this.battleConfig.simulation.startDistanceMin;
     const maxD = Math.max(minD + 50, this.battleConfig.simulation.startDistanceMax);
-    const startDist = minD + Math.random() * (maxD - minD);
-    const axisAngle = Math.random() * Math.PI * 2;
+    const startDist = mapCfg.isAmphibious ? 2200 : minD + Math.random() * (maxD - minD);
+    const axisAngle = mapCfg.isAmphibious ? 0 : Math.random() * Math.PI * 2;
     const dirX = Math.cos(axisAngle);
     const dirZ = Math.sin(axisAngle);
     const perpX = -dirZ;
     const perpZ = dirX;
     const halfD = startDist * 0.5;
     const sideSign = Math.random() < 0.5 ? 1 : -1;
+    const islandObs = this.terrain.getIslandObstacles();
+
+    const pushOutOfIslands = (x: number, z: number): [number, number] => {
+      let cx = x;
+      let cz = z;
+      for (const isl of islandObs) {
+        const dx = cx - isl.x;
+        const dz = cz - isl.z;
+        const d = Math.hypot(dx, dz);
+        const safe = isl.radius + 320;
+        if (d < safe) {
+          const ang = d > 1 ? Math.atan2(dz, dx) : Math.PI;
+          cx = isl.x + Math.cos(ang) * safe;
+          cz = isl.z + Math.sin(ang) * safe;
+        }
+      }
+      return [cx, cz];
+    };
 
     this.commanderA = new FleetCommander('teamA', this.battleConfig.ai);
     this.commanderB = new FleetCommander('teamB', this.battleConfig.ai);
@@ -305,7 +340,8 @@ class NavalBattleSimulation {
           escortIdx++;
         }
 
-        ship.setInitialTransform(x, z, lineHeading);
+        const [safeX, safeZ] = pushOutOfIslands(x, z);
+        ship.setInitialTransform(safeX, safeZ, lineHeading);
         ship.setRangeRingsVisible(this.showRangeRings);
         ship.setXRayMode(this.xrayMode);
         this.scene.add(ship.model.root);
@@ -318,12 +354,14 @@ class NavalBattleSimulation {
 
     this.teamA = spawnFleet('teamA', this.currentRoster.teamA, -1);
     this.teamB = spawnFleet('teamB', this.currentRoster.teamB, 1);
-    this.focusedShipId = this.teamA[0]?.config.id ?? null;
+    this.focusedShipId = this.teamA[0]?.config.id ?? this.teamB[0]?.config.id ?? null;
 
     this.addLog({
       time: 0,
       severity: 'info',
-      text: `⚔ 舰队遭遇战打响！红方 ${this.teamA.length} 艘 vs 蓝方 ${this.teamB.length} 艘，初始距离 ${Math.round(startDist)} m。`,
+      text: mapCfg.isAmphibious
+        ? `🏝 【${mapCfg.name}】两栖登陆战役打响！红方舰队 ${this.teamA.length} 艘发起抢滩登陆与对岸炮击！`
+        : `⚔ 舰队遭遇战打响！红方 ${this.teamA.length} 艘 vs 蓝方 ${this.teamB.length} 艘，初始距离 ${Math.round(startDist)} m。`,
     });
 
     const { mid, span } = this.computeFleetBounds();
@@ -335,11 +373,25 @@ class NavalBattleSimulation {
     this.camera.lookAt(mid);
     this.cameraMode = 'overview';
     this.hud.setActiveCamera('overview');
-    this.hud.update(this.teamA, this.teamB, this.focusedShipId, 0, this.logs, this.continueUntilSunkMode);
+    this.hud.update(
+      this.teamA,
+      this.teamB,
+      this.focusedShipId,
+      0,
+      this.logs,
+      this.continueUntilSunkMode,
+      this.tacticTextA,
+      this.tacticTextB,
+      this.amphibious.getSummary()
+    );
     this.initialized = true;
 
     if (openSetupOverlay) {
-      this.hud.showFleetSetupModal(this.currentRoster, this.battleConfig.simulation.maxShipsPerFleet);
+      this.hud.showFleetSetupModal(
+        this.currentRoster,
+        this.battleConfig.simulation.maxShipsPerFleet,
+        this.currentMapId
+      );
     }
   }
 
@@ -390,8 +442,11 @@ class NavalBattleSimulation {
         isDisabled: s.statusState === 'mission_kill',
       }));
 
+    const islandObstacles = this.terrain.getIslandObstacles();
+
     for (const ship of this.allShips) {
       const target = this.pickTargetFor(ship);
+      const groundTarget = this.amphibious.getNearestEnemyGroundTarget(ship.config.fleet, ship.position);
       const fleetOrder =
         ship.config.fleet === 'teamA'
           ? stateA.orders.get(ship.config.id)
@@ -406,15 +461,29 @@ class NavalBattleSimulation {
         fleetOrder,
         getWave,
         this.addLog,
-        activeAirborne
+        activeAirborne,
+        islandObstacles,
+        groundTarget
       );
 
-      // Carrier Strike & Fighter CAP Launches!
+      // Carrier Strike & Fighter CAP Launches (strikes enemy ships OR island bunkers/airfields!)
       if (ship.config.airWing) {
-        if (target) {
-          const wave = ship.tryLaunchAirWave(dt, target, activeAirborne);
+        if (target || groundTarget) {
+          const wave = ship.tryLaunchAirWave(
+            dt,
+            target ?? (groundTarget ? ({ position: groundTarget.position, isSinking: () => false } as Battleship) : null),
+            activeAirborne
+          );
           if (wave) {
-            this.airWing.launchSquadron(ship, target, wave.role, wave.count, this.battleTime, this.addLog);
+            this.airWing.launchSquadron(
+              ship,
+              target,
+              target ? wave.role : 'dive_bomber',
+              wave.count,
+              this.battleTime,
+              this.addLog,
+              target ? null : groundTarget?.position ?? null
+            );
           }
         }
         const activeFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
@@ -516,7 +585,26 @@ class NavalBattleSimulation {
       }
     }
 
-    // Step 3D Carrier Air Wings, AA Flak Interception, and Spawn Dropped Bombs/Torpedoes!
+    // Step Amphibious Land-Sea System (Landing Craft, Tanks, Field Artillery, Infantry, Coastal Bunkers, Airfields!)
+    const amphibEvents = this.amphibious.update(dt, this.battleTime, this.teamA, this.teamB, this.addLog);
+    for (const sh of amphibEvents.shoreShells) {
+      this.spawnRawProjectile('shore', sh.fleet, sh.muzzlePos, sh.velocity, sh.spec);
+    }
+    for (const launch of amphibEvents.airLaunches) {
+      this.airWing.launchFromAirfield(
+        launch.fleet,
+        launch.label,
+        launch.position,
+        launch.heading,
+        launch.role,
+        launch.count,
+        launch.target,
+        this.battleTime,
+        this.addLog
+      );
+    }
+
+    // Step 3D Carrier & Airfield Air Wings, AA Flak Interception, and Spawn Dropped Bombs/Torpedoes!
     const airDrops = this.airWing.update(
       dt,
       this.battleTime,
@@ -526,10 +614,14 @@ class NavalBattleSimulation {
       this.battleConfig.simulation.aaRange
     );
     for (const drop of airDrops) {
-      this.spawnProjectile(drop.carrier, drop.position, drop.velocity, drop.spec);
-      drop.carrier.stats.shotsFired++;
-      if (drop.spec.shellType === 'TORP') drop.carrier.stats.torpedoesFired++;
-      else drop.carrier.stats.mainShots++;
+      if (drop.carrier) {
+        this.spawnProjectile(drop.carrier, drop.position, drop.velocity, drop.spec);
+        drop.carrier.stats.shotsFired++;
+        if (drop.spec.shellType === 'TORP') drop.carrier.stats.torpedoesFired++;
+        else drop.carrier.stats.mainShots++;
+      } else {
+        this.spawnRawProjectile('airfield', drop.fleet, drop.position, drop.velocity, drop.spec);
+      }
     }
 
     // Step projectiles & check hits against ANY enemy ship
@@ -549,21 +641,29 @@ class NavalBattleSimulation {
       const enemyFleet = p.ownerFleet === 'teamA' ? this.teamB : this.teamA;
 
       let hit = false;
-      if (attacker) {
-        for (const target of enemyFleet) {
-          if (target.isSinking()) continue;
-          const hitRes = target.checkProjectileHit(p, this.battleTime, attacker, this.addLog);
-          if (hitRes && hitRes.hit) {
-            if (hitRes.outcome === 'detonation') {
-              this.effects.spawnMagazineDetonation(hitRes.worldPoint, target.config.length);
-            } else {
-              this.effects.spawnHitExplosion(hitRes.worldPoint, hitRes.outcome, p.spec.caliberMm);
-            }
-            p.alive = false;
-            hit = true;
-            break;
+      for (const target of enemyFleet) {
+        if (target.isSinking()) continue;
+        // Support both ship-fired and coastal-bunker/airfield-fired projectiles!
+        const proxyAttacker = attacker ?? ({
+          config: { id: p.ownerId, fleet: p.ownerFleet, nameCn: p.spec.label },
+          stats: { hits: 0, citadels: 0, penetrations: 0, overpens: 0, ricochets: 0, torpedoHits: 0, firesStarted: 0, breachesCaused: 0 },
+        } as unknown as Battleship);
+        const hitRes = target.checkProjectileHit(p, this.battleTime, proxyAttacker, this.addLog);
+        if (hitRes && hitRes.hit) {
+          if (hitRes.outcome === 'detonation') {
+            this.effects.spawnMagazineDetonation(hitRes.worldPoint, target.config.length);
+          } else {
+            this.effects.spawnHitExplosion(hitRes.worldPoint, hitRes.outcome, p.spec.caliberMm);
           }
+          p.alive = false;
+          hit = true;
+          break;
         }
+      }
+
+      if (!hit && this.amphibious.checkProjectileImpact(p, this.battleTime, this.addLog)) {
+        p.alive = false;
+        hit = true;
       }
 
       if (!hit && !p.isTorpedo) {
@@ -585,13 +685,25 @@ class NavalBattleSimulation {
 
     this.effects.update(dt);
 
-    // ===== Battle Outcome Evaluation: Mission Kill Choice vs Complete Sinking =====
-    const teamAAllSunk = this.teamA.every((s) => s.isSinking());
-    const teamBAllSunk = this.teamB.every((s) => s.isSinking());
+    // ===== Battle Outcome Evaluation: Sea Fleet + Amphibious Island Conquest! =====
+    const amphibSum = this.amphibious.getSummary();
+    const teamAAllSunk = this.teamA.length > 0 && this.teamA.every((s) => s.isSinking());
+    const teamBAllShipsSunk = this.teamB.every((s) => s.isSinking());
+    const teamBDefeated = amphibSum.enabled
+      ? teamBAllShipsSunk && amphibSum.islandConquered
+      : this.teamB.length > 0 && teamBAllShipsSunk;
 
-    if (!this.finalSunkTriggered && (teamAAllSunk || teamBAllSunk)) {
+    if (!this.finalSunkTriggered && (teamAAllSunk || teamBDefeated)) {
       this.finalSunkTriggered = true;
       this.winnerFleet = teamAAllSunk ? 'teamB' : 'teamA';
+      if (amphibSum.enabled && teamBDefeated) {
+        this.addLog({
+          time: this.battleTime,
+          fleet: 'teamA',
+          severity: 'sink',
+          text: '🚩 两栖登陆大捷！岛屿岸防要塞、机场与守军已全部肃清，夺岛成功！',
+        });
+      }
       this.finalModalDelay = this.battleConfig.simulation.endModalDelaySec;
     }
 
@@ -604,10 +716,10 @@ class NavalBattleSimulation {
       return;
     }
 
-    // If not all sunk yet, check if one entire fleet is Mission Killed (combat ineffective while still floating!)
+    // Mission-Kill choice modal (only for pure sea battles or when attacker fleet is crippled)
     if (!this.continueUntilSunkMode && !this.missionKillModalShown) {
-      const teamAOut = this.teamA.every((s) => s.isOutOfAction());
-      const teamBOut = this.teamB.every((s) => s.isOutOfAction());
+      const teamAOut = this.teamA.length > 0 && this.teamA.every((s) => s.isOutOfAction());
+      const teamBOut = !amphibSum.enabled && this.teamB.length > 0 && this.teamB.every((s) => s.isOutOfAction());
       if (teamAOut || teamBOut) {
         this.missionKillModalShown = true;
         this.paused = true;
@@ -618,6 +730,36 @@ class NavalBattleSimulation {
         this.hud.showMissionKillChoiceModal(winner, loser, loserShips, this.battleTime);
       }
     }
+  }
+
+  private spawnRawProjectile(
+    ownerId: string,
+    ownerFleet: FleetSide,
+    muzzlePos: THREE.Vector3,
+    velocity: THREE.Vector3,
+    spec: Projectile['spec']
+  ): void {
+    const isTorpedo = spec.shellType === 'TORP';
+    const mesh = this.effects.createShellMesh(spec);
+    const spawnPos = isTorpedo ? new THREE.Vector3(muzzlePos.x, -0.6, muzzlePos.z) : muzzlePos.clone();
+    mesh.position.copy(spawnPos);
+    this.projectiles.push({
+      id: this.nextProjectileId++,
+      ownerId,
+      ownerFleet,
+      spec,
+      isTorpedo,
+      position: spawnPos,
+      prevPosition: spawnPos.clone(),
+      velocity: velocity.clone(),
+      initialSpeed: velocity.length(),
+      distanceTraveled: 0,
+      age: 0,
+      maxAge: isTorpedo ? 38 : 22,
+      alive: true,
+      mesh,
+      wakeAccum: 0,
+    });
   }
 
   private spawnProjectile(
@@ -658,14 +800,19 @@ class NavalBattleSimulation {
   private computeFleetBounds(): { mid: THREE.Vector3; span: number } {
     const active = this.allShips.filter((s) => !s.isSinking());
     const list = active.length > 0 ? active : this.allShips;
+    const points: THREE.Vector3[] = list.map((s) => s.position);
+    for (const isl of this.terrain.getIslandObstacles()) {
+      points.push(new THREE.Vector3(isl.x, 0, isl.z));
+    }
+
     const mid = new THREE.Vector3();
-    for (const s of list) mid.add(s.position);
-    mid.divideScalar(Math.max(1, list.length));
+    for (const pt of points) mid.add(pt);
+    mid.divideScalar(Math.max(1, points.length));
 
     let maxSpan = 600;
-    for (let i = 0; i < list.length; i++) {
-      for (let j = i + 1; j < list.length; j++) {
-        maxSpan = Math.max(maxSpan, list[i].position.distanceTo(list[j].position));
+    for (let i = 0; i < points.length; i++) {
+      for (let j = i + 1; j < points.length; j++) {
+        maxSpan = Math.max(maxSpan, points[i].distanceTo(points[j]));
       }
     }
     return { mid, span: maxSpan };
@@ -775,7 +922,8 @@ class NavalBattleSimulation {
         this.logs,
         this.continueUntilSunkMode,
         this.tacticTextA,
-        this.tacticTextB
+        this.tacticTextB,
+        this.amphibious.getSummary()
       );
     }
   };

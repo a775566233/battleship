@@ -3,6 +3,7 @@ import { normalizeAngle } from './Ballistics';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { ShipCategory } from '../types';
 import { FleetFormationOrder } from './FleetCommander';
+import { IslandObstacle } from '../scene/IslandTerrain';
 
 export interface HelmCommand {
   targetRudder: number;
@@ -71,7 +72,8 @@ export class ShipNavigationAI {
     enemyVel: THREE.Vector3,
     buoyancyRatio: number,
     allShips: NeighborShipObstacle[],
-    fleetOrder?: FleetFormationOrder
+    fleetOrder?: FleetFormationOrder,
+    islands: IslandObstacle[] = []
   ): HelmCommand {
     this.phaseTimer += dt;
     this.weavePhase += dt * (this.category === 'DD' || this.category === 'TB' ? 0.25 : 0.14);
@@ -144,6 +146,23 @@ export class ShipNavigationAI {
       const pull = THREE.MathUtils.clamp((distFromOrigin - arenaRadius) / 550, 0, 0.82);
       const deltaCenter = normalizeAngle(toCenter - desiredHeading);
       desiredHeading = normalizeAngle(desiredHeading + deltaCenter * pull);
+    }
+
+    // 2b. Authoritative Island / Coastline Grounding Avoidance (ships orbit offshore & never sail through land!)
+    for (const isl of islands) {
+      const dx = selfPos.x - isl.x;
+      const dz = selfPos.z - isl.z;
+      const d = Math.hypot(dx, dz);
+      const safeCoast = isl.radius + selfLength * 0.65 + 140;
+      if (d < safeCoast) {
+        const bearingAway = Math.atan2(dx, dz);
+        const tangentA = normalizeAngle(bearingAway + Math.PI * 0.48);
+        const tangentB = normalizeAngle(bearingAway - Math.PI * 0.48);
+        const diffA = Math.abs(normalizeAngle(tangentA - selfHeading));
+        const diffB = Math.abs(normalizeAngle(tangentB - selfHeading));
+        desiredHeading = d < safeCoast * 0.82 ? bearingAway : diffA <= diffB ? tangentA : tangentB;
+        tacticalState = '沿岸巡航/规避浅滩';
+      }
     }
 
     // 3. AUTHORITATIVE PREDICTIVE ANTI-COLLISION (CPA Lookahead against ALL floating ships including stationary mission-kill ships!)

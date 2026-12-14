@@ -14,6 +14,8 @@ import { buildHistoricalShipModel, BuiltShipModel } from '../models/ShipModelBui
 import { normalizeAngle, Projectile, solveBallisticSolution } from './Ballistics';
 import { NeighborShipObstacle, ShipNavigationAI } from './ShipAI';
 import { FleetFormationOrder } from './FleetCommander';
+import { IslandObstacle } from '../scene/IslandTerrain';
+import { GroundTargetInfo } from './AmphibiousSystem';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { ShipDamageModel } from './DamageModel';
 
@@ -443,7 +445,9 @@ export class Battleship {
     fleetOrder: FleetFormationOrder | undefined,
     getWaveHeight: (x: number, z: number, t: number) => number,
     onLog: (entry: BattleLogEntry) => void,
-    activeAirborne = 0
+    activeAirborne = 0,
+    islands: IslandObstacle[] = [],
+    groundTarget: GroundTargetInfo | null = null
   ): ShipUpdateEvents {
     const events: ShipUpdateEvents = {
       firedShells: [],
@@ -513,7 +517,10 @@ export class Battleship {
 
     // 2. Navigation AI & Kinematics driven by Subsystem Dependency Graph
     const buoyancyRatio = this.damage.stability.reserveBuoyancyRatio;
-    if (this.statusState === 'combat' && enemy) {
+    const navTargetPos = enemy ? enemy.position : groundTarget ? groundTarget.position : null;
+    const navTargetVel = enemy ? enemy.velocity : new THREE.Vector3();
+
+    if (this.statusState === 'combat' && navTargetPos) {
       const helm = this.ai.update(
         dt,
         battleTime,
@@ -522,15 +529,16 @@ export class Battleship {
         this.position,
         this.velocity,
         this.heading,
-        enemy.position,
-        enemy.velocity,
+        navTargetPos,
+        navTargetVel,
         buoyancyRatio,
         allShips,
-        fleetOrder
+        fleetOrder,
+        islands
       );
       this.targetRudder = helm.targetRudder;
       this.targetThrottle = helm.targetThrottle;
-      this.tacticalState = helm.tacticalState;
+      this.tacticalState = !enemy && groundTarget ? '对岸舰炮火力支援' : helm.tacticalState;
     } else {
       // Mission-killed ship loses helm control and drifts to a gradual halt via water drag
       this.targetRudder = 0;
@@ -601,11 +609,15 @@ export class Battleship {
     }
 
     // 4. Fire Control, Strict Range Check, Turret Traverse & Firing
-    // Mission-killed enemies NEVER lose aggro — they remain valid targets until physically sunk!
-    const canFireAtEnemy = enemy !== null && !enemy.isSinking();
-    if (this.statusState === 'combat' && canFireAtEnemy) {
+    // Ships engage enemy warships OR deliver Naval Gunfire Support against enemy coastal bunkers/airfields/troops!
+    const canFireAtShip = enemy !== null && !enemy.isSinking();
+    if (this.statusState === 'combat' && canFireAtShip) {
       this.rangingBonus = Math.min(0.30, this.rangingBonus + dt * 0.0042);
-      this.updateTurretsAndFire(dt, enemy, events.firedShells);
+      const targetCenter = enemy.position.clone().add(new THREE.Vector3(0, enemy.config.freeboard * 0.55, 0));
+      this.updateTurretsAndFire(dt, targetCenter, enemy.velocity, false, events.firedShells);
+    } else if (this.statusState === 'combat' && groundTarget) {
+      this.rangingBonus = Math.min(0.30, this.rangingBonus + dt * 0.0042);
+      this.updateTurretsAndFire(dt, groundTarget.position, new THREE.Vector3(), true, events.firedShells);
     }
 
     return events;
@@ -613,11 +625,15 @@ export class Battleship {
 
   private updateTurretsAndFire(
     dt: number,
-    enemy: Battleship,
+    targetCenter: THREE.Vector3,
+    targetVel: THREE.Vector3,
+    isGroundTarget: boolean,
     firedShells: FiredShellEvent[]
   ): void {
-    const targetCenter = enemy.position.clone().add(new THREE.Vector3(0, enemy.config.freeboard * 0.55, 0));
-    const shipDist = this.position.distanceTo(enemy.position);
+    const shipDist = Math.hypot(
+      targetCenter.x - this.position.x,
+      targetCenter.z - this.position.z
+    );
 
     // Subsystem dependency effects:
     // - Electrical power governs turret traverse speed (falls back to slow hand-crank!)
@@ -656,6 +672,13 @@ export class Battleship {
         turret.reloadTimer = Math.max(0, turret.reloadTimer - dt * hoistFactor);
       }
 
+      // Do not launch underwater torpedoes at inland ground targets!
+      if (isGroundTarget && turret.spec.shellType === 'TORP') {
+        turret.inRange = false;
+        turret.aimed = false;
+        continue;
+      }
+
       // STRICT RANGE GATE
       const inRange = shipDist >= turret.spec.minRange && shipDist <= turret.spec.maxRange;
       turret.inRange = inRange;
@@ -678,7 +701,7 @@ export class Battleship {
       turret.yawGroup.getWorldPosition(muzzleWorld);
       muzzleWorld.y += 2.2 * turret.spec.turretScale;
 
-      const sol = solveBallisticSolution(muzzleWorld, targetCenter, enemy.velocity, turret.spec);
+      const sol = solveBallisticSolution(muzzleWorld, targetCenter, targetVel, turret.spec);
       if (!sol.valid) {
         turret.inRange = false;
         turret.aimed = false;

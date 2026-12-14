@@ -7,7 +7,8 @@ import { BALLISTIC_GRAVITY, normalizeAngle } from './Ballistics';
 export type AircraftRole = 'dive_bomber' | 'torp_bomber' | 'fighter';
 
 export interface AirOrdnanceDrop {
-  carrier: Battleship;
+  carrier: Battleship | null;
+  fleet: FleetSide;
   position: THREE.Vector3;
   velocity: THREE.Vector3;
   spec: TurretSpec;
@@ -17,10 +18,12 @@ interface AircraftUnit {
   id: number;
   squadronId: number;
   slotIndex: number;
-  carrier: Battleship;
+  carrier: Battleship | null;
+  homePos: THREE.Vector3;
   fleet: FleetSide;
   role: AircraftRole;
   targetShip: Battleship | null;
+  targetGroundPos: THREE.Vector3 | null;
   targetPlaneId: number | null;
   state: 'queued' | 'takeoff' | 'form_up' | 'approach' | 'attack' | 'dogfight' | 'cap' | 'rtb' | 'crashing';
   launchDelay: number;
@@ -73,7 +76,7 @@ export class AirWingManager {
   public getActiveCountForCarrier(carrierId: string): number {
     let n = 0;
     for (const u of this.units) {
-      if (u.carrier.config.id === carrierId && u.state !== 'crashing') n++;
+      if (u.carrier?.config.id === carrierId && u.state !== 'crashing') n++;
     }
     return n;
   }
@@ -81,7 +84,7 @@ export class AirWingManager {
   public getActiveFightersForCarrier(carrierId: string): number {
     let n = 0;
     for (const u of this.units) {
-      if (u.carrier.config.id === carrierId && u.role === 'fighter' && u.state !== 'crashing') n++;
+      if (u.carrier?.config.id === carrierId && u.role === 'fighter' && u.state !== 'crashing') n++;
     }
     return n;
   }
@@ -156,7 +159,8 @@ export class AirWingManager {
     role: AircraftRole,
     count: number,
     battleTime: number,
-    onLog: (entry: BattleLogEntry) => void
+    onLog: (entry: BattleLogEntry) => void,
+    groundTargetPos: THREE.Vector3 | null = null
   ): void {
     const spec = carrier.config.airWing;
     if (!spec) return;
@@ -165,7 +169,6 @@ export class AirWingManager {
     const fwd = new THREE.Vector3(Math.sin(carrier.heading), 0, Math.cos(carrier.heading));
     const deckY = carrier.config.freeboard + 2.6;
 
-    // V-formation slot offsets (Leader at apex, wingmen trailing left/right!)
     const vSlots = [
       new THREE.Vector3(0, 0, 0),
       new THREE.Vector3(-28, -2, -26),
@@ -186,12 +189,14 @@ export class AirWingManager {
         squadronId,
         slotIndex: i,
         carrier,
+        homePos: carrier.position.clone(),
         fleet: carrier.config.fleet,
         role,
         targetShip: target,
+        targetGroundPos: groundTargetPos ? groundTargetPos.clone() : null,
         targetPlaneId: null,
         state: i === 0 ? 'takeoff' : 'queued',
-        launchDelay: i * 0.85, // Staggered historical deck launch one-by-one!
+        launchDelay: i * 0.85,
         position: startPos,
         velocity: fwd.clone().multiplyScalar(carrier.speed + 42),
         speed: role === 'fighter' ? spec.fighterSpeed : spec.planeSpeed,
@@ -217,13 +222,80 @@ export class AirWingManager {
     const missionText =
       role === 'fighter'
         ? '执行舰队防空巡逻与拦截 (CAP)'
-        : `空中编队集结后奔袭 ${target?.config.nameCn ?? '敌舰'}`;
+        : target
+        ? `空中编队集结后奔袭 ${target.config.nameCn}`
+        : '空中编队集结后对岛屿目标实施轰炸支援';
 
     onLog({
       time: battleTime,
       fleet: carrier.config.fleet,
       severity: 'info',
       text: `✈ ${carrier.config.nameCn} 依次放飞 ${count} 架 ${planeLabel}，${missionText}！`,
+    });
+  }
+
+  /**
+   * Launches land-based Fighters or Bombers directly off an Island Airfield runway!
+   */
+  public launchFromAirfield(
+    fleet: FleetSide,
+    airfieldLabel: string,
+    runwayPos: THREE.Vector3,
+    heading: number,
+    role: 'fighter' | 'dive_bomber',
+    count: number,
+    target: Battleship | null,
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void
+  ): void {
+    const squadronId = this.nextSquadronId++;
+    const fwd = new THREE.Vector3(Math.sin(heading), 0, Math.cos(heading));
+    const vSlots = [
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(-28, -2, -26),
+      new THREE.Vector3(28, -2, -26),
+    ];
+
+    for (let i = 0; i < count; i++) {
+      const startPos = runwayPos.clone().addScaledVector(fwd, -45);
+      startPos.y = runwayPos.y + 3.0;
+      const { mesh, ordnanceMesh } = this.buildAircraftMesh(fleet, role, fleet === 'teamA' ? 'enterprise' : 'akagi');
+      mesh.position.copy(startPos);
+
+      this.units.push({
+        id: this.nextId++,
+        squadronId,
+        slotIndex: i,
+        carrier: null,
+        homePos: runwayPos.clone(),
+        fleet,
+        role,
+        targetShip: target,
+        targetGroundPos: null,
+        targetPlaneId: null,
+        state: i === 0 ? 'takeoff' : 'queued',
+        launchDelay: i * 0.9,
+        position: startPos,
+        velocity: fwd.clone().multiplyScalar(55),
+        speed: role === 'fighter' ? 168 : 132,
+        hp: role === 'fighter' ? 88 : 105,
+        age: 0,
+        stateTimer: 0,
+        gunCooldown: 0,
+        droppedOrdnance: false,
+        vOffset: vSlots[i % vSlots.length].clone(),
+        smokeAccum: 0,
+        mesh,
+        ordnanceMesh,
+      });
+      if (i === 0) mesh.visible = true;
+    }
+
+    onLog({
+      time: battleTime,
+      fleet,
+      severity: 'info',
+      text: `🛫 ${airfieldLabel} 跑道起飞 ${count} 架岸基${role === 'fighter' ? '拦截战斗机' : '轰炸机'}！`,
     });
   }
 
@@ -501,12 +573,12 @@ export class AirWingManager {
       plane.velocity.y = -28;
       this.effects.spawnHitExplosion(plane.position, 'penetration', 127);
 
-      const aw = plane.carrier.config.airWing;
+      const aw = plane.carrier?.config.airWing;
       const victimName =
         plane.role === 'fighter'
-          ? aw?.fighterName ?? '战斗机'
+          ? aw?.fighterName ?? '岸基战斗机'
           : plane.role === 'dive_bomber'
-          ? aw?.diveBomberName ?? '俯冲轰炸机'
+          ? aw?.diveBomberName ?? '岸基轰炸机'
           : aw?.torpBomberName ?? '鱼雷轰炸机';
 
       if (killerShip) {
@@ -551,20 +623,26 @@ export class AirWingManager {
       u.stateTimer += dt;
       if (u.gunCooldown > 0) u.gunCooldown = Math.max(0, u.gunCooldown - dt);
 
-      // 0. Staggered deck queue before rolling down the flight deck
+      // 0. Staggered deck / runway queue before rolling
       if (u.state === 'queued') {
         u.launchDelay -= dt;
-        if (u.carrier.isSinking()) {
+        if (u.carrier && u.carrier.isSinking()) {
           this.removeUnit(i);
           continue;
         }
-        const fwd = new THREE.Vector3(Math.sin(u.carrier.heading), 0, Math.cos(u.carrier.heading));
-        u.position.copy(u.carrier.position).addScaledVector(fwd, -55);
-        u.position.y = u.carrier.config.freeboard + 2.6;
-        if (u.launchDelay <= 0) {
+        if (u.carrier) {
+          const fwd = new THREE.Vector3(Math.sin(u.carrier.heading), 0, Math.cos(u.carrier.heading));
+          u.position.copy(u.carrier.position).addScaledVector(fwd, -55);
+          u.position.y = u.carrier.config.freeboard + 2.6;
+          if (u.launchDelay <= 0) {
+            u.state = 'takeoff';
+            u.stateTimer = 0;
+            u.velocity.copy(fwd).multiplyScalar(u.carrier.speed + 42);
+            u.mesh.visible = true;
+          }
+        } else if (u.launchDelay <= 0) {
           u.state = 'takeoff';
           u.stateTimer = 0;
-          u.velocity.copy(fwd).multiplyScalar(u.carrier.speed + 42);
           u.mesh.visible = true;
         }
         continue;
@@ -606,7 +684,7 @@ export class AirWingManager {
       }
       // 2. Authentic Squadron Form-Up Orbit above Carrier before heading out in V-Formation!
       else if (u.state === 'form_up') {
-        const rallyCenter = u.carrier.position.clone();
+        const rallyCenter = u.carrier ? u.carrier.position.clone() : u.homePos.clone();
         const orbitAngle = battleTime * 0.75 + u.slotIndex * 0.35;
         const rallyPt = new THREE.Vector3(
           rallyCenter.x + Math.cos(orbitAngle) * 190,
@@ -616,15 +694,14 @@ export class AirWingManager {
         const desiredVel = rallyPt.sub(u.position).normalize().multiplyScalar(u.speed);
         u.velocity.lerp(desiredVel, Math.min(1, dt * 2.8));
 
-        // Break orbit together as soon as entire squadron is airborne and formed!
         if (!squadHasQueued.has(u.squadronId) && u.stateTimer >= 3.2) {
           u.state = 'approach';
           u.stateTimer = 0;
         }
       }
-      // 2b. RTB (Return to Carrier & Rearm — applies to Fighters, Dive Bombers, and Torpedo Bombers!)
+      // 2b. RTB (Return to Carrier or Airfield)
       else if (u.state === 'rtb') {
-        if (!u.carrier.isSinking()) {
+        if (u.carrier && !u.carrier.isSinking()) {
           const home = u.carrier.position.clone();
           home.y = u.stateTimer < 3.0 ? 115 : u.carrier.config.freeboard + 8;
           const toHome = home.sub(u.position);
@@ -633,6 +710,16 @@ export class AirWingManager {
 
           if (distHome < 85 && u.stateTimer > 3.5) {
             u.carrier.recoverAircraft(u.role === 'fighter');
+            this.removeUnit(i);
+            continue;
+          }
+        } else if (!u.carrier) {
+          const home = u.homePos.clone();
+          home.y = u.stateTimer < 3.0 ? 115 : home.y + 8;
+          const toHome = home.sub(u.position);
+          const distHome = toHome.length();
+          u.velocity.lerp(toHome.normalize().multiplyScalar(u.speed), Math.min(1, dt * 2.5));
+          if (distHome < 95 && u.stateTimer > 3.5) {
             this.removeUnit(i);
             continue;
           }
@@ -676,8 +763,8 @@ export class AirWingManager {
           if (dist <= 260 && alignment > 0.88 && u.gunCooldown <= 0) {
             u.gunCooldown = 0.24;
             this.effects.spawnAirTracer(u.position, dirToTarget, u.fleet);
-            const fp = u.carrier.config.airWing?.fighterFirepower ?? 25;
-            const fighterName = u.carrier.config.airWing?.fighterName ?? '舰载战斗机';
+            const fp = u.carrier?.config.airWing?.fighterFirepower ?? 25;
+            const fighterName = u.carrier?.config.airWing?.fighterName ?? '岸基战斗机';
             this.damageAircraft(
               targetPlane,
               fp * (0.65 + Math.random() * 0.55),
@@ -689,17 +776,19 @@ export class AirWingManager {
             );
           }
         } else {
-          // Orbit high over friendly fleet as Combat Air Patrol (CAP)
+          // Orbit high over friendly fleet or island as Combat Air Patrol (CAP)
           u.state = 'cap';
-          const patrolHost = !u.carrier.isSinking()
-            ? u.carrier
-            : allShips.find((s) => s.config.fleet === u.fleet && !s.isSinking()) ?? null;
-          const center = patrolHost ? patrolHost.position : new THREE.Vector3();
+          const patrolHost =
+            u.carrier && !u.carrier.isSinking()
+              ? u.carrier.position
+              : !u.carrier
+              ? u.homePos
+              : allShips.find((s) => s.config.fleet === u.fleet && !s.isSinking())?.position ?? new THREE.Vector3();
           const ang = battleTime * 0.55 + u.slotIndex * 2.1;
           const capPt = new THREE.Vector3(
-            center.x + Math.cos(ang) * 340,
+            patrolHost.x + Math.cos(ang) * 340,
             cruiseAlt,
-            center.z + Math.sin(ang) * 340
+            patrolHost.z + Math.sin(ang) * 340
           );
           const desiredVel = capPt.sub(u.position).normalize().multiplyScalar(u.speed * 0.85);
           u.velocity.lerp(desiredVel, Math.min(1, dt * 2.2));
@@ -713,7 +802,7 @@ export class AirWingManager {
       }
       // 4. BOMBER / TORPEDO BOMBER V-FORMATION APPROACH!
       else if (u.state === 'approach') {
-        if (!u.targetShip || u.targetShip.isSinking()) {
+        if ((!u.targetShip || u.targetShip.isSinking()) && !u.targetGroundPos) {
           const enemies = allShips.filter((s) => s.config.fleet !== u.fleet && !s.isSinking());
           u.targetShip = enemies.length > 0 ? enemies[0] : null;
           if (!u.targetShip) {
@@ -721,10 +810,10 @@ export class AirWingManager {
             continue;
           }
         }
+        const activeTargetPos = u.targetShip && !u.targetShip.isSinking() ? u.targetShip.position : u.targetGroundPos!;
 
         let desiredPos: THREE.Vector3;
         if (leader && leader.id !== u.id && leader.state === 'approach') {
-          // Hold crisp V-formation behind squadron leader!
           const lFwd = leader.velocity.clone().setY(0).normalize();
           const lRight = new THREE.Vector3(lFwd.z, 0, -lFwd.x);
           desiredPos = leader.position
@@ -733,7 +822,7 @@ export class AirWingManager {
             .addScaledVector(lFwd, u.vOffset.z);
           desiredPos.y = cruiseAlt + u.vOffset.y;
         } else {
-          desiredPos = u.targetShip.position.clone();
+          desiredPos = activeTargetPos.clone();
           desiredPos.y = cruiseAlt;
         }
 
@@ -742,8 +831,8 @@ export class AirWingManager {
         u.velocity.lerp(desiredVel, Math.min(1, dt * 2.8));
 
         const horizDist = Math.hypot(
-          u.targetShip.position.x - u.position.x,
-          u.targetShip.position.z - u.position.z
+          activeTargetPos.x - u.position.x,
+          activeTargetPos.z - u.position.z
         );
         const attackDist = u.role === 'dive_bomber' ? 450 : 680;
         if (horizDist <= attackDist) {
@@ -751,29 +840,28 @@ export class AirWingManager {
           u.stateTimer = 0;
         }
       }
-      // 5. BOMBER / TORPEDO BOMBER ATTACK RUN!
-      else if (u.state === 'attack' && u.targetShip) {
-        if (u.targetShip.isSinking()) {
+      // 5. BOMBER / TORPEDO BOMBER ATTACK RUN (against enemy warships OR island bunkers/airfields!)
+      else if (u.state === 'attack' && (u.targetShip || u.targetGroundPos)) {
+        const attackingShip = u.targetShip && !u.targetShip.isSinking() ? u.targetShip : null;
+        if (!attackingShip && !u.targetGroundPos) {
           u.state = 'rtb';
           u.stateTimer = 0;
           continue;
         }
+        const tPos = attackingShip ? attackingShip.position : u.targetGroundPos!;
+        const tVel = attackingShip ? attackingShip.velocity : new THREE.Vector3();
+        const horizDist = Math.hypot(tPos.x - u.position.x, tPos.z - u.position.z);
 
-        const horizDist = Math.hypot(
-          u.targetShip.position.x - u.position.x,
-          u.targetShip.position.z - u.position.z
-        );
-
-        if (u.role === 'dive_bomber') {
-          const leadPos = u.targetShip.position.clone().addScaledVector(u.targetShip.velocity, 1.35);
-          leadPos.y = u.targetShip.config.freeboard + 4;
+        if (u.role === 'dive_bomber' || !attackingShip) {
+          const leadPos = tPos.clone().addScaledVector(tVel, 1.35);
+          leadPos.y = (attackingShip ? attackingShip.config.freeboard : tPos.y) + 4;
           const desiredVel = leadPos.sub(u.position).normalize().multiplyScalar(u.speed * 1.3);
           u.velocity.lerp(desiredVel, Math.min(1, dt * 4.5));
 
-          if (!u.droppedOrdnance && (u.position.y <= 78 || horizDist <= 170)) {
+          if (!u.droppedOrdnance && (u.position.y <= leadPos.y + 72 || horizDist <= 170)) {
             u.droppedOrdnance = true;
             if (u.ordnanceMesh) u.ordnanceMesh.visible = false;
-            const airSpec = u.carrier.config.airWing!;
+            const airSpec = u.carrier?.config.airWing;
             const bombSpec: TurretSpec = {
               id: `bomb-${u.id}`,
               label: '500kg穿甲航弹',
@@ -789,8 +877,8 @@ export class AirWingManager {
               reloadTime: 10,
               muzzleVelocity: 185,
               dragCoeff: 0.00015,
-              damage: airSpec.bombDamage,
-              penetrationMm: airSpec.bombPenetrationMm,
+              damage: airSpec?.bombDamage ?? 0.88,
+              penetrationMm: airSpec?.bombPenetrationMm ?? 185,
               fireChance: 0.34,
               floodChance: 0.15,
               dispersionRad: 0.035,
@@ -800,18 +888,18 @@ export class AirWingManager {
               barrelLength: 1,
               turretScale: 1,
             };
-            const bombTarget = u.targetShip.position.clone().addScaledVector(u.targetShip.velocity, 0.95);
+            const bombTarget = tPos.clone().addScaledVector(tVel, 0.95);
             bombTarget.x += (Math.random() - 0.5) * 28;
             bombTarget.z += (Math.random() - 0.5) * 28;
             const bombVel = bombTarget.sub(u.position).normalize().multiplyScalar(190);
-            drops.push({ carrier: u.carrier, position: u.position.clone(), velocity: bombVel, spec: bombSpec });
+            drops.push({ carrier: u.carrier, fleet: u.fleet, position: u.position.clone(), velocity: bombVel, spec: bombSpec });
             u.state = 'rtb';
             u.stateTimer = 0;
           }
         } else {
           const torpSpeed = 62;
           const estTime = horizDist / torpSpeed;
-          const leadPt = u.targetShip.position.clone().addScaledVector(u.targetShip.velocity, estTime * 0.85);
+          const leadPt = attackingShip.position.clone().addScaledVector(attackingShip.velocity, estTime * 0.85);
           leadPt.y = 14;
           const desiredVel = leadPt.sub(u.position).normalize().multiplyScalar(u.speed * 0.96);
           u.velocity.lerp(desiredVel, Math.min(1, dt * 3.2));
@@ -819,7 +907,7 @@ export class AirWingManager {
           if (!u.droppedOrdnance && horizDist <= 440 && u.position.y <= 30) {
             u.droppedOrdnance = true;
             if (u.ordnanceMesh) u.ordnanceMesh.visible = false;
-            const airSpec = u.carrier.config.airWing!;
+            const airSpec = u.carrier?.config.airWing;
             const torpSpec: TurretSpec = {
               id: `airtorp-${u.id}`,
               label: '450mm航空鱼雷',
@@ -835,7 +923,7 @@ export class AirWingManager {
               reloadTime: 10,
               muzzleVelocity: torpSpeed,
               dragCoeff: 0,
-              damage: airSpec.torpDamage,
+              damage: airSpec?.torpDamage ?? 1.8,
               penetrationMm: 999,
               fireChance: 0.04,
               floodChance: 0.96,
@@ -857,7 +945,7 @@ export class AirWingManager {
             );
             const dropPos = new THREE.Vector3(u.position.x, -0.6, u.position.z);
             this.effects.spawnWaterSplash(new THREE.Vector3(dropPos.x, 0.5, dropPos.z), 105);
-            drops.push({ carrier: u.carrier, position: dropPos, velocity: torpVel, spec: torpSpec });
+            drops.push({ carrier: u.carrier, fleet: u.fleet, position: dropPos, velocity: torpVel, spec: torpSpec });
             u.state = 'rtb';
             u.stateTimer = 0;
           }

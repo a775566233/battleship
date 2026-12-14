@@ -3,11 +3,14 @@ import {
   CameraMode,
   FleetRosterConfig,
   FleetSide,
+  MapId,
   ShipClassId,
   WeaponCategory,
 } from '../types';
 import { Battleship } from '../simulation/Battleship';
 import { SHIP_CATALOG } from '../config/ships';
+import { getMapConfig, MAP_CATALOG } from '../config/maps';
+import { AmphibiousSummary } from '../simulation/AmphibiousSystem';
 import { XRayPanel } from './XRayPanel';
 
 export interface HUDCallbacks {
@@ -18,7 +21,7 @@ export interface HUDCallbacks {
   onToggleRangeRings: () => void;
   onToggleXRay: () => void;
   onOpenFleetSetup: () => void;
-  onStartWithRoster: (roster: FleetRosterConfig) => void;
+  onStartWithRoster: (roster: FleetRosterConfig, mapId: MapId) => void;
   onContinueUntilSunk: () => void;
   onRestart: () => void;
 }
@@ -256,7 +259,8 @@ export class BattleHUD {
     logs: BattleLogEntry[],
     continueUntilSunkMode: boolean,
     tacticTextA = '',
-    tacticTextB = ''
+    tacticTextB = '',
+    amphibSummary?: AmphibiousSummary
   ): void {
     // Compute nearest active distance between fleets
     let minDist = Infinity;
@@ -271,9 +275,16 @@ export class BattleHUD {
     const afloatA = teamA.filter((s) => !s.isSinking()).length;
     const afloatB = teamB.filter((s) => !s.isSinking()).length;
 
-    this.rangeValEl.textContent = Number.isFinite(minDist) ? `${Math.round(minDist)} m` : '交战结束';
+    this.rangeValEl.textContent = Number.isFinite(minDist)
+      ? `${Math.round(minDist)} m`
+      : amphibSummary?.enabled
+      ? '两栖登陆作战'
+      : '交战结束';
     const tacticLine = tacticTextA && tacticTextB ? ` · 红:${tacticTextA} | 蓝:${tacticTextB}` : '';
-    this.clockEl.textContent = `时长 ${formatClock(battleTime)} · 红方 ${afloatA}/${teamA.length} vs 蓝方 ${afloatB}/${teamB.length}${continueUntilSunkMode ? ' · 追击击沉' : ''}${tacticLine}`;
+    const amphibLine = amphibSummary?.enabled
+      ? `<div class="amphib-telemetry">🏝 岸炮 ${amphibSummary.batteriesAlive}/${amphibSummary.batteriesTotal} · 机场 ${amphibSummary.airfieldsOperational}/${amphibSummary.airfieldsTotal} · 登陆艇 ${amphibSummary.landingCraftActive} · 地面 红${amphibSummary.redGroundCount} vs 蓝${amphibSummary.blueGroundCount}</div>`
+      : '';
+    this.clockEl.innerHTML = `时长 ${formatClock(battleTime)} · 红方 ${afloatA}/${teamA.length} vs 蓝方 ${afloatB}/${teamB.length}${continueUntilSunkMode ? ' · 追击击沉' : ''}${tacticLine}${amphibLine}`;
 
     const compact = teamA.length > 1 || teamB.length > 1;
     this.syncFleetColumn(this.fleetACol, teamA, focusedShipId, compact, 'A');
@@ -418,20 +429,26 @@ export class BattleHUD {
   }
 
   /**
-   * Pre-Battle Fleet Builder & Faction Assignment Overlay
+   * Pre-Battle Map & Fleet Builder Overlay
    */
-  public showFleetSetupModal(initialRoster: FleetRosterConfig, maxPerFleet = 10): void {
+  public showFleetSetupModal(
+    initialRoster: FleetRosterConfig,
+    maxPerFleet = 10,
+    initialMapId: MapId = 'open_ocean'
+  ): void {
     const roster: FleetRosterConfig = {
       teamA: [...initialRoster.teamA],
       teamB: [...initialRoster.teamB],
     };
+    let selectedMapId: MapId = initialMapId;
 
-    const presets: Array<{ label: string; teamA: ShipClassId[]; teamB: ShipClassId[] }> = [
-      { label: '中途岛航母决战', teamA: ['akagi', 'yamato', 'fletcher', 'fletcher'], teamB: ['enterprise', 'iowa', 'fletcher', 'fletcher'] },
-      { label: '航母特混大舰队(7v7)', teamA: ['akagi', 'akagi', 'yamato', 'bismarck', 'prinz_eugen', 'fletcher', 's100'], teamB: ['enterprise', 'enterprise', 'iowa', 'hood', 'warspite', 'fletcher', 'fletcher'] },
-      { label: '日德兰海战(一战)', teamA: ['derfflinger', 'derfflinger', 'emden', 'v25', 'v25'], teamB: ['warspite', 'warspite', 'dreadnought', 'dreadnought'] },
-      { label: '丹麦海峡(二战)', teamA: ['bismarck', 'prinz_eugen'], teamB: ['hood', 'fletcher'] },
-      { label: '航母单挑(赤城vs企业)', teamA: ['akagi'], teamB: ['enterprise'] },
+    const presets: Array<{ label: string; mapId: MapId; teamA: ShipClassId[]; teamB: ShipClassId[] }> = [
+      { label: '🏝 硫磺岛战役(1945)', mapId: 'iwo_jima', teamA: ['iowa', 'enterprise', 'fletcher', 'fletcher'], teamB: ['fletcher', 's100'] },
+      { label: '中途岛航母决战', mapId: 'open_ocean', teamA: ['akagi', 'yamato', 'fletcher', 'fletcher'], teamB: ['enterprise', 'iowa', 'fletcher', 'fletcher'] },
+      { label: '太平洋群岛争夺', mapId: 'archipelago', teamA: ['enterprise', 'bismarck', 'prinz_eugen', 'fletcher'], teamB: ['akagi', 'yamato', 'fletcher'] },
+      { label: '海峡要塞突围', mapId: 'strait_fortress', teamA: ['bismarck', 'scharnhorst', 'prinz_eugen', 'fletcher'], teamB: ['hood', 'warspite', 'fletcher'] },
+      { label: '日德兰海战(一战)', mapId: 'open_ocean', teamA: ['derfflinger', 'derfflinger', 'emden', 'v25', 'v25'], teamB: ['warspite', 'warspite', 'dreadnought', 'dreadnought'] },
+      { label: '航母特混大舰队(7v7)', mapId: 'open_ocean', teamA: ['akagi', 'akagi', 'yamato', 'bismarck', 'prinz_eugen', 'fletcher', 's100'], teamB: ['enterprise', 'enterprise', 'iowa', 'hood', 'warspite', 'fletcher', 'fletcher'] },
     ];
 
     const getName = (cid: ShipClassId) =>
@@ -440,15 +457,28 @@ export class BattleHUD {
       SHIP_CATALOG.find((m) => m.classId === cid)?.categoryCn ?? '';
 
     const render = () => {
-      const canStart = roster.teamA.length > 0 && roster.teamB.length > 0;
+      const curMap = getMapConfig(selectedMapId);
+      // On amphibious maps with island fortresses, defender Team B may even have 0 ships (pure fortress defense!)
+      const canStart = roster.teamA.length > 0 && (roster.teamB.length > 0 || curMap.isAmphibious);
+
       this.modalEl.innerHTML = `
         <div class="modal-backdrop">
           <div class="modal-card fleet-setup-card">
-            <div class="modal-title" style="color:#f8fafc">⚓ 舰队编成与阵营分配</div>
-            <div class="modal-subtitle">自由添加航母、一战/二战战列舰、战巡、巡洋舰、驱逐舰与鱼雷艇（每方最多 ${maxPerFleet} 艘，可在 battle-config.json 调整）</div>
+            <div class="modal-title" style="color:#f8fafc">⚓ 战场地图与舰队编成</div>
+            <div class="modal-subtitle">选择海战/两栖登陆地图，并自由配置双方舰队（每方最多 ${maxPerFleet} 艘）</div>
+
+            <div class="map-selector-bar">
+              ${MAP_CATALOG.map(
+                (m) => `
+                <button class="map-card-btn ${m.id === selectedMapId ? 'active' : ''}" data-map-id="${m.id}">
+                  <div class="map-card-name">${m.isAmphibious ? '🏝' : '🌊'} ${m.name}</div>
+                  <div class="map-card-sub">${m.subtitle}</div>
+                </button>`
+              ).join('')}
+            </div>
 
             <div class="preset-bar">
-              <span class="preset-label">快速预设：</span>
+              <span class="preset-label">经典战役预设：</span>
               ${presets
                 .map(
                   (p, i) => `<button class="ctrl-btn" data-preset="${i}">${p.label}</button>`
@@ -458,7 +488,7 @@ export class BattleHUD {
 
             <div class="fleet-builder-grid">
               <div class="fleet-box fleet-box-a">
-                <div class="fleet-box-title" style="color:#ff6b4a">红方舰队 (${roster.teamA.length}/${maxPerFleet})</div>
+                <div class="fleet-box-title" style="color:#ff6b4a">红方${curMap.isAmphibious ? '进攻登陆舰队' : '舰队'} (${roster.teamA.length}/${maxPerFleet})</div>
                 <div class="fleet-list">
                   ${
                     roster.teamA.length === 0
@@ -496,11 +526,11 @@ export class BattleHUD {
               </div>
 
               <div class="fleet-box fleet-box-b">
-                <div class="fleet-box-title" style="color:#38bdf8">蓝方舰队 (${roster.teamB.length}/${maxPerFleet})</div>
+                <div class="fleet-box-title" style="color:#38bdf8">蓝方${curMap.isAmphibious ? '守岛舰队(+要塞)' : '舰队'} (${roster.teamB.length}/${maxPerFleet})</div>
                 <div class="fleet-list">
                   ${
                     roster.teamB.length === 0
-                      ? '<div class="fleet-empty">请从中间舰船库添加舰船</div>'
+                      ? `<div class="fleet-empty">${curMap.isAmphibious ? '仅由岛屿岸防要塞、机场与守备陆军驻守（也可添加护航舰）' : '请从中间舰船库添加舰船'}</div>`
                       : roster.teamB
                           .map(
                             (cid, idx) => `
@@ -517,16 +547,29 @@ export class BattleHUD {
 
             <div class="modal-actions">
               <button class="primary-restart" id="start-fleet-battle-btn" ${canStart ? '' : 'disabled'}>
-                ⚔ 开始舰队对轰
+                ${curMap.isAmphibious ? '🚤 开始两栖登陆战役' : '⚔ 开始舰队对轰'}
               </button>
             </div>
           </div>
         </div>
       `;
 
+      this.modalEl.querySelectorAll('[data-map-id]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          selectedMapId = (btn as HTMLElement).dataset.mapId as MapId;
+          const m = getMapConfig(selectedMapId);
+          if (m.recommendedRoster) {
+            roster.teamA = m.recommendedRoster.teamA.slice(0, maxPerFleet);
+            roster.teamB = m.recommendedRoster.teamB.slice(0, maxPerFleet);
+          }
+          render();
+        });
+      });
+
       this.modalEl.querySelectorAll('[data-preset]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const p = presets[Number((btn as HTMLElement).dataset.preset)];
+          selectedMapId = p.mapId;
           roster.teamA = p.teamA.slice(0, maxPerFleet);
           roster.teamB = p.teamB.slice(0, maxPerFleet);
           render();
@@ -556,12 +599,12 @@ export class BattleHUD {
       });
 
       this.modalEl.querySelector('#start-fleet-battle-btn')?.addEventListener('click', () => {
-        if (roster.teamA.length > 0 && roster.teamB.length > 0) {
+        if (canStart) {
           this.hideModal();
-          this.callbacks.onStartWithRoster({
-            teamA: [...roster.teamA],
-            teamB: [...roster.teamB],
-          });
+          this.callbacks.onStartWithRoster(
+            { teamA: [...roster.teamA], teamB: [...roster.teamB] },
+            selectedMapId
+          );
         }
       });
     };

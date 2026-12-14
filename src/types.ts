@@ -268,3 +268,71 @@ export interface FleetRosterConfig {
   teamA: ShipClassId[];
   teamB: ShipClassId[];
 }
+
+export type MapId = 'open_ocean' | 'archipelago' | 'strait_fortress' | 'iwo_jima';
+
+export type GroundUnitType = 'tank' | 'artillery' | 'infantry';
+
+export interface IslandPeakSpec {
+  /** Local offset relative to island center */
+  dx: number;
+  dz: number;
+  radiusX: number;
+  radiusZ: number;
+  height: number;
+  rotation?: number;
+}
+
+export interface IslandSpec {
+  id: string;
+  name: string;
+  x: number;
+  z: number;
+  /** Approximate collision avoidance radius for warships */
+  avoidRadius: number;
+  biome: 'volcanic_black' | 'tropical' | 'rocky';
+  peaks: IslandPeakSpec[];
+  owner: FleetSide;
+  /** Beach landing points (world coordinates) where amphibious craft come ashore */
+  beaches: Array<{ x: number; z: number; inwardX: number; inwardZ: number }>;
+  /** Coastal defense battery specs */
+  coastalBatteries: Array<{
+    id: string;
+    label: string;
+    x: number;
+    z: number;
+    caliberMm: number;
+    range: number;
+    reloadTime: number;
+  }>;
+  /** Optional island airfield */
+  airfield?: {
+    id: string;
+    label: string;
+    x: number;
+    z: number;
+    heading: number;
+    length: number;
+    aircraftReserve: number;
+    fighterReserve: number;
+  };
+  /** Initial defending ground units */
+  initialGarrison: Array<{
+    type: GroundUnitType;
+    x: number;
+    z: number;
+    label: string;
+  }>;
+}
+
+export interface MapConfig {
+  id: MapId;
+  name: string;
+  subtitle: string;
+  isAmphibious: boolean;
+  /** If true, Team A is the amphibious attacker storming Team B's islands */
+  amphibiousAttacker?: FleetSide;
+  islands: IslandSpec[];
+  recommendedRoster?: FleetRosterConfig;
+}
+
