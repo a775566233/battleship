@@ -79,10 +79,6 @@ export interface BattleConfig {
     crewCasualtyScale: number;
   };
   airOps: {
-    enterpriseBombers: number;
-    enterpriseFighters: number;
-    akagiBombers: number;
-    akagiFighters: number;
     airfieldBombers: number;
     airfieldFighters: number;
   };
@@ -128,10 +124,6 @@ export const DEFAULT_BATTLE_CONFIG: BattleConfig = {
     crewCasualtyScale: 1.0,
   },
   airOps: {
-    enterpriseBombers: 48,
-    enterpriseFighters: 24,
-    akagiBombers: 48,
-    akagiFighters: 21,
     airfieldBombers: 30,
     airfieldFighters: 18,
   },

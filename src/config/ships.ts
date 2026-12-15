@@ -2816,17 +2816,9 @@ export function createShipConfig(
       break;
     case 'enterprise':
       cfg = makeEnterprise(id, fleet);
-      if (cfg.airWing && battleCfg.airOps) {
-        cfg.airWing.totalAircraft = Math.max(0, battleCfg.airOps.enterpriseBombers);
-        cfg.airWing.fighterReserve = Math.max(0, battleCfg.airOps.enterpriseFighters);
-      }
       break;
     case 'akagi':
       cfg = makeAkagi(id, fleet);
-      if (cfg.airWing && battleCfg.airOps) {
-        cfg.airWing.totalAircraft = Math.max(0, battleCfg.airOps.akagiBombers);
-        cfg.airWing.fighterReserve = Math.max(0, battleCfg.airOps.akagiFighters);
-      }
       break;
     case 'iron_duke':
       cfg = makeIronDuke(id, fleet);

@@ -1632,19 +1632,15 @@ export class BattleHUD {
     this.modalEl.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal-card config-modal-card">
-          <div class="modal-title" style="color:#f8fafc">⚙ 战场参数与航空兵力配置</div>
-          <div class="modal-subtitle">可视化调整航母与岛屿机场飞机数量、两栖占点节奏、火炮射程与物理毁伤系数</div>
+          <div class="modal-title" style="color:#f8fafc">⚙ 战场全局参数配置</div>
+          <div class="modal-subtitle">可视化调整岛屿机场飞机数量、两栖占点节奏、火炮射程与物理毁伤系数</div>
 
           <div class="config-sections-grid">
             <div class="config-group">
-              <div class="config-group-title">✈ 航母与岛屿飞机数量</div>
-              <label class="config-field"><span>企业号 攻击机数</span><input type="number" id="cfg-ent-b" min="0" max="150" step="1" value="${cfg.airOps.enterpriseBombers}" /></label>
-              <label class="config-field"><span>企业号 战斗机数</span><input type="number" id="cfg-ent-f" min="0" max="100" step="1" value="${cfg.airOps.enterpriseFighters}" /></label>
-              <label class="config-field"><span>赤城号 攻击机数</span><input type="number" id="cfg-aka-b" min="0" max="150" step="1" value="${cfg.airOps.akagiBombers}" /></label>
-              <label class="config-field"><span>赤城号 战斗机数</span><input type="number" id="cfg-aka-f" min="0" max="100" step="1" value="${cfg.airOps.akagiFighters}" /></label>
+              <div class="config-group-title">🏝 岛屿机场与航空兵力</div>
               <label class="config-field"><span>岛屿机场 攻击机数</span><input type="number" id="cfg-af-b" min="0" max="120" step="1" value="${cfg.airOps.airfieldBombers}" /></label>
               <label class="config-field"><span>岛屿机场 战斗机数</span><input type="number" id="cfg-af-f" min="0" max="100" step="1" value="${cfg.airOps.airfieldFighters}" /></label>
-              <div style="margin-top:8px;font-size:11px;line-height:1.45;color:#8cb4d6">💡 如需调整所有参战舰船与全部 10 型航母（约克城/大黄蜂/埃塞克斯/加贺/飞龙/苍龙/翔鹤等）的飞机数与属性，请在「编队/地图 → 🔧 配置参战舰船数据」中逐舰设置。</div>
+              <div style="margin-top:10px;font-size:11px;line-height:1.5;color:#8cb4d6">💡 各航母的舰载机数量、编队波次以及所有参战舰船的物理数据，均可在「⚓ 编队/地图 → 🔧 配置参战舰船数据」中逐舰独立配置。</div>
             </div>
 
             <div class="config-group">
@@ -1710,10 +1706,6 @@ export class BattleHUD {
           directMagazineDetonationChance: num('cfg-det-ch', cfg.damageRules.directMagazineDetonationChance, 0, 0.5),
         },
         airOps: {
-          enterpriseBombers: Math.round(num('cfg-ent-b', cfg.airOps.enterpriseBombers, 0, 150)),
-          enterpriseFighters: Math.round(num('cfg-ent-f', cfg.airOps.enterpriseFighters, 0, 100)),
-          akagiBombers: Math.round(num('cfg-aka-b', cfg.airOps.akagiBombers, 0, 150)),
-          akagiFighters: Math.round(num('cfg-aka-f', cfg.airOps.akagiFighters, 0, 100)),
           airfieldBombers: Math.round(num('cfg-af-b', cfg.airOps.airfieldBombers, 0, 120)),
           airfieldFighters: Math.round(num('cfg-af-f', cfg.airOps.airfieldFighters, 0, 100)),
         },
