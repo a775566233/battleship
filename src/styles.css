@@ -734,6 +734,49 @@ body {
   color: #9cb8d1;
 }
 
+.distance-config-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 7px 10px;
+  background: rgba(56, 189, 248, 0.06);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  border-radius: 8px;
+}
+
+.distance-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.distance-inputs {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #9cb8d1;
+}
+
+.distance-inputs input[type='number'] {
+  width: 72px;
+  padding: 4px 6px;
+  font-size: 12px;
+  color: #f1f5f9;
+  background: rgba(15, 23, 42, 0.82);
+  border: 1px solid rgba(148, 188, 224, 0.35);
+  border-radius: 5px;
+  text-align: center;
+}
+
+.distance-inputs .dist-unit {
+  color: #7dd3fc;
+  font-weight: 600;
+}
+
 .fleet-builder-grid {
   display: grid;
   grid-template-columns: 220px 1fr 220px;

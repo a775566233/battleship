@@ -113,7 +113,7 @@ export const DEFAULT_BATTLE_CONFIG: BattleConfig = {
     arenaRadius: 4600,
     preferredRangeMin: 680,
     preferredRangeMax: 2350,
-    carrierStandoffRange: 2550,
+    carrierStandoffRange: 3750,
     closeInDurationSec: 90,
   },
   damageRules: {
@@ -128,12 +128,12 @@ export const DEFAULT_BATTLE_CONFIG: BattleConfig = {
     crewCasualtyScale: 1.0,
   },
   airOps: {
-    enterpriseBombers: 28,
-    enterpriseFighters: 12,
-    akagiBombers: 30,
-    akagiFighters: 12,
-    airfieldBombers: 18,
-    airfieldFighters: 12,
+    enterpriseBombers: 48,
+    enterpriseFighters: 24,
+    akagiBombers: 48,
+    akagiFighters: 21,
+    airfieldBombers: 30,
+    airfieldFighters: 18,
   },
   amphibious: {
     landingWaveIntervalSec: 14,

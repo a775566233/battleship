@@ -195,11 +195,7 @@ class NavalBattleSimulation {
         this.inSetupScreen = true;
         this.paused = true;
         this.hud.setPaused(true);
-        this.hud.showFleetSetupModal(
-          this.currentRoster,
-          this.battleConfig.simulation.maxShipsPerFleet,
-          this.currentMapId
-        );
+        this.openFleetSetupModal();
       },
       onOpenConfigModal: () => {
         const wasSetup = this.inSetupScreen;
@@ -212,11 +208,7 @@ class NavalBattleSimulation {
             this.userConfigOverride = updatedCfg;
             this.battleConfig = updatedCfg;
             if (wasSetup) {
-              this.hud.showFleetSetupModal(
-                this.currentRoster,
-                this.battleConfig.simulation.maxShipsPerFleet,
-                this.currentMapId
-              );
+              this.openFleetSetupModal();
             } else {
               this.inSetupScreen = false;
               this.startNewBattle();
@@ -231,11 +223,7 @@ class NavalBattleSimulation {
                 this.userConfigOverride = updatedCfg;
                 this.battleConfig = updatedCfg;
                 if (wasSetup) {
-                  this.hud.showFleetSetupModal(
-                    this.currentRoster,
-                    this.battleConfig.simulation.maxShipsPerFleet,
-                    this.currentMapId
-                  );
+                  this.openFleetSetupModal();
                 } else {
                   this.inSetupScreen = false;
                   this.startNewBattle();
@@ -247,11 +235,7 @@ class NavalBattleSimulation {
               },
               () => {
                 if (wasSetup) {
-                  this.hud.showFleetSetupModal(
-                    this.currentRoster,
-                    this.battleConfig.simulation.maxShipsPerFleet,
-                    this.currentMapId
-                  );
+                  this.openFleetSetupModal();
                 } else {
                   this.inSetupScreen = false;
                   this.paused = false;
@@ -262,11 +246,7 @@ class NavalBattleSimulation {
           },
           () => {
             if (wasSetup) {
-              this.hud.showFleetSetupModal(
-                this.currentRoster,
-                this.battleConfig.simulation.maxShipsPerFleet,
-                this.currentMapId
-              );
+              this.openFleetSetupModal();
             } else {
               this.inSetupScreen = false;
               this.paused = false;
@@ -275,9 +255,24 @@ class NavalBattleSimulation {
           }
         );
       },
-      onStartWithRoster: (roster, mapId) => {
+      onStartWithRoster: (roster, mapId, startDistanceRange) => {
         this.currentRoster = roster;
         this.currentMapId = mapId;
+        if (startDistanceRange) {
+          const minD = Math.max(800, Math.min(8000, Math.round(startDistanceRange.min)));
+          const maxD = Math.max(minD, Math.min(8000, Math.round(startDistanceRange.max)));
+          const baseCfg = this.userConfigOverride ?? this.battleConfig;
+          const updated: BattleConfig = {
+            ...baseCfg,
+            simulation: {
+              ...baseCfg.simulation,
+              startDistanceMin: minD,
+              startDistanceMax: maxD,
+            },
+          };
+          this.userConfigOverride = updated;
+          this.battleConfig = updated;
+        }
         this.inSetupScreen = false;
         this.startNewBattle();
       },
@@ -355,6 +350,18 @@ class NavalBattleSimulation {
     });
   }
 
+  private openFleetSetupModal(): void {
+    this.hud.showFleetSetupModal(
+      this.currentRoster,
+      this.battleConfig.simulation.maxShipsPerFleet,
+      this.currentMapId,
+      {
+        min: this.battleConfig.simulation.startDistanceMin,
+        max: this.battleConfig.simulation.startDistanceMax,
+      }
+    );
+  }
+
   private toggleXRay(): void {
     this.xrayMode = !this.xrayMode;
     this.hud.setXRayActive(this.xrayMode);
@@ -406,10 +413,11 @@ class NavalBattleSimulation {
     this.paused = openSetupOverlay;
     this.hud.setPaused(this.paused);
 
-    // Randomized battle axis on Open Ocean; structured offshore amphibious approach on Island Maps!
-    const minD = this.battleConfig.simulation.startDistanceMin;
-    const maxD = Math.max(minD + 50, this.battleConfig.simulation.startDistanceMax);
-    const startDist = mapCfg.isAmphibious ? 3700 : minD + Math.random() * (maxD - minD);
+    // User-configurable initial engagement distance (exact when min === max, randomized inside [min, max] otherwise!)
+    const minD = Math.max(800, this.battleConfig.simulation.startDistanceMin);
+    const maxD = Math.max(minD, this.battleConfig.simulation.startDistanceMax);
+    const configuredDist = minD === maxD ? minD : minD + Math.random() * (maxD - minD);
+    const startDist = configuredDist;
     const axisAngle = mapCfg.isAmphibious ? 0 : Math.random() * Math.PI * 2;
     const dirX = Math.cos(axisAngle);
     const dirZ = Math.sin(axisAngle);
@@ -418,6 +426,46 @@ class NavalBattleSimulation {
     const halfD = startDist * 0.5;
     const sideSign = Math.random() < 0.5 ? 1 : -1;
     const islandObs = this.terrain.getIslandObstacles();
+
+    // Auto-expand effective arena radius if user configured a large initial engagement distance!
+    const effectiveArenaRadius = Math.max(
+      this.battleConfig.ai.arenaRadius,
+      Math.round(startDist * 0.72 + 1500)
+    );
+    const runtimeBattleCfg: BattleConfig =
+      effectiveArenaRadius !== this.battleConfig.ai.arenaRadius
+        ? {
+            ...this.battleConfig,
+            ai: {
+              ...this.battleConfig.ai,
+              arenaRadius: effectiveArenaRadius,
+            },
+          }
+        : this.battleConfig;
+
+    // For amphibious maps with fixed fleetSpawns, optionally rescale spawn separation along their axis when user changes start distance!
+    const scaledFleetSpawns: Partial<Record<FleetSide, { x: number; z: number; heading: number }>> = {};
+    if (mapCfg.fleetSpawns?.teamA && mapCfg.fleetSpawns?.teamB) {
+      const a = mapCfg.fleetSpawns.teamA;
+      const b = mapCfg.fleetSpawns.teamB;
+      const midX = (a.x + b.x) * 0.5;
+      const midZ = (a.z + b.z) * 0.5;
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const curD = Math.max(1, Math.hypot(dx, dz));
+      const nx = dx / curD;
+      const nz = dz / curD;
+      const targetHalf = startDist * 0.5;
+      scaledFleetSpawns.teamA = { x: midX - nx * targetHalf, z: midZ - nz * targetHalf, heading: a.heading };
+      scaledFleetSpawns.teamB = { x: midX + nx * targetHalf, z: midZ + nz * targetHalf, heading: b.heading };
+    } else if (mapCfg.fleetSpawns?.teamA) {
+      const a = mapCfg.fleetSpawns.teamA;
+      const d0 = Math.max(1, Math.hypot(a.x, a.z));
+      const targetR = Math.max(1200, startDist * 0.65);
+      scaledFleetSpawns.teamA = { x: (a.x / d0) * targetR, z: (a.z / d0) * targetR, heading: a.heading };
+    } else if (mapCfg.fleetSpawns?.teamB) {
+      scaledFleetSpawns.teamB = { ...mapCfg.fleetSpawns.teamB };
+    }
 
     const pushOutOfIslands = (x: number, z: number): [number, number] => {
       let cx = x;
@@ -436,26 +484,37 @@ class NavalBattleSimulation {
       return [cx, cz];
     };
 
-    this.commanderA = new FleetCommander('teamA', this.battleConfig.ai);
-    this.commanderB = new FleetCommander('teamB', this.battleConfig.ai);
+    this.commanderA = new FleetCommander('teamA', runtimeBattleCfg.ai);
+    this.commanderB = new FleetCommander('teamB', runtimeBattleCfg.ai);
 
     // Spawn both fleets in authentic Single-Column Line-of-Battle (单纵阵战列线) formations!
     const spawnFleet = (fleet: FleetSide, classIds: FleetRosterConfig['teamA'], sign: number) => {
       const list: Battleship[] = [];
-      // Heavy line ships first (BB/BC/CA), escorts (DD/TB) on engaged flank
+      // Heavy line ships first (BB/BC), cruisers next (CA/CL), carriers (CV) sheltered deep astern, escorts (DD/TB) on flank
       const sorted = [...classIds].sort((a, b) => {
         const rank = (c: string) =>
-          c === 'yamato' || c === 'bismarck' || c === 'iowa' || c === 'hood' || c === 'warspite' || c === 'dreadnought' || c === 'derfflinger' || c === 'scharnhorst'
+          c === 'yamato' ||
+          c === 'bismarck' ||
+          c === 'iowa' ||
+          c === 'hood' ||
+          c === 'warspite' ||
+          c === 'dreadnought' ||
+          c === 'derfflinger' ||
+          c === 'scharnhorst' ||
+          c === 'iron_duke' ||
+          c === 'vittorio_veneto' ||
+          c === 'richelieu' ||
+          c === 'kongo'
             ? 0
-            : c === 'prinz_eugen' || c === 'emden'
+            : c === 'prinz_eugen' || c === 'emden' || c === 'helena'
             ? 1
-            : c === 'enterprise' || c === 'akagi'
+            : c === 'enterprise' || c === 'akagi' || c === 'illustrious'
             ? 2
             : 3;
         return rank(a) - rank(b);
       });
 
-      const customSpawn = mapCfg.fleetSpawns?.[fleet];
+      const customSpawn = scaledFleetSpawns[fleet];
       const lineHeading = customSpawn
         ? customSpawn.heading
         : Math.atan2(perpX * sideSign, perpZ * sideSign) + sign * 0.14;
@@ -470,8 +529,8 @@ class NavalBattleSimulation {
       const columnSpacing = 365;
 
       sorted.forEach((cid, idx) => {
-        const cfg = createShipConfig(cid, fleet, idx, this.battleConfig);
-        const ship = new Battleship(cfg, this.battleConfig);
+        const cfg = createShipConfig(cid, fleet, idx, runtimeBattleCfg);
+        const ship = new Battleship(cfg, runtimeBattleCfg);
         const isEscort = cfg.category === 'DD' || cfg.category === 'TB';
         const isCarrier = cfg.category === 'CV';
 
@@ -481,10 +540,19 @@ class NavalBattleSimulation {
         const anchorZ = customSpawn ? customSpawn.z : sign * dirZ * halfD;
 
         if (isCarrier && sorted.some((c) => c !== 'enterprise' && c !== 'akagi' && c !== 'illustrious')) {
-          const rearDir = sign;
-          const asternDist = carrierIdx * 360 + 120;
-          x = anchorX + (customSpawn ? -lineRightX * 260 : sign * dirX * 260 + lineRightX * rearDir * 120) - lineFwdX * asternDist;
-          z = anchorZ + (customSpawn ? -lineRightZ * 260 : sign * dirZ * 260 + lineRightZ * rearDir * 120) - lineFwdZ * asternDist;
+          // Place carriers deep behind friendly battle line (~650m further from enemy guns!)
+          const asternDist = carrierIdx * 390 + 180;
+          let awayX = sign * dirX;
+          let awayZ = sign * dirZ;
+          if (customSpawn) {
+            const dFromOrigin = Math.hypot(customSpawn.x, customSpawn.z);
+            if (dFromOrigin > 1) {
+              awayX = customSpawn.x / dFromOrigin;
+              awayZ = customSpawn.z / dFromOrigin;
+            }
+          }
+          x = anchorX + awayX * 650 - lineFwdX * asternDist;
+          z = anchorZ + awayZ * 650 - lineFwdZ * asternDist;
           carrierIdx++;
         } else if (!isEscort || sorted.every((c) => c === 'fletcher' || c === 's100' || c === 'v25' || c === 'shimakaze')) {
           const asternDist = lineIdx * columnSpacing;
@@ -521,8 +589,8 @@ class NavalBattleSimulation {
       time: 0,
       severity: 'info',
       text: mapCfg.isAmphibious
-        ? `🏝 【${mapCfg.name}】两栖登陆战役打响！红方舰队 ${this.teamA.length} 艘发起抢滩登陆与对岸炮击！`
-        : `⚔ 舰队遭遇战打响！红方 ${this.teamA.length} 艘 vs 蓝方 ${this.teamB.length} 艘，初始距离 ${Math.round(startDist)} m。`,
+        ? `🏝 【${mapCfg.name}】两栖登陆战役打响！红方舰队 ${this.teamA.length} 艘发起抢滩登陆（设定初始交战距离 ${Math.round(startDist)} m）！`
+        : `⚔ 舰队遭遇战打响！红方 ${this.teamA.length} 艘 vs 蓝方 ${this.teamB.length} 艘，初始交战距离 ${Math.round(startDist)} m。`,
     });
 
     const { mid, span } = this.computeFleetBounds();
@@ -548,11 +616,7 @@ class NavalBattleSimulation {
     this.initialized = true;
 
     if (openSetupOverlay) {
-      this.hud.showFleetSetupModal(
-        this.currentRoster,
-        this.battleConfig.simulation.maxShipsPerFleet,
-        this.currentMapId
-      );
+      this.openFleetSetupModal();
     }
   }
 
@@ -639,10 +703,11 @@ class NavalBattleSimulation {
       // Carrier Strike & Fighter CAP Launches (strikes enemy ships OR island bunkers/airfields!)
       if (ship.config.airWing) {
         if (target || groundTarget) {
+          const activeStrike = this.airWing.getActiveStrikeCountForCarrier(ship.config.id);
           const wave = ship.tryLaunchAirWave(
             dt,
             target ?? (groundTarget ? ({ position: groundTarget.position, isSinking: () => false } as Battleship) : null),
-            activeAirborne
+            activeStrike
           );
           if (wave) {
             this.airWing.launchSquadron(

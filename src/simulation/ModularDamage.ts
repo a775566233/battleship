@@ -44,60 +44,61 @@ export function applyAircraftModularHit(
   dmg: number,
   isShrapnel: boolean
 ): { hitPartCn: string; fatalReason: string | null; wingSnapped: 'none' | 'left' | 'right'; ignited: boolean } {
-  // Convert legacy damage scale (~20-60) into physical module structural damage (0..1)
-  const impact = THREE.MathUtils.clamp(dmg / 68, 0.14, 1.35);
+  // Convert blast/cannon energy into physical module structural damage (0..1):
+  // Outer flak shrapnel causes progressive skin/wing/fuel damage; close bursts or heavy cannon rounds sever wings/engines!
+  const impact = THREE.MathUtils.clamp(dmg / 84, 0.08, 1.35);
   const r = Math.random();
   let hitPartCn = '机身蒙皮';
   let ignited = false;
   let wingSnapped: 'none' | 'left' | 'right' = 'none';
 
-  // Shrapnel hits wider control surfaces/wings; direct cannon rounds penetrate engine/pilot/fuel more
-  const hitCount = isShrapnel ? 2 : 1;
+  // Only strong near-burst shrapnel fragments hit 2 separate modules; peripheral shrapnel hits 1
+  const hitCount = isShrapnel && impact >= 0.30 ? 2 : 1;
   for (let h = 0; h < hitCount; h++) {
     const roll = h === 0 ? r : Math.random();
-    const mult = h === 0 ? 1.0 : 0.55;
+    const mult = h === 0 ? 1.0 : 0.45;
 
     if (roll < 0.24) {
-      st.engine = Math.max(0, st.engine - impact * 0.72 * mult);
+      st.engine = Math.max(0, st.engine - impact * 0.68 * mult);
       hitPartCn = st.engine <= 0.05 ? '发动机报废停转' : '发动机受损';
-      if (st.engine < 0.45 && Math.random() < 0.35) {
+      if (st.engine < 0.45 && Math.random() < 0.30) {
         st.fuelFire = true;
         ignited = true;
       }
     } else if (roll < 0.44) {
-      st.leftWing = Math.max(0, st.leftWing - impact * 0.76 * mult);
+      st.leftWing = Math.max(0, st.leftWing - impact * 0.72 * mult);
       hitPartCn = st.leftWing <= 0.05 ? '左翼折断' : '左翼翼梁受损';
       if (st.leftWing <= 0.05 && st.snappedWing === 'none') {
         st.snappedWing = 'left';
         wingSnapped = 'left';
       }
     } else if (roll < 0.64) {
-      st.rightWing = Math.max(0, st.rightWing - impact * 0.76 * mult);
+      st.rightWing = Math.max(0, st.rightWing - impact * 0.72 * mult);
       hitPartCn = st.rightWing <= 0.05 ? '右翼折断' : '右翼翼梁受损';
       if (st.rightWing <= 0.05 && st.snappedWing === 'none') {
         st.snappedWing = 'right';
         wingSnapped = 'right';
       }
     } else if (roll < 0.79) {
-      st.fuelTank = Math.max(0, st.fuelTank - impact * 0.78 * mult);
+      st.fuelTank = Math.max(0, st.fuelTank - impact * 0.72 * mult);
       hitPartCn = '机翼/机身油箱击穿';
-      if (st.fuelTank < 0.68 && Math.random() < 0.58) {
+      if (st.fuelTank < 0.62 && Math.random() < 0.46) {
         st.fuelFire = true;
         ignited = true;
         hitPartCn = '油箱起火燃烧';
       }
     } else if (roll < 0.91) {
-      st.tail = Math.max(0, st.tail - impact * 0.80 * mult);
+      st.tail = Math.max(0, st.tail - impact * 0.76 * mult);
       hitPartCn = st.tail <= 0.05 ? '尾翼舵面炸毁' : '尾翼受损';
     } else if (roll < 0.965) {
-      st.armament = Math.max(0, st.armament - impact * 0.85 * mult);
+      st.armament = Math.max(0, st.armament - impact * 0.80 * mult);
       hitPartCn = '航炮/挂架受损';
     } else {
-      if (impact > 0.38) {
+      if (impact > 0.46) {
         st.pilotAlive = false;
         hitPartCn = '飞行员中弹阵亡';
       } else {
-        st.engine = Math.max(0, st.engine - impact * 0.4);
+        st.engine = Math.max(0, st.engine - impact * 0.35);
         hitPartCn = '座舱防弹风挡受创';
       }
     }
@@ -109,7 +110,7 @@ export function applyAircraftModularHit(
     else if (st.snappedWing !== 'none') st.fatalReason = st.snappedWing === 'left' ? '左翼折断螺旋坠毁' : '右翼折断螺旋坠毁';
     else if (st.tail <= 0.05) st.fatalReason = '尾翼炸毁俯仰失控';
     else if (st.engine <= 0.04) st.fatalReason = '发动机报废失速坠海';
-    else if (st.leftWing + st.rightWing < 0.75) st.fatalReason = '双翼严重破损失去升力';
+    else if (st.leftWing + st.rightWing < 0.55) st.fatalReason = '双翼严重破损失去升力';
   }
 
   return { hitPartCn, fatalReason: st.fatalReason, wingSnapped, ignited };

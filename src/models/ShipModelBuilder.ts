@@ -1569,12 +1569,13 @@ export function buildHistoricalShipModel(config: ShipConfig): BuiltShipModel {
     addRing(torpTurret.maxRange, 0x22d3ee, 0.44, `${torpTurret.caliberMm}mm 鱼雷发射管`, `水下直航射程 ${torpTurret.maxRange} m`);
   }
   if (bestAATurret && bestAATurret.aaRange) {
+    const ceilStr = bestAATurret.aaCeiling ? ` · 射高 ${bestAATurret.aaCeiling} m` : '';
     addRing(
       bestAATurret.aaRange,
       0xc084fc,
       0.34,
       `对空防空圈 (${bestAATurret.caliberMm}mm)`,
-      `${fuzeCn(bestAATurret.aaFuze)} · 防空半径 ${bestAATurret.aaRange} m`
+      `${fuzeCn(bestAATurret.aaFuze)} · 防空半径 ${bestAATurret.aaRange} m${ceilStr}`
     );
   }
 

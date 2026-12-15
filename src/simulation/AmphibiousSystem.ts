@@ -1639,9 +1639,9 @@ export class AmphibiousManager {
 
       af.fighterTimer -= dt * towerRate;
       if (af.fighterTimer <= 0 && af.fighterReserve > 0) {
-        const cnt = Math.min(2, af.fighterReserve);
+        const cnt = Math.min(4, af.fighterReserve);
         af.fighterReserve -= cnt;
-        af.fighterTimer = 26;
+        af.fighterTimer = 28;
         airLaunches.push({
           fleet: af.fleet,
           label: af.label,
@@ -1660,12 +1660,12 @@ export class AmphibiousManager {
         if (role === 'dive_bomber' && af.diveBomberReserve <= 0) role = 'torp_bomber';
         if (role === 'torp_bomber' && af.torpBomberReserve <= 0) role = 'dive_bomber';
 
-        const cnt = role === 'dive_bomber' ? Math.min(3, af.diveBomberReserve) : Math.min(3, af.torpBomberReserve);
+        const cnt = role === 'dive_bomber' ? Math.min(6, af.diveBomberReserve) : Math.min(6, af.torpBomberReserve);
         if (cnt > 0) {
           if (role === 'dive_bomber') af.diveBomberReserve -= cnt;
           else af.torpBomberReserve -= cnt;
           af.nextStrikeRole = role === 'dive_bomber' ? 'torp_bomber' : 'dive_bomber';
-          af.launchTimer = 24;
+          af.launchTimer = 27;
           const target = enemyShips[Math.floor(Math.random() * enemyShips.length)];
           airLaunches.push({
             fleet: af.fleet,

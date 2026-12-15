@@ -155,8 +155,9 @@ export class ShipNavigationAI {
       targetThrottle = fleetOrder.recommendedThrottle;
       tacticalState = fleetOrder.tacticLabel;
 
-      // Hard anti-separation leash even in formation
-      if (dist > maxCombatDist) {
+      // Hard anti-separation leash for surface gunships ONLY — NEVER force an Aircraft Carrier to charge into enemy guns!
+      const isCarrierStandoff = fleetOrder.role === 'carrier_standoff' || this.category === 'CV';
+      if (!isCarrierStandoff && dist > maxCombatDist) {
         const interceptPoint = enemyPos.clone().addScaledVector(enemyVel, 6.0);
         desiredHeading = Math.atan2(interceptPoint.x - selfPos.x, interceptPoint.z - selfPos.z);
         targetThrottle = 1.0;
@@ -164,8 +165,8 @@ export class ShipNavigationAI {
       } else if (dist < minSafeDist) {
         const awayOffset = this.preferredSide * (Math.PI * 0.72);
         desiredHeading = normalizeAngle(bearingToEnemy + awayOffset);
-        targetThrottle = 0.94;
-        tacticalState = '近距防碰撞转向';
+        targetThrottle = 0.96;
+        tacticalState = isCarrierStandoff ? '航母近距紧急脱离' : '近距防碰撞转向';
       }
     } else {
       const closeProgress = Math.min(1, battleTime / Math.max(10, this.aiConfig.closeInDurationSec));
@@ -197,13 +198,28 @@ export class ShipNavigationAI {
       }
     }
 
-    // 2. Soft arena boundary leash (keeps fleets inside ocean arena)
+    // 2. Soft arena boundary leash (keeps fleets inside ocean arena; carriers get an outer operating buffer & steer tangentially!)
     const distFromOrigin = Math.hypot(selfPos.x, selfPos.z);
-    if (distFromOrigin > arenaRadius) {
+    const effectiveLimit = this.category === 'CV' ? arenaRadius * 1.15 : arenaRadius;
+    if (distFromOrigin > effectiveLimit) {
       const toCenter = Math.atan2(-selfPos.x, -selfPos.z);
-      const pull = THREE.MathUtils.clamp((distFromOrigin - arenaRadius) / 550, 0, 0.82);
-      const deltaCenter = normalizeAngle(toCenter - desiredHeading);
-      desiredHeading = normalizeAngle(desiredHeading + deltaCenter * pull);
+      if (this.category === 'CV') {
+        const tangentA = normalizeAngle(toCenter + Math.PI * 0.42);
+        const tangentB = normalizeAngle(toCenter - Math.PI * 0.42);
+        const bearingAwayFromEnemy = normalizeAngle(bearingToEnemy + Math.PI);
+        const pickTangent =
+          Math.abs(normalizeAngle(tangentA - bearingAwayFromEnemy)) <=
+          Math.abs(normalizeAngle(tangentB - bearingAwayFromEnemy))
+            ? tangentA
+            : tangentB;
+        const pull = THREE.MathUtils.clamp((distFromOrigin - effectiveLimit) / 600, 0, 0.88);
+        const delta = normalizeAngle(pickTangent - desiredHeading);
+        desiredHeading = normalizeAngle(desiredHeading + delta * pull);
+      } else {
+        const pull = THREE.MathUtils.clamp((distFromOrigin - effectiveLimit) / 550, 0, 0.82);
+        const deltaCenter = normalizeAngle(toCenter - desiredHeading);
+        desiredHeading = normalizeAngle(desiredHeading + deltaCenter * pull);
+      }
     }
 
     // 2b. Authoritative Island / Coastline Grounding Avoidance (ships orbit offshore & never sail through land!)

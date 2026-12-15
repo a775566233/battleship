@@ -262,24 +262,163 @@ export class FleetCommander {
       });
     });
 
-    // ===== 4. AIRCRAFT CARRIERS (CV): STANDOFF AIR OPERATIONS POSITIONING =====
-    const baseStandoff = this.aiConfig.carrierStandoffRange ?? 2550;
+    // ===== 4. AIRCRAFT CARRIERS (CV): THREAT-AWARE STANDOFF & HEAVY-GUN EVASION =====
+    const baseStandoff = this.aiConfig.carrierStandoffRange ?? 3750;
+    const arenaRadius = this.aiConfig.arenaRadius ?? 4600;
+
+    // Friendly surface screen centroid (BB/BC/CA/CL) so carriers shelter behind friendly battle line when available
+    const friendlyLineCenter = new THREE.Vector3();
+    if (lineShips.length > 0) {
+      for (const s of lineShips) friendlyLineCenter.add(s.position);
+      friendlyLineCenter.divideScalar(lineShips.length);
+    }
+
     carriers.forEach((cv, idx) => {
-      const toEnemy = new THREE.Vector3().subVectors(enemyCenter, cv.position);
-      const dist = toEnemy.length();
-      const bearing = Math.atan2(toEnemy.x, toEnemy.z);
-      const preferredStandoff = baseStandoff + idx * 240;
-      const err = THREE.MathUtils.clamp((dist - preferredStandoff) / 560, -0.68, 0.68);
-      // Orbit smoothly at configurable standoff range (never flees off map, stays in air strike range!)
-      const desiredHeading = normalizeAngle(bearing - this.crossSide * (Math.PI * 0.5 - err * 0.72));
+      const strikeRange = cv.config.airWing?.strikeRange ?? 3800;
+      const hasStrikePlanes = cv.aircraftReserve > 0;
+
+      // Evaluate every active enemy surface combatant's real gun threat against this carrier!
+      let worstGunThreat: Battleship | null = null;
+      let worstThreatMargin = Infinity; // negative = inside enemy main gun range!
+      let worstThreatGunRange = 0;
+      let nearestEnemy: Battleship = enemyRefList[0];
+      let nearestEnemyDist = Infinity;
+
+      for (const e of enemyRefList) {
+        const d = cv.position.distanceTo(e.position);
+        if (d < nearestEnemyDist) {
+          nearestEnemyDist = d;
+          nearestEnemy = e;
+        }
+        const isSurfaceGunship =
+          e.config.category === 'BB' ||
+          e.config.category === 'BC' ||
+          e.config.category === 'CA' ||
+          e.config.category === 'CL';
+        const isFastRaider = e.config.category === 'DD' || e.config.category === 'TB';
+        if (!isSurfaceGunship && !isFastRaider) continue;
+
+        const eGunRange = e.getMainGunCapability().maxRange;
+        // Heavy gunships threaten out to full main gun range; fast raiders threaten inside ~2100m
+        const dangerRange = isSurfaceGunship ? Math.max(2200, eGunRange) : Math.max(1550, eGunRange);
+        const margin = d - dangerRange;
+        if (margin < worstThreatMargin) {
+          worstThreatMargin = margin;
+          worstGunThreat = e;
+          worstThreatGunRange = dangerRange;
+        }
+      }
+
+      const toEnemyCenter = new THREE.Vector3().subVectors(enemyCenter, cv.position);
+      const distCenter = toEnemyCenter.length();
+      const bearingCenter = Math.atan2(toEnemyCenter.x, toEnemyCenter.z);
+
+      const threatShip = worstGunThreat ?? nearestEnemy;
+      const distToThreat = cv.position.distanceTo(threatShip.position);
+      // Predict closing speed so carrier starts turning away BEFORE slow turn inertia lets enemy BB enter gun range!
+      const toThreatDir = new THREE.Vector3().subVectors(threatShip.position, cv.position).setY(0).normalize();
+      const relVelTowardThreat = new THREE.Vector3().subVectors(cv.velocity, threatShip.velocity).dot(toThreatDir);
+      const closingLead = Math.max(0, relVelTowardThreat) * 14;
+
+      // Ideal carrier operating distance: comfortably outside enemy big-gun range, yet inside own air wing strike range!
+      const extraBuffer = cv.flightDeckBlocked || !hasStrikePlanes ? 900 : 520;
+      const gunSafeDist = worstGunThreat ? worstThreatGunRange + extraBuffer : baseStandoff;
+      const maxOpsRange = hasStrikePlanes && !cv.flightDeckBlocked
+        ? Math.max(gunSafeDist, strikeRange * 0.92)
+        : Math.max(gunSafeDist, baseStandoff + 700);
+      const preferredStandoff = Math.min(
+        maxOpsRange,
+        Math.max(baseStandoff, gunSafeDist) + idx * 240
+      );
+
+      let desiredHeading: number;
+      let recommendedThrottle = 0.86;
+      let tacticLabel = cv.flightDeckBlocked ? '甲板起火·全速规避抢修' : '航母防区外放飞作业';
+
+      const insideDangerZone =
+        (worstGunThreat !== null && distToThreat < worstThreatGunRange + 360 + closingLead) ||
+        (nearestEnemy.config.category !== 'CV' && nearestEnemyDist < 2200);
+
+      if (insideDangerZone) {
+        // ACTIVE EVASION: Turn sharply away from approaching heavy gunship at flank speed!
+        const awayX = cv.position.x - threatShip.position.x;
+        const awayZ = cv.position.z - threatShip.position.z;
+        const awayBearing = Math.atan2(awayX, awayZ);
+
+        // Only curve along arena boundary when genuinely close to the edge (0.90+), using a gentle arc so pursuers can't cut inside!
+        const distOrigin = Math.hypot(cv.position.x, cv.position.z);
+        if (distOrigin > arenaRadius * 0.90) {
+          const toOrigin = Math.atan2(-cv.position.x, -cv.position.z);
+          const edgeRatio = THREE.MathUtils.clamp((distOrigin - arenaRadius * 0.90) / (arenaRadius * 0.25), 0, 1);
+          const curveAngle = THREE.MathUtils.lerp(0.22 * Math.PI, 0.36 * Math.PI, edgeRatio);
+          const tangA = normalizeAngle(awayBearing + curveAngle);
+          const tangB = normalizeAngle(awayBearing - curveAngle);
+          const scoreHeading = (h: number) => {
+            const diffCenter = Math.abs(normalizeAngle(h - toOrigin));
+            let s = -diffCenter;
+            if (lineShips.length > 0) {
+              const toLine = Math.atan2(
+                friendlyLineCenter.x - cv.position.x,
+                friendlyLineCenter.z - cv.position.z
+              );
+              s -= Math.abs(normalizeAngle(h - toLine)) * 0.35;
+            }
+            return s;
+          };
+          desiredHeading = scoreHeading(tangA) >= scoreHeading(tangB) ? tangA : tangB;
+          tacticLabel = '航母高速绕航·规避主炮射程';
+        } else {
+          // Run cleanly away from enemy gunfire (sheltering behind friendly battle line if present)
+          let evadeHeading = awayBearing;
+          if (lineShips.length > 0) {
+            const enemyToLine = new THREE.Vector3().subVectors(friendlyLineCenter, threatShip.position).setY(0);
+            if (enemyToLine.lengthSq() > 1) {
+              enemyToLine.normalize();
+              const shelterPt = friendlyLineCenter.clone().addScaledVector(enemyToLine, 1400);
+              const toShelter = Math.atan2(shelterPt.x - cv.position.x, shelterPt.z - cv.position.z);
+              const delta = normalizeAngle(toShelter - awayBearing);
+              if (Math.abs(delta) < Math.PI * 0.42) {
+                evadeHeading = normalizeAngle(awayBearing + delta * 0.32);
+              }
+            }
+          }
+          desiredHeading = normalizeAngle(evadeHeading + Math.sin(battleTime * 0.16 + idx) * 0.08);
+          tacticLabel =
+            worstGunThreat && distToThreat < worstThreatGunRange
+              ? '紧急脱离敌舰主炮火力!'
+              : '航母全速拉距·规避炮战';
+        }
+        recommendedThrottle = 1.0;
+      } else if (hasStrikePlanes && !cv.flightDeckBlocked && nearestEnemyDist > strikeRange * 0.93) {
+        // Beyond own air-wing strike range: cautiously close on an oblique angle just enough to launch waves
+        const closeOffset = this.crossSide * 0.42;
+        desiredHeading = normalizeAngle(bearingCenter - closeOffset);
+        recommendedThrottle = 0.88;
+        tacticLabel = '航母机动至放飞射程';
+      } else {
+        // Golden Standoff Zone: orbit safely outside enemy main guns while launching air strikes!
+        const refDist = worstGunThreat ? distToThreat : distCenter;
+        const refBearing = worstGunThreat
+          ? Math.atan2(threatShip.position.x - cv.position.x, threatShip.position.z - cv.position.z)
+          : bearingCenter;
+        const err = THREE.MathUtils.clamp((refDist - preferredStandoff) / 520, -0.85, 0.48);
+        desiredHeading = normalizeAngle(refBearing - this.crossSide * (Math.PI * 0.5 - err * 0.78));
+        recommendedThrottle = err < -0.15 ? 0.96 : 0.80;
+        tacticLabel = cv.flightDeckBlocked
+          ? '甲板起火·防区外抢修'
+          : !hasStrikePlanes
+          ? '机库耗尽·远距机动避战'
+          : '航母防区外放飞作业';
+      }
+
       orders.set(cv.config.id, {
         role: 'carrier_standoff',
         waypoint: cv.position
           .clone()
-          .add(new THREE.Vector3(Math.sin(desiredHeading) * 400, 0, Math.cos(desiredHeading) * 400)),
+          .add(new THREE.Vector3(Math.sin(desiredHeading) * 450, 0, Math.cos(desiredHeading) * 450)),
         desiredHeading,
-        recommendedThrottle: 0.82,
-        tacticLabel: cv.flightDeckBlocked ? '甲板起火·规避抢修' : '航母防区外放飞作业',
+        recommendedThrottle,
+        tacticLabel,
       });
     });
 

@@ -37,7 +37,11 @@ export interface HUDCallbacks {
   onSandboxTemplate: (tpl: 'blank' | 'default' | 'iwo_jima') => void;
   onSandboxPlay: (openFleetSetup: boolean) => void;
   onSandboxCancel: () => void;
-  onStartWithRoster: (roster: FleetRosterConfig, mapId: MapId) => void;
+  onStartWithRoster: (
+    roster: FleetRosterConfig,
+    mapId: MapId,
+    startDistanceRange?: { min: number; max: number }
+  ) => void;
   onContinueUntilSunk: () => void;
   onRestart: () => void;
 }
@@ -833,13 +837,24 @@ export class BattleHUD {
   public showFleetSetupModal(
     initialRoster: FleetRosterConfig,
     maxPerFleet = 10,
-    initialMapId: MapId = 'open_ocean'
+    initialMapId: MapId = 'open_ocean',
+    initialStartDist: { min: number; max: number } = { min: 2200, max: 2800 }
   ): void {
     const roster: FleetRosterConfig = {
       teamA: [...initialRoster.teamA],
       teamB: [...initialRoster.teamB],
     };
     let selectedMapId: MapId = initialMapId;
+    let startDistMin = Math.round(initialStartDist.min);
+    let startDistMax = Math.max(startDistMin, Math.round(initialStartDist.max));
+
+    const distPresets: Array<{ label: string; min: number; max: number }> = [
+      { label: '近距 1200m', min: 1200, max: 1200 },
+      { label: '中距 2500m', min: 2500, max: 2500 },
+      { label: '远距 3800m', min: 3800, max: 3800 },
+      { label: '航母超视距 4800m', min: 4800, max: 4800 },
+      { label: '随机 2200~2800m', min: 2200, max: 2800 },
+    ];
 
     const presets: Array<{ label: string; mapId: MapId; teamA: ShipClassId[]; teamB: ShipClassId[] }> = [
       { label: '🏝 硫磺岛战役(1945)', mapId: 'iwo_jima', teamA: ['iowa', 'enterprise', 'helena', 'fletcher', 'fletcher'], teamB: [] },
@@ -883,6 +898,24 @@ export class BattleHUD {
                   (p, i) => `<button class="ctrl-btn" data-preset="${i}">${p.label}</button>`
                 )
                 .join('')}
+            </div>
+
+            <div class="distance-config-bar">
+              <span class="preset-label">📏 初始交战距离：</span>
+              <div class="distance-presets">
+                ${distPresets
+                  .map(
+                    (dp, i) =>
+                      `<button class="ctrl-btn ${startDistMin === dp.min && startDistMax === dp.max ? 'active' : ''}" data-dist-preset="${i}">${dp.label}</button>`
+                  )
+                  .join('')}
+              </div>
+              <div class="distance-inputs">
+                <input type="number" id="setup-dist-min" min="800" max="8000" step="100" value="${startDistMin}" title="初始交战距离下限 (m)" />
+                <span>~</span>
+                <input type="number" id="setup-dist-max" min="800" max="8000" step="100" value="${startDistMax}" title="初始交战距离上限 (m)，与下限相同即为精确固定距离" />
+                <span class="dist-unit">m</span>
+              </div>
             </div>
 
             <div class="fleet-builder-grid">
@@ -999,6 +1032,51 @@ export class BattleHUD {
         });
       });
 
+      const minInput = this.modalEl.querySelector('#setup-dist-min') as HTMLInputElement | null;
+      const maxInput = this.modalEl.querySelector('#setup-dist-max') as HTMLInputElement | null;
+      const syncDistPresetActive = () => {
+        this.modalEl.querySelectorAll('[data-dist-preset]').forEach((b) => {
+          const idx = Number((b as HTMLElement).dataset.distPreset);
+          const dp = distPresets[idx];
+          b.classList.toggle('active', startDistMin === dp.min && startDistMax === dp.max);
+        });
+      };
+
+      this.modalEl.querySelectorAll('[data-dist-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const dp = distPresets[Number((btn as HTMLElement).dataset.distPreset)];
+          startDistMin = dp.min;
+          startDistMax = dp.max;
+          if (minInput) minInput.value = String(startDistMin);
+          if (maxInput) maxInput.value = String(startDistMax);
+          syncDistPresetActive();
+        });
+      });
+
+      minInput?.addEventListener('input', () => {
+        const v = Number(minInput.value);
+        if (Number.isFinite(v)) {
+          startDistMin = Math.max(800, Math.min(8000, Math.round(v)));
+          if (startDistMax < startDistMin) {
+            startDistMax = startDistMin;
+            if (maxInput) maxInput.value = String(startDistMax);
+          }
+          syncDistPresetActive();
+        }
+      });
+
+      maxInput?.addEventListener('input', () => {
+        const v = Number(maxInput.value);
+        if (Number.isFinite(v)) {
+          startDistMax = Math.max(800, Math.min(8000, Math.round(v)));
+          if (startDistMin > startDistMax) {
+            startDistMin = startDistMax;
+            if (minInput) minInput.value = String(startDistMin);
+          }
+          syncDistPresetActive();
+        }
+      });
+
       this.modalEl.querySelector('#open-sandbox-from-setup-btn')?.addEventListener('click', () => {
         this.callbacks.onOpenSandboxEditor();
       });
@@ -1009,10 +1087,13 @@ export class BattleHUD {
 
       this.modalEl.querySelector('#start-fleet-battle-btn')?.addEventListener('click', () => {
         if (canStart) {
+          const finalMin = Math.max(800, Math.min(8000, Math.round(Number(minInput?.value ?? startDistMin) || startDistMin)));
+          const finalMax = Math.max(finalMin, Math.min(8000, Math.round(Number(maxInput?.value ?? startDistMax) || startDistMax)));
           this.hideModal();
           this.callbacks.onStartWithRoster(
             { teamA: [...roster.teamA], teamB: [...roster.teamB] },
-            selectedMapId
+            selectedMapId,
+            { min: finalMin, max: finalMax }
           );
         }
       });
@@ -1039,12 +1120,12 @@ export class BattleHUD {
           <div class="config-sections-grid">
             <div class="config-group">
               <div class="config-group-title">✈ 航母与岛屿飞机数量</div>
-              <label class="config-field"><span>企业号 攻击机数</span><input type="number" id="cfg-ent-b" min="0" max="120" step="1" value="${cfg.airOps.enterpriseBombers}" /></label>
-              <label class="config-field"><span>企业号 战斗机数</span><input type="number" id="cfg-ent-f" min="0" max="80" step="1" value="${cfg.airOps.enterpriseFighters}" /></label>
-              <label class="config-field"><span>赤城号 攻击机数</span><input type="number" id="cfg-aka-b" min="0" max="120" step="1" value="${cfg.airOps.akagiBombers}" /></label>
-              <label class="config-field"><span>赤城号 战斗机数</span><input type="number" id="cfg-aka-f" min="0" max="80" step="1" value="${cfg.airOps.akagiFighters}" /></label>
-              <label class="config-field"><span>岛屿机场 攻击机数</span><input type="number" id="cfg-af-b" min="0" max="100" step="1" value="${cfg.airOps.airfieldBombers}" /></label>
-              <label class="config-field"><span>岛屿机场 战斗机数</span><input type="number" id="cfg-af-f" min="0" max="80" step="1" value="${cfg.airOps.airfieldFighters}" /></label>
+              <label class="config-field"><span>企业号 攻击机数</span><input type="number" id="cfg-ent-b" min="0" max="150" step="1" value="${cfg.airOps.enterpriseBombers}" /></label>
+              <label class="config-field"><span>企业号 战斗机数</span><input type="number" id="cfg-ent-f" min="0" max="100" step="1" value="${cfg.airOps.enterpriseFighters}" /></label>
+              <label class="config-field"><span>赤城号 攻击机数</span><input type="number" id="cfg-aka-b" min="0" max="150" step="1" value="${cfg.airOps.akagiBombers}" /></label>
+              <label class="config-field"><span>赤城号 战斗机数</span><input type="number" id="cfg-aka-f" min="0" max="100" step="1" value="${cfg.airOps.akagiFighters}" /></label>
+              <label class="config-field"><span>岛屿机场 攻击机数</span><input type="number" id="cfg-af-b" min="0" max="120" step="1" value="${cfg.airOps.airfieldBombers}" /></label>
+              <label class="config-field"><span>岛屿机场 战斗机数</span><input type="number" id="cfg-af-f" min="0" max="100" step="1" value="${cfg.airOps.airfieldFighters}" /></label>
             </div>
 
             <div class="config-group">
@@ -1064,8 +1145,9 @@ export class BattleHUD {
               <label class="config-field"><span>全域射程倍率</span><input type="number" id="cfg-range-sc" min="0.5" max="2.5" step="0.05" value="${cfg.simulation.weaponRangeScale}" /></label>
               <label class="config-field"><span>防空炮拦截半径 (m)</span><input type="number" id="cfg-aa-range" min="300" max="2500" step="50" value="${cfg.simulation.aaRange}" /></label>
               <label class="config-field"><span>海域战区半径 (m)</span><input type="number" id="cfg-arena-r" min="1500" max="12000" step="100" value="${cfg.ai.arenaRadius}" /></label>
-              <label class="config-field"><span>初始开火距离下限 (m)</span><input type="number" id="cfg-start-min" min="800" max="6000" step="100" value="${cfg.simulation.startDistanceMin}" /></label>
-              <label class="config-field"><span>初始开火距离上限 (m)</span><input type="number" id="cfg-start-max" min="1000" max="8000" step="100" value="${cfg.simulation.startDistanceMax}" /></label>
+              <label class="config-field"><span>航母防区外距离 (m)</span><input type="number" id="cfg-cv-standoff" min="1800" max="6500" step="100" value="${cfg.ai.carrierStandoffRange}" /></label>
+              <label class="config-field"><span>初始交战距离下限 (m)</span><input type="number" id="cfg-start-min" min="800" max="8000" step="100" value="${cfg.simulation.startDistanceMin}" /></label>
+              <label class="config-field"><span>初始交战距离上限 (m)</span><input type="number" id="cfg-start-max" min="800" max="8000" step="100" value="${cfg.simulation.startDistanceMax}" /></label>
             </div>
           </div>
 
@@ -1091,12 +1173,16 @@ export class BattleHUD {
           maxShipsPerFleet: Math.round(num('cfg-max-ships', cfg.simulation.maxShipsPerFleet, 1, 15)),
           weaponRangeScale: num('cfg-range-sc', cfg.simulation.weaponRangeScale, 0.5, 2.5),
           aaRange: num('cfg-aa-range', cfg.simulation.aaRange, 300, 2500),
-          startDistanceMin: num('cfg-start-min', cfg.simulation.startDistanceMin, 800, 6000),
-          startDistanceMax: num('cfg-start-max', cfg.simulation.startDistanceMax, 1000, 8000),
+          startDistanceMin: num('cfg-start-min', cfg.simulation.startDistanceMin, 800, 8000),
+          startDistanceMax: Math.max(
+            num('cfg-start-min', cfg.simulation.startDistanceMin, 800, 8000),
+            num('cfg-start-max', cfg.simulation.startDistanceMax, 800, 8000)
+          ),
         },
         ai: {
           ...cfg.ai,
           arenaRadius: num('cfg-arena-r', cfg.ai.arenaRadius, 1500, 12000),
+          carrierStandoffRange: num('cfg-cv-standoff', cfg.ai.carrierStandoffRange, 1800, 6500),
         },
         damageRules: {
           ...cfg.damageRules,
@@ -1105,12 +1191,12 @@ export class BattleHUD {
           directMagazineDetonationChance: num('cfg-det-ch', cfg.damageRules.directMagazineDetonationChance, 0, 0.5),
         },
         airOps: {
-          enterpriseBombers: Math.round(num('cfg-ent-b', cfg.airOps.enterpriseBombers, 0, 120)),
-          enterpriseFighters: Math.round(num('cfg-ent-f', cfg.airOps.enterpriseFighters, 0, 80)),
-          akagiBombers: Math.round(num('cfg-aka-b', cfg.airOps.akagiBombers, 0, 120)),
-          akagiFighters: Math.round(num('cfg-aka-f', cfg.airOps.akagiFighters, 0, 80)),
-          airfieldBombers: Math.round(num('cfg-af-b', cfg.airOps.airfieldBombers, 0, 100)),
-          airfieldFighters: Math.round(num('cfg-af-f', cfg.airOps.airfieldFighters, 0, 80)),
+          enterpriseBombers: Math.round(num('cfg-ent-b', cfg.airOps.enterpriseBombers, 0, 150)),
+          enterpriseFighters: Math.round(num('cfg-ent-f', cfg.airOps.enterpriseFighters, 0, 100)),
+          akagiBombers: Math.round(num('cfg-aka-b', cfg.airOps.akagiBombers, 0, 150)),
+          akagiFighters: Math.round(num('cfg-aka-f', cfg.airOps.akagiFighters, 0, 100)),
+          airfieldBombers: Math.round(num('cfg-af-b', cfg.airOps.airfieldBombers, 0, 120)),
+          airfieldFighters: Math.round(num('cfg-af-f', cfg.airOps.airfieldFighters, 0, 100)),
         },
         amphibious: {
           landingWaveIntervalSec: num('cfg-wave-sec', cfg.amphibious.landingWaveIntervalSec, 5, 60),
