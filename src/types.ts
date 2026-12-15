@@ -336,6 +336,7 @@ export interface SelectableUnitInfo {
   heading: number;
   followDist: number;
   followHeight: number;
+  modulePills?: Array<{ name: string; integrity: number; onFire?: boolean; destroyed?: boolean }>;
 }
 
 export interface CapturePointSpec {

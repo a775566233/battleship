@@ -342,10 +342,32 @@ export class BattleHUD {
     }
     const fleetTag = unit.fleet === 'teamA' ? '红方' : unit.fleet === 'teamB' ? '蓝方' : '中立';
     const col = unit.fleet === 'teamA' ? '#ff8b70' : unit.fleet === 'teamB' ? '#7dd3fc' : '#e2e8f0';
+    const pillsHtml =
+      unit.modulePills && unit.modulePills.length > 0
+        ? `<div class="fu-modules">${unit.modulePills
+            .map((m) => {
+              const cls = m.destroyed || m.integrity <= 0.05
+                ? 'fm-dead'
+                : m.onFire
+                ? 'fm-fire'
+                : m.integrity < 0.45
+                ? 'fm-crit'
+                : m.integrity < 0.85
+                ? 'fm-dmg'
+                : 'fm-ok';
+              return `<span class="fm-pill ${cls}">${m.name}${m.onFire ? '🔥' : m.destroyed ? '✖' : ` ${Math.round(m.integrity * 100)}%`}</span>`;
+            })
+            .join('')}</div>`
+        : '';
     this.focusedBannerEl.style.display = 'flex';
     this.focusedBannerEl.innerHTML = `
-      <span>🎥 跟随视角：<strong style="color:${col}">[${fleetTag}] ${unit.label}</strong> <small>${unit.sublabel}</small></span>
-      <button class="ctrl-btn" id="clear-follow-btn" style="padding:2px 8px;font-size:11px">✕ 退出</button>
+      <div class="fu-main">
+        <div class="fu-top">
+          <span>🎥 跟随视角：<strong style="color:${col}">[${fleetTag}] ${unit.label}</strong> <small>${unit.sublabel}</small></span>
+          <button class="ctrl-btn" id="clear-follow-btn" style="padding:2px 8px;font-size:11px">✕ 退出</button>
+        </div>
+        ${pillsHtml}
+      </div>
     `;
   }
 

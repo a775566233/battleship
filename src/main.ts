@@ -359,6 +359,8 @@ class NavalBattleSimulation {
     this.xrayMode = !this.xrayMode;
     this.hud.setXRayActive(this.xrayMode);
     for (const s of this.allShips) s.setXRayMode(this.xrayMode);
+    this.airWing.setXRayMode(this.xrayMode);
+    this.amphibious.setXRayMode(this.xrayMode);
   }
 
   private addLog = (entry: BattleLogEntry): void => {
