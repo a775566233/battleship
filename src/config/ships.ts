@@ -2878,37 +2878,37 @@ export function createShipConfig(
     }
 
     if (t.caliberMm <= 45) {
-      // WWII rapid-fire light AA autocannons (40mm Bofors / Pom-Pom / 37mm): Contact Fuze, close-in low/mid ceiling
+      // WWII rapid-fire light AA autocannons (40mm Bofors / Pom-Pom / 37mm): dense tracer curtain, realistic low hit rate
       t.aaFuze = 'contact';
-      t.aaRange = Math.round(baseAARange * 0.62);
-      t.aaCeiling = 310;
-      t.aaDispersionMult = 1.12;
-      t.aaMuzzleVelocity = 560;
-      t.aaReloadTime = 0.44;
-      t.aaBlastRadius = 8;
-      t.aaDamage = 30;
+      t.aaRange = Math.round(baseAARange * 0.60);
+      t.aaCeiling = 300;
+      t.aaDispersionMult = 1.42;
+      t.aaMuzzleVelocity = 550;
+      t.aaReloadTime = 0.52;
+      t.aaBlastRadius = 7;
+      t.aaDamage = 26;
     } else if (t.caliberMm >= 90 && t.caliberMm <= 130) {
       // WWII Heavy Dual-Purpose AA Guns (includes Italian 90mm, French 100mm, RN 102/114mm, German 105mm, USN/IJN 127mm)!
       if (isUSN) {
-        // Historic Mark 53 Radio Proximity VT Fuze + Mk 37 Radar Director!
+        // Historic Mark 53 Radio Proximity VT Fuze + Mk 37 Radar AA Director!
         t.aaFuze = 'vt_proximity';
-        t.aaRange = Math.round(baseAARange * 1.24);
+        t.aaRange = Math.round(baseAARange * 1.22);
         t.aaCeiling = 760;
-        t.aaDispersionMult = 0.76;
-        t.aaMuzzleVelocity = 680;
-        t.aaReloadTime = 1.45;
-        t.aaBlastRadius = 35;
-        t.aaDamage = 58;
+        t.aaDispersionMult = 0.92;
+        t.aaMuzzleVelocity = 675;
+        t.aaReloadTime = 1.55;
+        t.aaBlastRadius = 32;
+        t.aaDamage = 48;
       } else {
         // Historic Mechanical Clockwork Timed Fuze (German 105mm, IJN 127mm, RN 102/114mm, Italian 90mm, French 100mm)!
         t.aaFuze = 'timed';
-        t.aaRange = Math.round(baseAARange * 1.08);
+        t.aaRange = Math.round(baseAARange * 1.04);
         t.aaCeiling = 680;
-        t.aaDispersionMult = 1.06;
-        t.aaMuzzleVelocity = 630;
-        t.aaReloadTime = 1.78;
-        t.aaBlastRadius = 32;
-        t.aaDamage = 50;
+        t.aaDispersionMult = 1.22;
+        t.aaMuzzleVelocity = 620;
+        t.aaReloadTime = 1.98;
+        t.aaBlastRadius = 30;
+        t.aaDamage = 44;
       }
     }
   }

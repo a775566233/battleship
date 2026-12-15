@@ -474,8 +474,8 @@ export class AirWingManager {
     const dz = lead.z - origin.z;
     const horiz = Math.hypot(dx, dz);
     const dy = lead.y - origin.y + 0.5 * BALLISTIC_GRAVITY * tFlight * tFlight;
-    const worldYaw = Math.atan2(dx, dz) + (Math.random() + Math.random() - 1) * 0.068;
-    const pitch = Math.max(0.08, Math.atan2(dy, Math.max(1, horiz)) + (Math.random() + Math.random() - 1) * 0.055);
+    const worldYaw = Math.atan2(dx, dz) + (Math.random() + Math.random() - 1) * 0.088;
+    const pitch = Math.max(0.08, Math.atan2(dy, Math.max(1, horiz)) + (Math.random() + Math.random() - 1) * 0.072);
     const hv = Math.cos(pitch) * v0;
     const vel = new THREE.Vector3(Math.sin(worldYaw) * hv, Math.sin(pitch) * v0, Math.cos(worldYaw) * hv);
 
@@ -494,10 +494,10 @@ export class AirWingManager {
       prevPosition: origin.clone(),
       velocity: vel,
       age: 0,
-      fuzeTime: Math.max(0.25, tFlight + (Math.random() + Math.random() - 1) * 0.34),
+      fuzeTime: Math.max(0.25, tFlight + (Math.random() + Math.random() - 1) * 0.42),
       maxAge: 6.5,
-      blastRadius: 28,
-      damage: 35,
+      blastRadius: 26,
+      damage: 32,
       mesh,
     });
   }
@@ -600,26 +600,36 @@ export class AirWingManager {
     for (const ship of allShips) {
       if (ship.statusState !== 'combat') continue;
 
-      // Historical AA Fire-Control Director accuracy (era-aware!)
+      // Historical AA Fire-Control Director accuracy (era & nation aware!):
+      // Only late-WWII USN warships had radar-coupled Mk 37 AA directors; Bismarck/Yamato/early-WWII ships
+      // relied on optical high-angle directors (SL-6/8, Type 94) that struggled badly against maneuvering aircraft!
       const isWWI = ship.config.era === 'WWI';
+      const hasRadarAADirector = !isWWI && ship.config.nation === '美国';
       const fcsMode = ship.damage.metrics.fcsMode;
       const power = ship.damage.metrics.electricalPower;
+      const effectiveAAFireControl =
+        hasRadarAADirector && fcsMode === 'central_radar' && power >= 0.55
+          ? 'radar_aa'
+          : !isWWI && fcsMode !== 'local_optical' && power >= 0.3
+          ? 'optical_aa'
+          : 'local_aa';
+
       // Mechanical timed fuze clockwork jitter (seconds):
-      // WWII Radar director + power -> ±0.13s; Optical director -> ±0.24s; Local/Blackout -> ±0.55s!
+      // Optical director (~±0.26s -> realistic wide flak clouds); Local/Blackout (~±0.62s)
       const timedFuzeErrorStd =
-        !isWWI && fcsMode === 'central_radar' && power >= 0.55
-          ? 0.13
-          : fcsMode === 'central_optical' && power >= 0.3
-          ? 0.24
-          : 0.55;
+        effectiveAAFireControl === 'radar_aa'
+          ? 0.18
+          : effectiveAAFireControl === 'optical_aa'
+          ? 0.25
+          : 0.62;
       // Base angular gunnery dispersion before turret/era multiplier & target speed angular-rate penalty
       const baseAimDispersion = isWWI
-        ? 0.095
-        : fcsMode === 'central_radar'
-        ? 0.020
-        : fcsMode === 'central_optical'
-        ? 0.034
-        : 0.068;
+        ? 0.115
+        : effectiveAAFireControl === 'radar_aa'
+        ? 0.023
+        : effectiveAAFireControl === 'optical_aa'
+        ? 0.032
+        : 0.072;
 
       for (const turret of ship.model.turrets) {
         const spec = turret.spec;
@@ -667,13 +677,16 @@ export class AirWingManager {
         const bestPlane = picked.plane;
         const bestDist = picked.dist;
 
-        // Iterative 3D ballistic lead intercept (WWI ships lack mechanical AA directors -> crude visual lead!)
+        // Iterative 3D ballistic lead intercept:
+        // WWI: crude visual; non-USN WWII optical AA directors: noticeable lead-solution lag; USN Mk 37 radar: tightest
         const v0 = spec.aaMuzzleVelocity;
         let tFlight = bestDist / v0;
         const leadEstFactor = isWWI
-          ? 0.55 + Math.random() * 0.68
-          : fcsMode === 'local_optical'
-          ? 0.78 + Math.random() * 0.42
+          ? 0.50 + Math.random() * 0.72
+          : effectiveAAFireControl === 'local_aa'
+          ? 0.75 + Math.random() * 0.46
+          : effectiveAAFireControl === 'optical_aa'
+          ? 0.89 + Math.random() * 0.22
           : 0.94 + Math.random() * 0.12;
         const leadPos = bestPlane.position.clone();
         for (let iter = 0; iter < 3; iter++) {
@@ -713,9 +726,9 @@ export class AirWingManager {
         const spawnPos = new THREE.Vector3();
         tip.getWorldPosition(spawnPos);
 
-        // Fast-moving / diving aircraft are harder for AA gunners to track!
+        // Fast-moving / diving aircraft are much harder for AA gunners to track!
         const targetSpeed = bestPlane.velocity.length();
-        const speedPenalty = 1.0 + Math.max(0, targetSpeed - 175) / 520;
+        const speedPenalty = 1.0 + Math.max(0, targetSpeed - 150) / 360;
         const effectiveDisp = baseAimDispersion * (spec.aaDispersionMult ?? 1.0) * speedPenalty;
 
         const jitterYaw = worldYaw + (Math.random() + Math.random() - 1) * effectiveDisp;
@@ -813,16 +826,16 @@ export class AirWingManager {
       }
 
       if (p.fuze === 'contact') {
-        // Direct impact contact fuze (40mm Bofors burst envelope / WWI 76mm)
-        const hitR = p.ownerShip?.config.era === 'WWI' ? 5.2 : 7.5;
+        // Direct impact contact fuze (40mm Bofors/Pom-Pom/37mm vs WWI 76mm)
+        const hitR = p.ownerShip?.config.era === 'WWI' ? 3.8 : 5.6;
         if (nearestPlane && nearestDist <= hitR) {
           detonated = true;
           this.damageAircraft(nearestPlane, p.damage, p.ownerShip, '防空速射炮(碰炸)', battleTime, onLog);
           this.effects.spawnHitExplosion(burstPos, 'penetration', 40);
         }
       } else if (p.fuze === 'vt_proximity') {
-        // Mark 53 Radio Proximity VT Fuze: detonates at CPA when passing within ~25m radar envelope!
-        if (nearestPlane && nearestDist <= 25) {
+        // Mark 53 Radio Proximity VT Fuze: detonates at CPA when passing within ~22m lethal radar envelope!
+        if (nearestPlane && nearestDist <= 22) {
           detonated = true;
           isAirburst = true;
           p.position.copy(burstPos);
@@ -831,8 +844,8 @@ export class AirWingManager {
           isAirburst = true;
         }
       } else if (p.fuze === 'timed') {
-        // Mechanical Clockwork Timed Fuze: detonates at pre-set director fuzeTime (or direct impact < 6.5m)
-        if (nearestPlane && nearestDist <= 6.5) {
+        // Mechanical Clockwork Timed Fuze: detonates at pre-set director fuzeTime (or rare direct hit < 5.0m)
+        if (nearestPlane && nearestDist <= 5.0) {
           detonated = true;
           isAirburst = true;
           p.position.copy(burstPos);
@@ -849,13 +862,13 @@ export class AirWingManager {
           : p.fuze === 'vt_proximity'
           ? 'VT近炸防空炮'
           : '定时引信高炮';
-        // Apply realistic spherical shrapnel falloff inside blastRadius (lethal core, grazing edges!)
+        // Apply realistic spherical shrapnel falloff: close bursts cripple, outer puffs only pepper skin!
         for (const u of this.units) {
           if (u.fleet === p.fleet || u.state === 'queued' || u.state === 'crashing') continue;
           const d = p.position.distanceTo(u.position);
           if (d <= p.blastRadius) {
             const norm = Math.max(0, 1.0 - d / p.blastRadius);
-            const falloff = Math.pow(norm, 1.15);
+            const falloff = Math.pow(norm, 1.32);
             if (falloff > 0.08) {
               this.damageAircraft(u, p.damage * falloff, p.ownerShip, fuzeName, battleTime, onLog, false, p.fleet);
             }
