@@ -17,7 +17,38 @@ import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { IslandTerrainManager } from '../scene/IslandTerrain';
 import { EffectsManager } from '../effects/EffectsManager';
 import { Battleship } from './Battleship';
-import { Projectile, solveBallisticSolution } from './Ballistics';
+import { Projectile, normalizeAngle, solveBallisticSolution } from './Ballistics';
+import {
+  AirfieldDamageState,
+  ArtilleryDamageState,
+  CoastalBatteryDamageState,
+  FortificationDamageState,
+  LandingCraftDamageState,
+  TankDamageState,
+  applyAirfieldModularHit,
+  applyArtilleryModularHit,
+  applyCoastalBatteryModularHit,
+  applyFortificationModularHit,
+  applyLandingCraftModularHit,
+  applyTankModularHit,
+  createAirfieldDamage,
+  createArtilleryDamage,
+  createCoastalBatteryDamage,
+  createFortificationDamage,
+  createLandingCraftDamage,
+  createTankDamage,
+  formatAirfieldDamageSummary,
+  formatArtilleryDamageSummary,
+  formatCoastalBatterySummary,
+  formatFortificationSummary,
+  formatLandingCraftSummary,
+  formatTankDamageSummary,
+  getModuleColorHex,
+  getTankModulePills,
+  getTankSpeedFactor,
+  stepLandingCraftDamage,
+  stepTankDamage,
+} from './ModularDamage';
 
 export interface ShoreFiredShell {
   fleet: FleetSide;
@@ -79,11 +110,13 @@ interface CoastalBatteryRuntime {
   range: number;
   reloadTime: number;
   reloadTimer: number;
-  integrity: number;
+  damage: CoastalBatteryDamageState;
   destroyed: boolean;
   mesh: THREE.Group;
   turretGroup: THREE.Group;
   barrelGroup: THREE.Group;
+  concreteMat: THREE.MeshStandardMaterial;
+  steelMat: THREE.MeshStandardMaterial;
 }
 
 interface AirfieldRuntime {
@@ -92,7 +125,7 @@ interface AirfieldRuntime {
   fleet: FleetSide;
   position: THREE.Vector3;
   heading: number;
-  integrity: number;
+  damage: AirfieldDamageState;
   destroyed: boolean;
   capturedBy: FleetSide | null;
   diveBomberReserve: number;
@@ -113,14 +146,15 @@ interface FortificationRuntime {
   position: THREE.Vector3;
   heading: number;
   length: number;
-  hp: number;
-  maxHp: number;
+  damage: FortificationDamageState;
   destroyed: boolean;
   range: number;
   reloadTime: number;
   reloadTimer: number;
   mesh: THREE.Group;
   turretGroup?: THREE.Group;
+  primaryMat: THREE.MeshStandardMaterial;
+  baseColorHex: number;
 }
 
 interface CapturePointRuntime {
@@ -146,10 +180,11 @@ interface LandingCraftRuntime {
   cargo: GroundUnitType;
   infantryWeapon?: InfantryWeaponType;
   speed: number;
-  hp: number;
+  damage: LandingCraftDamageState;
   alive: boolean;
   wakeAccum: number;
   mesh: THREE.Group;
+  hullMat: THREE.MeshStandardMaterial;
 }
 
 interface GroundUnitRuntime {
@@ -164,11 +199,16 @@ interface GroundUnitRuntime {
   range: number;
   reloadTime: number;
   reloadTimer: number;
+  /** Used ONLY for Infantry squads; Tanks & Artillery use zero-HP modular damage! */
   hp: number;
   maxHp: number;
+  tankDamage?: TankDamageState;
+  artDamage?: ArtilleryDamageState;
   alive: boolean;
   mesh: THREE.Group;
   turretGroup?: THREE.Group;
+  hullMat?: THREE.MeshStandardMaterial;
+  baseColorHex?: number;
 }
 
 export interface AmphibiousSummary {
@@ -209,12 +249,59 @@ export class AmphibiousManager {
   private defenderReservesLeft = 14;
   private defenderReinforceCount = 0;
   private groundSmokeAccum = 0;
+  private xrayMode = false;
 
   constructor(scene: THREE.Scene, terrain: IslandTerrainManager, effects: EffectsManager) {
     this.scene = scene;
     this.terrain = terrain;
     this.effects = effects;
     this.scene.add(this.root);
+  }
+
+  public setXRayMode(enabled: boolean): void {
+    this.xrayMode = enabled;
+    this.syncAllXRayVisuals();
+  }
+
+  private syncAllXRayVisuals(): void {
+    for (const cb of this.batteries) {
+      if (this.xrayMode) {
+        cb.concreteMat.color.setHex(getModuleColorHex(cb.damage.casemate, cb.damage.onFire, cb.destroyed));
+        cb.steelMat.color.setHex(getModuleColorHex(cb.damage.gunMount, cb.damage.onFire, cb.damage.gunMount <= 0.05));
+      } else {
+        cb.concreteMat.color.setHex(cb.destroyed ? 0x2f3130 : 0x6f7370);
+        cb.steelMat.color.setHex(cb.destroyed ? 0x1e2022 : 0x3b4046);
+      }
+    }
+    for (const fort of this.fortifications) {
+      if (this.xrayMode) {
+        const worst = Math.min(fort.damage.structure, fort.damage.weaponMount);
+        fort.primaryMat.color.setHex(getModuleColorHex(worst, fort.damage.onFire, fort.destroyed));
+      } else {
+        fort.primaryMat.color.setHex(fort.destroyed ? 0x2c2b29 : fort.baseColorHex);
+      }
+    }
+    for (const lc of this.landingCraft) {
+      if (this.xrayMode) {
+        lc.hullMat.color.setHex(getModuleColorHex(Math.min(lc.damage.buoyancy, lc.damage.engine), lc.damage.onFire, lc.damage.sunk));
+      } else {
+        lc.hullMat.color.setHex(0x5c665d);
+      }
+    }
+    for (const gu of this.groundUnits) {
+      if (!gu.hullMat || gu.baseColorHex === undefined) continue;
+      if (gu.tankDamage) {
+        const td = gu.tankDamage;
+        const worst = Math.min(td.engine, td.gunBreech, td.leftTrack, td.rightTrack, td.ammoRack);
+        gu.hullMat.color.setHex(
+          this.xrayMode ? getModuleColorHex(worst, td.onFire, td.destroyed) : td.onFire ? 0x5c2b1e : gu.baseColorHex
+        );
+      } else if (gu.artDamage) {
+        const ad = gu.artDamage;
+        const worst = Math.min(ad.gunBarrel, ad.carriage, ad.crewAlive / ad.crewTotal);
+        gu.hullMat.color.setHex(this.xrayMode ? getModuleColorHex(worst, false, ad.destroyed) : gu.baseColorHex);
+      }
+    }
   }
 
   public clear(): void {
@@ -375,11 +462,13 @@ export class AmphibiousManager {
       range: cb.range * Math.max(0.75, this.battleConfig.simulation.weaponRangeScale / 1.55),
       reloadTime: cb.reloadTime,
       reloadTimer: 2 + Math.random() * 4,
-      integrity: 1.0,
+      damage: createCoastalBatteryDamage(),
       destroyed: false,
       mesh: g,
       turretGroup,
       barrelGroup,
+      concreteMat,
+      steelMat,
     });
   }
 
@@ -419,7 +508,7 @@ export class AmphibiousManager {
       fleet,
       position: new THREE.Vector3(af.x, y + 2, af.z),
       heading: af.heading,
-      integrity: 1.0,
+      damage: createAirfieldDamage(),
       destroyed: false,
       capturedBy: null,
       diveBomberReserve: diveCount,
@@ -448,7 +537,6 @@ export class AmphibiousManager {
     const accentMat = new THREE.MeshBasicMaterial({ color: fleet === 'teamA' ? 0xff6b4a : 0x38bdf8 });
 
     let turretGroup: THREE.Group | undefined;
-    let maxHp = 260;
     let range = 420;
     let reloadTime = 1.0;
 
@@ -468,7 +556,6 @@ export class AmphibiousManager {
       const mark = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.35, 3.6), accentMat);
       mark.position.y = 5.4;
       g.add(mark);
-      maxHp = 270;
       range = 430;
       reloadTime = 0.72;
     } else if (fort.type === 'at_bunker') {
@@ -493,7 +580,6 @@ export class AmphibiousManager {
       mark.position.set(0, 2.1, 0);
       turretGroup.add(mark);
       g.add(turretGroup);
-      maxHp = 320;
       range = 760;
       reloadTime = 4.2;
     } else if (fort.type === 'aa_fort') {
@@ -519,7 +605,6 @@ export class AmphibiousManager {
       mark.position.set(0, 1.5, 0);
       turretGroup.add(mark);
       g.add(turretGroup);
-      maxHp = 230;
       range = 1420;
       reloadTime = 2.4;
     } else {
@@ -542,10 +627,13 @@ export class AmphibiousManager {
       const mark = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.6, 0.4), accentMat);
       mark.position.set(0, 3.8, 0);
       g.add(mark);
-      maxHp = 460;
       range = 340;
       reloadTime = 1.25;
     }
+
+    const isTrench = fort.type === 'trench';
+    const primaryMat = isTrench || fort.type === 'aa_fort' ? sandbagMat : concreteMat;
+    const baseColorHex = isTrench || fort.type === 'aa_fort' ? 0x8b7e62 : 0x6b6f6a;
 
     this.root.add(g);
     this.fortifications.push({
@@ -556,14 +644,15 @@ export class AmphibiousManager {
       position: new THREE.Vector3(fort.x, y + 3.0, fort.z),
       heading,
       length: len,
-      hp: maxHp,
-      maxHp,
+      damage: createFortificationDamage(isTrench),
       destroyed: false,
       range,
       reloadTime,
       reloadTimer: 1 + Math.random() * 2,
       mesh: g,
       turretGroup,
+      primaryMat,
+      baseColorHex,
     });
   }
 
@@ -603,10 +692,11 @@ export class AmphibiousManager {
       cargo,
       infantryWeapon,
       speed: 38,
-      hp: 195,
+      damage: createLandingCraftDamage(),
       alive: true,
       wakeAccum: 0,
       mesh: g,
+      hullMat,
     });
   }
 
@@ -771,9 +861,13 @@ export class AmphibiousManager {
       reloadTimer: 0.8 + Math.random() * 1.8,
       hp: maxHp,
       maxHp,
+      tankDamage: type === 'tank' ? createTankDamage(isRed) : undefined,
+      artDamage: type === 'artillery' ? createArtilleryDamage() : undefined,
       alive: true,
       mesh: g,
       turretGroup,
+      hullMat: type !== 'infantry' ? armorMat : undefined,
+      baseColorHex: isRed ? 0x4f6142 : 0x73694f,
     });
   }
 
@@ -906,22 +1000,11 @@ export class AmphibiousManager {
     if (!this.mapConfig?.isAmphibious) return false;
     const terrainY = this.terrain.getTerrainHeight(proj.position.x, proj.position.z);
 
-    // 1. Direct hit on floating Landing Craft
+    // 1. Direct hit on floating Landing Craft (Modular Hull Buoyancy / Engine / Ramp!)
     for (const lc of this.landingCraft) {
       if (!lc.alive || lc.fleet === proj.ownerFleet) continue;
       if (proj.position.distanceTo(lc.position) <= 19) {
-        lc.hp -= 115 * Math.max(0.35, proj.spec.damage);
-        this.effects.spawnHitExplosion(lc.position, 'penetration', proj.spec.caliberMm);
-        if (lc.hp <= 0) {
-          lc.alive = false;
-          this.root.remove(lc.mesh);
-          onLog({
-            time: battleTime,
-            fleet: lc.fleet,
-            severity: 'hit',
-            text: `💥 1 艘两栖登陆艇在抢滩途中被炮火击沉！`,
-          });
-        }
+        this.damageLandingCraft(lc, Math.max(0.45, proj.spec.damage * 1.15), proj.spec.caliberMm, battleTime, onLog);
         return true;
       }
     }
@@ -947,18 +1030,7 @@ export class AmphibiousManager {
         const d = impactPt.distanceTo(cb.position);
         if (d <= blastR) {
           const factor = 1 - (d / blastR) * 0.65;
-          cb.integrity = Math.max(0, cb.integrity - 0.34 * dmgPower * factor);
-          if (cb.integrity <= 0.05) {
-            cb.destroyed = true;
-            cb.integrity = 0;
-            this.effects.spawnHitExplosion(cb.position, 'detonation', 380);
-            onLog({
-              time: battleTime,
-              fleet: proj.ownerFleet,
-              severity: 'citadel',
-              text: `💥 炮火摧毁了 ${cb.label}！`,
-            });
-          }
+          this.damageCoastalBattery(cb, 0.72 * dmgPower * factor, proj.ownerFleet, battleTime, onLog, false);
         }
       }
 
@@ -966,18 +1038,7 @@ export class AmphibiousManager {
         if (af.destroyed || af.fleet === proj.ownerFleet) continue;
         const d = impactPt.distanceTo(af.position);
         if (d <= blastR + 52) {
-          af.integrity = Math.max(0, af.integrity - 0.22 * dmgPower);
-          if (af.integrity <= 0.05) {
-            af.destroyed = true;
-            af.integrity = 0;
-            this.effects.spawnHitExplosion(af.position, 'detonation', 406);
-            onLog({
-              time: battleTime,
-              fleet: proj.ownerFleet,
-              severity: 'citadel',
-              text: `💥 ${af.label} 跑道与机库被炸毁，停止起降！`,
-            });
-          }
+          this.damageAirfield(af, 0.55 * dmgPower, proj.ownerFleet, battleTime, onLog);
         }
       }
 
@@ -986,17 +1047,7 @@ export class AmphibiousManager {
         const d = impactPt.distanceTo(fort.position);
         if (d <= blastR + 12) {
           const factor = 1 - (d / (blastR + 12)) * 0.6;
-          fort.hp -= 125 * dmgPower * factor;
-          if (fort.hp <= 0) {
-            fort.destroyed = true;
-            this.effects.spawnHitExplosion(fort.position, 'citadel', 203);
-            onLog({
-              time: battleTime,
-              fleet: proj.ownerFleet,
-              severity: 'hit',
-              text: `💥 炮火摧毁了 ${fort.label}！`,
-            });
-          }
+          this.damageFortification(fort, 0.85 * dmgPower * factor, proj.ownerFleet, battleTime, onLog, false);
         }
       }
 
@@ -1004,25 +1055,231 @@ export class AmphibiousManager {
         if (!gu.alive || gu.fleet === proj.ownerFleet) continue;
         const d = impactPt.distanceTo(gu.position);
         if (d <= blastR) {
-          const coverMult = this.getTrenchCoverMultiplier(gu);
-          gu.hp -= 92 * dmgPower * coverMult * (1 - (d / blastR) * 0.55);
-          if (gu.hp <= 0) {
-            gu.alive = false;
-            this.root.remove(gu.mesh);
-            onLog({
-              time: battleTime,
-              fleet: proj.ownerFleet,
-              severity: 'hit',
-              text: `💥 ${gu.label} 在炮火打击下阵亡/被毁！`,
-            });
-          }
+          const falloff = 1 - (d / blastR) * 0.55;
+          this.damageGroundUnit(
+            gu,
+            {
+              attackerFleet: proj.ownerFleet,
+              attackerLabel: proj.spec.label,
+              attackerPos: impactPt,
+              penetrationMm: proj.spec.penetrationMm,
+              explosivePower: dmgPower * falloff * 1.15,
+              infantryDmg: 92 * dmgPower * falloff,
+              isSplash: true,
+              caliberMm: proj.spec.caliberMm,
+            },
+            battleTime,
+            onLog
+          );
         }
       }
 
+      this.syncAllXRayVisuals();
       return true;
     }
 
     return false;
+  }
+
+  private damageLandingCraft(
+    lc: LandingCraftRuntime,
+    power: number,
+    caliberMm: number,
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void
+  ): void {
+    const res = applyLandingCraftModularHit(lc.damage, power);
+    this.effects.spawnHitExplosion(lc.position, 'penetration', caliberMm);
+    if (res.sunk) {
+      lc.alive = false;
+      this.root.remove(lc.mesh);
+      onLog({
+        time: battleTime,
+        fleet: lc.fleet,
+        severity: 'hit',
+        text: `💥 1 艘两栖登陆艇（${res.hitDesc}）在抢滩途中沉没！`,
+      });
+    }
+  }
+
+  private damageCoastalBattery(
+    cb: CoastalBatteryRuntime,
+    power: number,
+    attackerFleet: FleetSide,
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void,
+    isFlamethrower: boolean
+  ): void {
+    const prevRf = cb.damage.rangefinder;
+    const res = applyCoastalBatteryModularHit(cb.damage, power, isFlamethrower);
+    if (res.detonated) {
+      cb.destroyed = true;
+      this.effects.spawnMagazineDetonation(cb.position, 140);
+      onLog({
+        time: battleTime,
+        fleet: attackerFleet,
+        severity: 'citadel',
+        text: `💥 ${cb.label} 发生 ${res.hitDesc}`,
+      });
+    } else if (res.destroyed) {
+      cb.destroyed = true;
+      this.effects.spawnHitExplosion(cb.position, 'detonation', 380);
+      onLog({
+        time: battleTime,
+        fleet: attackerFleet,
+        severity: 'citadel',
+        text: `💥 ${cb.label} 遭摧毁（${res.hitDesc}）！`,
+      });
+    } else if (prevRf > 0.1 && cb.damage.rangefinder <= 0.1) {
+      onLog({
+        time: battleTime,
+        fleet: attackerFleet,
+        severity: 'hit',
+        text: `🎯 ${cb.label} ${res.hitDesc}！`,
+      });
+    }
+  }
+
+  private damageAirfield(
+    af: AirfieldRuntime,
+    power: number,
+    attackerFleet: FleetSide,
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void
+  ): void {
+    const res = applyAirfieldModularHit(af.damage, power);
+    if (res.planesDestroyedOnGround > 0) {
+      let rem = res.planesDestroyedOnGround;
+      const cutD = Math.min(af.diveBomberReserve, rem);
+      af.diveBomberReserve -= cutD;
+      rem -= cutD;
+      const cutT = Math.min(af.torpBomberReserve, rem);
+      af.torpBomberReserve -= cutT;
+      rem -= cutT;
+      const cutF = Math.min(af.fighterReserve, rem);
+      af.fighterReserve -= cutF;
+    }
+    if (res.destroyed) {
+      af.destroyed = true;
+      this.effects.spawnHitExplosion(af.position, 'detonation', 406);
+      onLog({
+        time: battleTime,
+        fleet: attackerFleet,
+        severity: 'citadel',
+        text: `💥 ${af.label} 瘫痪停飞（${res.hitDesc}）！`,
+      });
+    }
+  }
+
+  private damageFortification(
+    fort: FortificationRuntime,
+    power: number,
+    attackerFleet: FleetSide,
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void,
+    isFlamethrower: boolean
+  ): void {
+    const res = applyFortificationModularHit(fort.damage, power, isFlamethrower);
+    if (res.destroyed) {
+      fort.destroyed = true;
+      this.effects.spawnHitExplosion(fort.position, res.cookoff ? 'detonation' : 'citadel', res.cookoff ? 240 : 150);
+      onLog({
+        time: battleTime,
+        fleet: attackerFleet,
+        severity: 'hit',
+        text: `💥 ${fort.label} 被拔除（${res.hitDesc}）！`,
+      });
+    }
+  }
+
+  private damageGroundUnit(
+    gu: GroundUnitRuntime,
+    hit: {
+      attackerFleet: FleetSide;
+      attackerLabel: string;
+      attackerPos: THREE.Vector3;
+      penetrationMm: number;
+      explosivePower: number;
+      infantryDmg: number;
+      isSplash: boolean;
+      caliberMm: number;
+    },
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void
+  ): void {
+    if (!gu.alive) return;
+
+    if (gu.type === 'tank' && gu.tankDamage) {
+      const incomingYaw = Math.atan2(hit.attackerPos.x - gu.position.x, hit.attackerPos.z - gu.position.z);
+      const relAngle = normalizeAngle(incomingYaw - gu.heading);
+      const res = applyTankModularHit(
+        gu.tankDamage,
+        hit.penetrationMm,
+        hit.explosivePower,
+        hit.isSplash,
+        relAngle
+      );
+
+      if (res.outcome === 'ricochet' || res.outcome === 'nonpen') {
+        this.effects.spawnHitExplosion(gu.position.clone().add(new THREE.Vector3(0, 2.5, 0)), 'ricochet', 75);
+        return;
+      }
+
+      if (res.outcome === 'ammo_detonation') {
+        gu.alive = false;
+        this.root.remove(gu.mesh);
+        this.effects.spawnMagazineDetonation(gu.position, 82);
+        onLog({
+          time: battleTime,
+          fleet: hit.attackerFleet,
+          severity: 'citadel',
+          text: `💥 ${gu.label} 遭击穿，${res.hitDesc}`,
+        });
+      } else if (res.destroyed) {
+        gu.alive = false;
+        this.root.remove(gu.mesh);
+        this.effects.spawnHitExplosion(gu.position, 'citadel', 120);
+        onLog({
+          time: battleTime,
+          fleet: hit.attackerFleet,
+          severity: 'hit',
+          text: `💥 ${gu.label} 被击毁（${res.hitDesc}）！`,
+        });
+      } else if (res.hitDesc.includes('履带') || res.hitDesc.includes('起火') || res.hitDesc.includes('炮闩')) {
+        onLog({
+          time: battleTime,
+          fleet: gu.fleet,
+          severity: 'hit',
+          text: `🔧 ${gu.label} 模块受损：${res.hitDesc}`,
+        });
+      }
+      return;
+    }
+
+    if (gu.type === 'artillery' && gu.artDamage) {
+      const res = applyArtilleryModularHit(gu.artDamage, hit.explosivePower);
+      if (res.destroyed) {
+        gu.alive = false;
+        this.root.remove(gu.mesh);
+        this.effects.spawnHitExplosion(gu.position, res.ammoCookoff ? 'detonation' : 'penetration', res.ammoCookoff ? 200 : 100);
+        onLog({
+          time: battleTime,
+          fleet: hit.attackerFleet,
+          severity: 'hit',
+          text: `💥 ${gu.label} 损毁（${res.hitDesc}）！`,
+        });
+      }
+      return;
+    }
+
+    // Infantry keeps simple squad strength with trench cover mitigation!
+    const coverMult = this.getTrenchCoverMultiplier(gu);
+    gu.hp -= hit.infantryDmg * coverMult;
+    if (gu.hp <= 0) {
+      gu.alive = false;
+      this.root.remove(gu.mesh);
+      this.effects.spawnHitExplosion(gu.position, 'penetration', Math.min(75, hit.caliberMm));
+    }
   }
 
   private getTrenchCoverMultiplier(gu: GroundUnitRuntime): number {
@@ -1030,7 +1287,8 @@ export class AmphibiousManager {
     for (const f of this.fortifications) {
       if (f.destroyed || f.type !== 'trench' || f.fleet !== gu.fleet) continue;
       if (gu.position.distanceTo(f.position) <= Math.max(55, f.length * 0.95)) {
-        return 0.50; // 50% damage reduction while sheltered in friendly defensive trenches!
+        // Trench cover scales with trench parapet structural integrity!
+        return THREE.MathUtils.lerp(0.85, 0.48, f.damage.structure);
       }
     }
     return 1.0;
@@ -1137,13 +1395,32 @@ export class AmphibiousManager {
         continue;
       }
 
+      // Tick modular flooding & fire on landing craft!
+      if (stepLandingCraftDamage(lc.damage, dt)) {
+        lc.alive = false;
+        this.root.remove(lc.mesh);
+        this.landingCraft.splice(i, 1);
+        onLog({
+          time: battleTime,
+          fleet: lc.fleet,
+          severity: 'flood',
+          text: `🌊 1 艘两栖登陆艇因破口进水浮力耗尽沉没！`,
+        });
+        continue;
+      }
+      if (lc.damage.onFire && Math.random() < dt * 2.5) {
+        this.effects.spawnFirePlume(lc.position);
+      }
+
       const dx = lc.targetBeach.x - lc.position.x;
       const dz = lc.targetBeach.z - lc.position.z;
       const dist = Math.hypot(dx, dz);
       const heading = Math.atan2(dx, dz);
+      const effSpeed = lc.speed * (0.25 + 0.75 * lc.damage.engine);
 
-      lc.position.x += Math.sin(heading) * lc.speed * dt;
-      lc.position.z += Math.cos(heading) * lc.speed * dt;
+      lc.position.x += Math.sin(heading) * effSpeed * dt;
+      lc.position.z += Math.cos(heading) * effSpeed * dt;
+      lc.position.y = 0.4 - (1 - lc.damage.buoyancy) * 1.1;
       lc.mesh.position.copy(lc.position);
       lc.mesh.rotation.y = heading;
 
@@ -1290,8 +1567,8 @@ export class AmphibiousManager {
         penetrationMm: cb.caliberMm >= 300 ? 460 : cb.caliberMm >= 200 ? 280 : 105,
         fireChance: 0.18,
         floodChance: 0.25,
-        // Fixed concrete foundations + surveyed elevation rangefinders -> much tighter accuracy than rolling ships!
-        dispersionRad: 0.0085,
+        // Fixed concrete foundations + surveyed elevation rangefinders -> high accuracy, degraded if rangefinder is destroyed!
+        dispersionRad: cb.damage.rangefinder <= 0.1 ? 0.028 : THREE.MathUtils.lerp(0.020, 0.0085, cb.damage.rangefinder),
         traverseSpeed: 0.5,
         elevationSpeed: 0.5,
         maxElevation: 0.62,
@@ -1348,10 +1625,19 @@ export class AmphibiousManager {
         });
       }
 
-      const enemyShips = (af.fleet === 'teamA' ? teamB : teamA).filter((s) => !s.isSinking());
-      if (enemyShips.length === 0) continue;
+      if (af.damage.onFire) {
+        af.smokeAccum += dt;
+        if (af.smokeAccum >= 0.45) {
+          af.smokeAccum = 0;
+          this.effects.spawnFirePlume(af.position);
+        }
+      }
 
-      af.fighterTimer -= dt;
+      const towerRate = 0.45 + 0.55 * af.damage.controlTower;
+      const enemyShips = (af.fleet === 'teamA' ? teamB : teamA).filter((s) => !s.isSinking());
+      if (enemyShips.length === 0 || af.damage.runway < 0.25) continue;
+
+      af.fighterTimer -= dt * towerRate;
       if (af.fighterTimer <= 0 && af.fighterReserve > 0) {
         const cnt = Math.min(2, af.fighterReserve);
         af.fighterReserve -= cnt;
@@ -1367,7 +1653,7 @@ export class AmphibiousManager {
         });
       }
 
-      af.launchTimer -= dt;
+      af.launchTimer -= dt * towerRate;
       const totalStrike = af.diveBomberReserve + af.torpBomberReserve;
       if (af.launchTimer <= 0 && totalStrike > 0) {
         let role: 'dive_bomber' | 'torp_bomber' = af.nextStrikeRole;
@@ -1473,28 +1759,23 @@ export class AmphibiousManager {
 
         const dmg = fort.type === 'at_bunker' ? 62 : fort.type === 'pillbox' ? 22 : 14;
         if (bestU) {
-          const armorMult =
-            fort.type === 'at_bunker'
-              ? bestU.type === 'tank'
-                ? 1.5
-                : 0.75
-              : bestU.type === 'tank'
-              ? 0.2
-              : 1.0;
-          const coverMult = this.getTrenchCoverMultiplier(bestU);
-          bestU.hp -= dmg * armorMult * coverMult * (0.8 + Math.random() * 0.4);
-          if (bestU.hp <= 0) {
-            bestU.alive = false;
-            this.root.remove(bestU.mesh);
-            this.effects.spawnHitExplosion(bestU.position, 'penetration', fort.type === 'at_bunker' ? 75 : 30);
-          }
+          this.damageGroundUnit(
+            bestU,
+            {
+              attackerFleet: fort.fleet,
+              attackerLabel: fort.label,
+              attackerPos: fort.position,
+              penetrationMm: fort.type === 'at_bunker' ? 115 : 18,
+              explosivePower: fort.type === 'at_bunker' ? 0.95 : 0.28,
+              infantryDmg: dmg * (0.8 + Math.random() * 0.4),
+              isSplash: false,
+              caliberMm: fort.type === 'at_bunker' ? 75 : 20,
+            },
+            battleTime,
+            onLog
+          );
         } else if (bestLC) {
-          bestLC.hp -= dmg * 1.1;
-          if (bestLC.hp <= 0) {
-            bestLC.alive = false;
-            this.root.remove(bestLC.mesh);
-            this.effects.spawnHitExplosion(bestLC.position, 'penetration', 75);
-          }
+          this.damageLandingCraft(bestLC, fort.type === 'at_bunker' ? 0.72 : 0.28, fort.type === 'at_bunker' ? 75 : 20, battleTime, onLog);
         }
       }
     }
@@ -1517,7 +1798,36 @@ export class AmphibiousManager {
         continue;
       }
 
-      if (gu.reloadTimer > 0) gu.reloadTimer -= dt;
+      if (gu.reloadTimer > 0) {
+        const crewMult = gu.tankDamage
+          ? Math.max(0.45, gu.tankDamage.crewAlive / gu.tankDamage.crewTotal)
+          : gu.artDamage
+          ? Math.max(0.45, gu.artDamage.crewAlive / gu.artDamage.crewTotal)
+          : 1.0;
+        gu.reloadTimer -= dt * crewMult;
+      }
+
+      // Tick modular fire & field track repair on tanks!
+      if (gu.tankDamage) {
+        const tStep = stepTankDamage(gu.tankDamage, dt);
+        if (gu.tankDamage.onFire && Math.random() < dt * 2.2) {
+          this.effects.spawnFirePlume(gu.position);
+        }
+        if (tStep.justBurnedOut) {
+          gu.alive = false;
+          this.root.remove(gu.mesh);
+          if (tStep.ammoCookoff) this.effects.spawnMagazineDetonation(gu.position, 82);
+          else this.effects.spawnHitExplosion(gu.position, 'citadel', 120);
+          onLog({
+            time: battleTime,
+            fleet: gu.fleet,
+            severity: tStep.ammoCookoff ? 'citadel' : 'fire',
+            text: `🔥 ${gu.label} ${gu.tankDamage.killReason ?? '车体焚毁'}！`,
+          });
+          this.groundUnits.splice(i, 1);
+          continue;
+        }
+      }
 
       // A. Find nearest hostile ground unit / coastal battery / fortification / landing craft within engagement scan
       let targetPos: THREE.Vector3 | null = null;
@@ -1607,7 +1917,8 @@ export class AmphibiousManager {
         combatDist <= (isSectorDefender ? 580 : Math.max(gu.range * 0.95, 240));
       const navTarget = engageClose ? targetPos : moveTarget;
 
-      if (navTarget && gu.speed > 0) {
+      const effGroundSpeed = gu.tankDamage ? gu.speed * getTankSpeedFactor(gu.tankDamage) : gu.speed;
+      if (navTarget && effGroundSpeed > 0) {
         const navDist = gu.position.distanceTo(navTarget);
         const stopDist = engageClose
           ? gu.weapon === 'flamethrower'
@@ -1620,8 +1931,8 @@ export class AmphibiousManager {
           : 55;
         if (navDist > stopDist) {
           const moveYaw = Math.atan2(navTarget.x - gu.position.x, navTarget.z - gu.position.z);
-          const nextX = gu.position.x + Math.sin(moveYaw) * gu.speed * dt;
-          const nextZ = gu.position.z + Math.cos(moveYaw) * gu.speed * dt;
+          const nextX = gu.position.x + Math.sin(moveYaw) * effGroundSpeed * dt;
+          const nextZ = gu.position.z + Math.cos(moveYaw) * effGroundSpeed * dt;
           const nextH = this.terrain.getTerrainHeight(nextX, nextZ);
           if (nextH >= 0.4) {
             gu.heading = moveYaw;
@@ -1635,12 +1946,17 @@ export class AmphibiousManager {
       if (!targetPos) continue;
 
       const aimYaw = Math.atan2(targetPos.x - gu.position.x, targetPos.z - gu.position.z);
-      if (gu.turretGroup) {
+      if (gu.turretGroup && (!gu.tankDamage || gu.tankDamage.turretRing > 0.05)) {
         gu.turretGroup.rotation.y = aimYaw - gu.heading;
       }
 
+      // Disabled gun breech / barrel halts firing!
+      const gunOperational =
+        (!gu.tankDamage || gu.tankDamage.gunBreech > 0.05) &&
+        (!gu.artDamage || gu.artDamage.gunBarrel > 0.05);
+
       // C. Weapon-Specific Firing & VFX!
-      if (combatDist <= gu.range && gu.reloadTimer <= 0) {
+      if (gunOperational && combatDist <= gu.range && gu.reloadTimer <= 0) {
         gu.reloadTimer = gu.reloadTime * (0.85 + Math.random() * 0.3);
         const fireOrigin = gu.position.clone().add(new THREE.Vector3(0, 3.4, 0));
         const dir = targetPos.clone().sub(fireOrigin).normalize();
@@ -1688,41 +2004,30 @@ export class AmphibiousManager {
             shoreShells.push({ fleet: gu.fleet, label: gu.label, muzzlePos: fireOrigin, velocity: vel, spec: shellSpec });
           }
         } else if (gu.weapon === 'flamethrower') {
-          // Continuous liquid napalm stream — devastating vs bunkers & entrenched infantry!
+          // Continuous liquid napalm stream — devastating vs bunkers, trenches & infantry!
           this.effects.spawnFlamethrowerJet(fireOrigin, dir);
           if (targetUnit) {
-            targetUnit.hp -= (targetUnit.type === 'infantry' ? 32 : 14) * (0.85 + Math.random() * 0.35);
-            if (targetUnit.hp <= 0) {
-              targetUnit.alive = false;
-              this.root.remove(targetUnit.mesh);
-              this.effects.spawnFirePlume(targetUnit.position);
-            }
+            this.damageGroundUnit(
+              targetUnit,
+              {
+                attackerFleet: gu.fleet,
+                attackerLabel: gu.label,
+                attackerPos: gu.position,
+                penetrationMm: 15,
+                explosivePower: 0.45,
+                infantryDmg: 34 * (0.85 + Math.random() * 0.35),
+                isSplash: true,
+                caliberMm: 30,
+              },
+              battleTime,
+              onLog
+            );
           } else if (targetBattery) {
-            targetBattery.integrity = Math.max(0, targetBattery.integrity - 0.24);
             this.effects.spawnFirePlume(targetBattery.position);
-            if (targetBattery.integrity <= 0.05) {
-              targetBattery.destroyed = true;
-              this.effects.spawnHitExplosion(targetBattery.position, 'citadel', 150);
-              onLog({
-                time: battleTime,
-                fleet: gu.fleet,
-                severity: 'citadel',
-                text: `🔥 ${gu.label} 使用喷火器肃清并拔除了 ${targetBattery.label}！`,
-              });
-            }
+            this.damageCoastalBattery(targetBattery, 0.72, gu.fleet, battleTime, onLog, true);
           } else if (targetFort) {
-            targetFort.hp -= 52; // Flamethrowers melt pillboxes & trenches!
             this.effects.spawnFirePlume(targetFort.position);
-            if (targetFort.hp <= 0) {
-              targetFort.destroyed = true;
-              this.effects.spawnHitExplosion(targetFort.position, 'penetration', 120);
-              onLog({
-                time: battleTime,
-                fleet: gu.fleet,
-                severity: 'hit',
-                text: `🔥 ${gu.label} 烧毁并拔除了 ${targetFort.label}！`,
-              });
-            }
+            this.damageFortification(targetFort, 0.85, gu.fleet, battleTime, onLog, true);
           }
         } else if (gu.weapon === 'grenade') {
           // Short-range lobbed hand grenade with AoE fragmentation splash!
@@ -1731,34 +2036,34 @@ export class AmphibiousManager {
             if (!other.alive || other.fleet === gu.fleet) continue;
             const splashD = other.position.distanceTo(targetPos);
             if (splashD <= 45) {
-              const mult = other.type === 'tank' ? 0.35 : 1.0;
-              other.hp -= 36 * mult * (1 - splashD / 65);
-              if (other.hp <= 0) {
-                other.alive = false;
-                this.root.remove(other.mesh);
-              }
+              this.damageGroundUnit(
+                other,
+                {
+                  attackerFleet: gu.fleet,
+                  attackerLabel: gu.label,
+                  attackerPos: targetPos,
+                  penetrationMm: 12,
+                  explosivePower: 0.35 * (1 - splashD / 65),
+                  infantryDmg: 38 * (1 - splashD / 65),
+                  isSplash: true,
+                  caliberMm: 40,
+                },
+                battleTime,
+                onLog
+              );
             }
           }
           if (targetBattery) {
-            targetBattery.integrity = Math.max(0, targetBattery.integrity - 0.14);
-            if (targetBattery.integrity <= 0.05) {
-              targetBattery.destroyed = true;
-              this.effects.spawnHitExplosion(targetBattery.position, 'citadel', 150);
-              onLog({
-                time: battleTime,
-                fleet: gu.fleet,
-                severity: 'citadel',
-                text: `💣 ${gu.label} 投掷手榴弹炸毁了 ${targetBattery.label}！`,
-              });
-            }
+            this.damageCoastalBattery(targetBattery, 0.38, gu.fleet, battleTime, onLog, false);
+          } else if (targetFort) {
+            this.damageFortification(targetFort, 0.48, gu.fleet, battleTime, onLog, false);
           }
         } else {
-          // Tank 75mm cannon OR Heavy Machine Gun rapid burst!
+          // Tank 75mm AP/HE cannon OR Heavy Machine Gun rapid burst!
           this.effects.spawnAirTracer(fireOrigin, dir, gu.fleet);
           if (gu.type === 'tank') {
             this.effects.spawnMuzzleFlash(fireOrigin, dir, 75);
           } else {
-            // MG fires twin tracer burst
             this.effects.spawnAirTracer(
               fireOrigin.clone().add(new THREE.Vector3(0, 0.4, 0)),
               dir.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.05, 0, (Math.random() - 0.5) * 0.05)).normalize(),
@@ -1766,56 +2071,40 @@ export class AmphibiousManager {
             );
           }
 
-          const dmg = gu.type === 'tank' ? 46 : 19;
+          const isTank = gu.type === 'tank';
           if (targetUnit) {
-            const armorMult = gu.type === 'infantry' && targetUnit.type === 'tank' ? 0.25 : 1.0;
-            targetUnit.hp -= dmg * armorMult * (0.78 + Math.random() * 0.45);
-            if (targetUnit.hp <= 0) {
-              targetUnit.alive = false;
-              this.root.remove(targetUnit.mesh);
-              this.effects.spawnHitExplosion(targetUnit.position, 'penetration', gu.type === 'tank' ? 75 : 35);
-            }
+            this.damageGroundUnit(
+              targetUnit,
+              {
+                attackerFleet: gu.fleet,
+                attackerLabel: gu.label,
+                attackerPos: gu.position,
+                penetrationMm: isTank ? (gu.fleet === 'teamA' ? 92 : 68) : 14,
+                explosivePower: isTank ? 0.88 : 0.18,
+                infantryDmg: (isTank ? 46 : 19) * (0.78 + Math.random() * 0.45),
+                isSplash: false,
+                caliberMm: isTank ? 75 : 13,
+              },
+              battleTime,
+              onLog
+            );
           } else if (targetBattery) {
-            targetBattery.integrity = Math.max(0, targetBattery.integrity - (gu.type === 'tank' ? 0.19 : 0.05));
-            if (targetBattery.integrity <= 0.05) {
-              targetBattery.destroyed = true;
-              this.effects.spawnHitExplosion(targetBattery.position, 'citadel', 150);
-              onLog({
-                time: battleTime,
-                fleet: gu.fleet,
-                severity: 'citadel',
-                text: `🚩 ${gu.label} 击毁了 ${targetBattery.label}！`,
-              });
-            }
+            this.damageCoastalBattery(targetBattery, isTank ? 0.48 : 0.10, gu.fleet, battleTime, onLog, false);
           } else if (targetFort) {
-            targetFort.hp -= gu.type === 'tank' ? 58 : 14;
-            if (targetFort.hp <= 0) {
-              targetFort.destroyed = true;
-              this.effects.spawnHitExplosion(targetFort.position, 'penetration', 100);
-              onLog({
-                time: battleTime,
-                fleet: gu.fleet,
-                severity: 'hit',
-                text: `💥 ${gu.label} 摧毁了 ${targetFort.label}！`,
-              });
-            }
+            this.damageFortification(targetFort, isTank ? 0.62 : 0.16, gu.fleet, battleTime, onLog, false);
           } else if (targetLC) {
-            targetLC.hp -= dmg;
-            if (targetLC.hp <= 0) {
-              targetLC.alive = false;
-              this.root.remove(targetLC.mesh);
-              this.effects.spawnHitExplosion(targetLC.position, 'penetration', 75);
-            }
+            this.damageLandingCraft(targetLC, isTank ? 0.68 : 0.22, isTank ? 75 : 13, battleTime, onLog);
           }
         }
       }
     }
 
+    if (emitDestroyedSmoke) this.syncAllXRayVisuals();
     return { shoreShells, airLaunches, aaFires };
   }
 
   /**
-   * Returns ALL live land/amphibious units so the user can select ANY of them as camera view!
+   * Returns ALL live land/amphibious units with rich modular damage telemetry for universal camera view!
    */
   public getSelectableUnits(): SelectableUnitInfo[] {
     const list: SelectableUnitInfo[] = [];
@@ -1826,27 +2115,48 @@ export class AmphibiousManager {
         id: `lc-${lc.id}`,
         kind: 'landing_craft',
         label: `两栖登陆艇 #${lc.id}`,
-        sublabel: `搭载 ${lc.cargo === 'tank' ? '坦克' : lc.cargo === 'artillery' ? '野战炮' : '陆战队'}`,
+        sublabel: `${formatLandingCraftSummary(lc.damage)}`,
         fleet: lc.fleet,
         position: lc.position.clone(),
         heading: lc.mesh.rotation.y,
         followDist: 65,
         followHeight: 24,
+        modulePills: [
+          { name: '艇体浮力', integrity: lc.damage.buoyancy, destroyed: lc.damage.buoyancy <= 0.02 },
+          { name: '推进主机', integrity: lc.damage.engine, onFire: lc.damage.onFire, destroyed: lc.damage.engine <= 0.05 },
+          { name: '艇首跳板', integrity: lc.damage.bowRamp, destroyed: lc.damage.bowRamp <= 0.05 },
+        ],
       });
     }
 
     for (const gu of this.groundUnits) {
       if (!gu.alive) continue;
+      const sublabel = gu.tankDamage
+        ? formatTankDamageSummary(gu.tankDamage)
+        : gu.artDamage
+        ? formatArtilleryDamageSummary(gu.artDamage)
+        : `兵力 ${Math.round((gu.hp / gu.maxHp) * 100)}%`;
+      const modulePills = gu.tankDamage
+        ? getTankModulePills(gu.tankDamage)
+        : gu.artDamage
+        ? [
+            { name: '火炮炮管', integrity: gu.artDamage.gunBarrel, destroyed: gu.artDamage.gunBarrel <= 0.05 },
+            { name: '炮架瞄具', integrity: gu.artDamage.carriage, destroyed: gu.artDamage.carriage <= 0.05 },
+            { name: '阵地弹药', integrity: gu.artDamage.ammoPile, destroyed: gu.artDamage.ammoPile <= 0.1 },
+            { name: `炮班 ${gu.artDamage.crewAlive}/${gu.artDamage.crewTotal}`, integrity: gu.artDamage.crewAlive / gu.artDamage.crewTotal, destroyed: gu.artDamage.crewAlive <= 1 },
+          ]
+        : undefined;
       list.push({
         id: `gu-${gu.id}`,
         kind: 'ground',
         label: gu.label,
-        sublabel: `HP ${Math.round((gu.hp / gu.maxHp) * 100)}%`,
+        sublabel,
         fleet: gu.fleet,
         position: gu.position.clone(),
         heading: gu.heading,
         followDist: gu.type === 'tank' ? 62 : 52,
         followHeight: 26,
+        modulePills,
       });
     }
 
@@ -1856,12 +2166,18 @@ export class AmphibiousManager {
         id: `cb-${cb.id}`,
         kind: 'battery',
         label: cb.label,
-        sublabel: `完好 ${Math.round(cb.integrity * 100)}% · 射程 ${Math.round(cb.range)}m`,
+        sublabel: formatCoastalBatterySummary(cb.damage),
         fleet: cb.fleet,
         position: cb.position.clone(),
         heading: cb.turretGroup.rotation.y,
         followDist: 95,
         followHeight: 42,
+        modulePills: [
+          { name: '混凝土炮廓', integrity: cb.damage.casemate, destroyed: cb.damage.casemate <= 0.05 },
+          { name: '火炮机构', integrity: cb.damage.gunMount, onFire: cb.damage.onFire, destroyed: cb.damage.gunMount <= 0.05 },
+          { name: '高程测距仪', integrity: cb.damage.rangefinder, destroyed: cb.damage.rangefinder <= 0.1 },
+          { name: '地下弹药库', integrity: cb.damage.magazine, onFire: cb.damage.onFire, destroyed: cb.damage.magazine <= 0.08 },
+        ],
       });
     }
 
@@ -1871,12 +2187,18 @@ export class AmphibiousManager {
         id: `af-${af.id}`,
         kind: 'airfield',
         label: af.label,
-        sublabel: `战${af.fighterReserve} 轰${af.diveBomberReserve} 雷${af.torpBomberReserve}`,
+        sublabel: `${formatAirfieldDamageSummary(af.damage)} · 战${af.fighterReserve}/轰${af.diveBomberReserve}/雷${af.torpBomberReserve}`,
         fleet: af.fleet,
         position: af.position.clone(),
         heading: af.heading,
         followDist: 210,
         followHeight: 95,
+        modulePills: [
+          { name: '机场跑道', integrity: af.damage.runway, destroyed: af.damage.runway < 0.22 },
+          { name: '机库停机坪', integrity: af.damage.hangar, onFire: af.damage.onFire, destroyed: af.damage.hangar <= 0.05 },
+          { name: '指挥塔台', integrity: af.damage.controlTower, destroyed: af.damage.controlTower <= 0.05 },
+          { name: '航油库', integrity: af.damage.fuelDepot, onFire: af.damage.onFire, destroyed: af.damage.fuelDepot <= 0.1 },
+        ],
       });
     }
 
@@ -1886,12 +2208,18 @@ export class AmphibiousManager {
         id: `fort-${fort.id}`,
         kind: 'fortification',
         label: fort.label,
-        sublabel: `耐久 ${Math.round((fort.hp / fort.maxHp) * 100)}%`,
+        sublabel: formatFortificationSummary(fort.damage),
         fleet: fort.fleet,
         position: fort.position.clone(),
         heading: fort.heading,
         followDist: 85,
         followHeight: 38,
+        modulePills: [
+          { name: '掩体结构', integrity: fort.damage.structure, destroyed: fort.damage.structure <= 0.05 },
+          { name: '武器架', integrity: fort.damage.weaponMount, onFire: fort.damage.onFire, destroyed: fort.damage.weaponMount <= 0.05 },
+          { name: '弹药储位', integrity: fort.damage.ammoStorage, destroyed: fort.damage.ammoStorage <= 0.08 },
+          { name: `守军 ${fort.damage.garrisonAlive}/${fort.damage.garrisonTotal}`, integrity: fort.damage.garrisonAlive / fort.damage.garrisonTotal, destroyed: fort.damage.garrisonAlive <= 0 },
+        ],
       });
     }
 

@@ -3,6 +3,15 @@ import { AAFuzeType, BattleLogEntry, FleetSide, SelectableUnitInfo, TurretSpec }
 import { Battleship } from './Battleship';
 import { EffectsManager } from '../effects/EffectsManager';
 import { BALLISTIC_GRAVITY, normalizeAngle } from './Ballistics';
+import {
+  AircraftDamageState,
+  applyAircraftModularHit,
+  createAircraftDamage,
+  formatAircraftDamageSummary,
+  getAircraftModulePills,
+  getModuleColorHex,
+  stepAircraftDamage,
+} from './ModularDamage';
 
 export type AircraftRole = 'dive_bomber' | 'torp_bomber' | 'fighter';
 
@@ -30,7 +39,7 @@ interface AircraftUnit {
   position: THREE.Vector3;
   velocity: THREE.Vector3;
   speed: number;
-  hp: number;
+  damage: AircraftDamageState;
   age: number;
   stateTimer: number;
   gunCooldown: number;
@@ -39,6 +48,15 @@ interface AircraftUnit {
   smokeAccum: number;
   mesh: THREE.Group;
   ordnanceMesh: THREE.Object3D | null;
+  partVisuals: {
+    baseColorHex: number;
+    fuselageMat: THREE.MeshStandardMaterial;
+    leftWingGroup: THREE.Group;
+    leftWingMat: THREE.MeshStandardMaterial;
+    rightWingGroup: THREE.Group;
+    rightWingMat: THREE.MeshStandardMaterial;
+    tailMat: THREE.MeshStandardMaterial;
+  };
 }
 
 interface AAProjectile {
@@ -68,10 +86,18 @@ export class AirWingManager {
   private nextId = 1;
   private nextSquadronId = 1;
   private nextAAId = 1;
+  private xrayMode = false;
 
   constructor(scene: THREE.Scene, effects: EffectsManager) {
     this.scene = scene;
     this.effects = effects;
+  }
+
+  public setXRayMode(enabled: boolean): void {
+    this.xrayMode = enabled;
+    for (const u of this.units) {
+      this.syncAircraftVisualDamage(u);
+    }
   }
 
   public getActiveCountForCarrier(carrierId: string): number {
@@ -94,34 +120,50 @@ export class AirWingManager {
     fleet: FleetSide,
     role: AircraftRole,
     classId: string
-  ): { mesh: THREE.Group; ordnanceMesh: THREE.Object3D | null } {
+  ): {
+    mesh: THREE.Group;
+    ordnanceMesh: THREE.Object3D | null;
+    partVisuals: AircraftUnit['partVisuals'];
+  } {
     const g = new THREE.Group();
-    const isUSN = classId === 'enterprise';
+    const isUSN = classId === 'enterprise' || classId === 'illustrious';
     const isFighter = role === 'fighter';
     const scale = isFighter ? 0.78 : 1.0;
 
     const bodyColor = isUSN ? (isFighter ? 0x3b638c : 0x4f759b) : (isFighter ? 0xc8ccb8 : 0x567355);
     const accentColor = fleet === 'teamA' ? 0xff6b4a : 0x38bdf8;
 
-    const bodyMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.45, metalness: 0.38 });
+    const fuselageMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.45, metalness: 0.38 });
+    const leftWingMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.45, metalness: 0.38 });
+    const rightWingMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.45, metalness: 0.38 });
+    const tailMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.45, metalness: 0.38 });
     const accentMat = new THREE.MeshBasicMaterial({ color: accentColor });
     const darkMat = new THREE.MeshBasicMaterial({ color: 0x1e242c });
 
     const fuseGeo = new THREE.CylinderGeometry(0.45 * scale, 0.72 * scale, 10.5 * scale, 7);
     fuseGeo.rotateX(Math.PI / 2);
-    g.add(new THREE.Mesh(fuseGeo, bodyMat));
+    g.add(new THREE.Mesh(fuseGeo, fuselageMat));
 
-    const wing = new THREE.Mesh(new THREE.BoxGeometry(14.5 * scale, 0.30 * scale, 2.5 * scale), bodyMat);
-    wing.position.set(0, 0.1, 1.0 * scale);
-    g.add(wing);
+    // Separate Left & Right Wing groups so snapped wings visibly shear off in 3D!
+    const leftWingGroup = new THREE.Group();
+    const lwMesh = new THREE.Mesh(new THREE.BoxGeometry(7.25 * scale, 0.30 * scale, 2.5 * scale), leftWingMat);
+    lwMesh.position.set(-3.62 * scale, 0.1, 1.0 * scale);
+    leftWingGroup.add(lwMesh);
+    const lwTip = new THREE.Mesh(new THREE.BoxGeometry(1.7 * scale, 0.35 * scale, 2.1 * scale), accentMat);
+    lwTip.position.set(-6.4 * scale, 0.12, 1.0 * scale);
+    leftWingGroup.add(lwTip);
+    g.add(leftWingGroup);
 
-    for (const sx of [-6.4 * scale, 6.4 * scale]) {
-      const tip = new THREE.Mesh(new THREE.BoxGeometry(1.7 * scale, 0.35 * scale, 2.1 * scale), accentMat);
-      tip.position.set(sx, 0.12, 1.0 * scale);
-      g.add(tip);
-    }
+    const rightWingGroup = new THREE.Group();
+    const rwMesh = new THREE.Mesh(new THREE.BoxGeometry(7.25 * scale, 0.30 * scale, 2.5 * scale), rightWingMat);
+    rwMesh.position.set(3.62 * scale, 0.1, 1.0 * scale);
+    rightWingGroup.add(rwMesh);
+    const rwTip = new THREE.Mesh(new THREE.BoxGeometry(1.7 * scale, 0.35 * scale, 2.1 * scale), accentMat);
+    rwTip.position.set(6.4 * scale, 0.12, 1.0 * scale);
+    rightWingGroup.add(rwTip);
+    g.add(rightWingGroup);
 
-    const hTail = new THREE.Mesh(new THREE.BoxGeometry(4.8 * scale, 0.24 * scale, 1.2 * scale), bodyMat);
+    const hTail = new THREE.Mesh(new THREE.BoxGeometry(4.8 * scale, 0.24 * scale, 1.2 * scale), tailMat);
     hTail.position.set(0, 0.25, -4.5 * scale);
     g.add(hTail);
 
@@ -149,9 +191,41 @@ export class AirWingManager {
       g.add(ordnanceMesh);
     }
 
-    g.visible = false; // Hidden while queued on deck before staggered launch
+    g.visible = false;
     this.scene.add(g);
-    return { mesh: g, ordnanceMesh };
+    return {
+      mesh: g,
+      ordnanceMesh,
+      partVisuals: {
+        baseColorHex: bodyColor,
+        fuselageMat,
+        leftWingGroup,
+        leftWingMat,
+        rightWingGroup,
+        rightWingMat,
+        tailMat,
+      },
+    };
+  }
+
+  private syncAircraftVisualDamage(u: AircraftUnit): void {
+    const pv = u.partVisuals;
+    const d = u.damage;
+    pv.leftWingGroup.visible = d.snappedWing !== 'left';
+    pv.rightWingGroup.visible = d.snappedWing !== 'right';
+
+    if (this.xrayMode) {
+      const engOrFuel = Math.min(d.engine, d.fuelTank);
+      pv.fuselageMat.color.setHex(getModuleColorHex(engOrFuel, d.fuelFire, d.engine <= 0.05 || !d.pilotAlive));
+      pv.leftWingMat.color.setHex(getModuleColorHex(d.leftWing, false, d.leftWing <= 0.05));
+      pv.rightWingMat.color.setHex(getModuleColorHex(d.rightWing, false, d.rightWing <= 0.05));
+      pv.tailMat.color.setHex(getModuleColorHex(d.tail, false, d.tail <= 0.05));
+    } else {
+      pv.fuselageMat.color.setHex(d.fuelFire ? 0x6b2c1a : pv.baseColorHex);
+      pv.leftWingMat.color.setHex(pv.baseColorHex);
+      pv.rightWingMat.color.setHex(pv.baseColorHex);
+      pv.tailMat.color.setHex(pv.baseColorHex);
+    }
   }
 
   public launchSquadron(
@@ -182,10 +256,10 @@ export class AirWingManager {
       const startPos = carrier.position.clone().addScaledVector(fwd, -55);
       startPos.y = deckY;
 
-      const { mesh, ordnanceMesh } = this.buildAircraftMesh(carrier.config.fleet, role, carrier.config.classId);
+      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(carrier.config.fleet, role, carrier.config.classId);
       mesh.position.copy(startPos);
 
-      this.units.push({
+      const unit: AircraftUnit = {
         id: this.nextId++,
         squadronId,
         slotIndex: i,
@@ -201,7 +275,7 @@ export class AirWingManager {
         position: startPos,
         velocity: fwd.clone().multiplyScalar(carrier.speed + 42),
         speed: role === 'fighter' ? spec.fighterSpeed : spec.planeSpeed,
-        hp: role === 'fighter' ? 88 : role === 'torp_bomber' ? 118 : 102,
+        damage: createAircraftDamage(),
         age: 0,
         stateTimer: 0,
         gunCooldown: 0,
@@ -210,7 +284,10 @@ export class AirWingManager {
         smokeAccum: 0,
         mesh,
         ordnanceMesh,
-      });
+        partVisuals,
+      };
+      this.syncAircraftVisualDamage(unit);
+      this.units.push(unit);
       if (i === 0) mesh.visible = true;
     }
 
@@ -260,10 +337,10 @@ export class AirWingManager {
     for (let i = 0; i < count; i++) {
       const startPos = runwayPos.clone().addScaledVector(fwd, -45);
       startPos.y = runwayPos.y + 3.0;
-      const { mesh, ordnanceMesh } = this.buildAircraftMesh(fleet, role, fleet === 'teamA' ? 'enterprise' : 'akagi');
+      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(fleet, role, fleet === 'teamA' ? 'enterprise' : 'akagi');
       mesh.position.copy(startPos);
 
-      this.units.push({
+      const unit: AircraftUnit = {
         id: this.nextId++,
         squadronId,
         slotIndex: i,
@@ -279,7 +356,7 @@ export class AirWingManager {
         position: startPos,
         velocity: fwd.clone().multiplyScalar(55),
         speed: role === 'fighter' ? 168 : role === 'torp_bomber' ? 124 : 132,
-        hp: role === 'fighter' ? 88 : role === 'torp_bomber' ? 116 : 105,
+        damage: createAircraftDamage(),
         age: 0,
         stateTimer: 0,
         gunCooldown: 0,
@@ -288,7 +365,10 @@ export class AirWingManager {
         smokeAccum: 0,
         mesh,
         ordnanceMesh,
-      });
+        partVisuals,
+      };
+      this.syncAircraftVisualDamage(unit);
+      this.units.push(unit);
       if (i === 0) mesh.visible = true;
     }
 
@@ -395,12 +475,13 @@ export class AirWingManager {
         id: `air-${u.id}`,
         kind: 'aircraft',
         label: `${name} #${u.id}`,
-        sublabel: `${stateCn} · 高度 ${Math.round(u.position.y)}m`,
+        sublabel: `${stateCn} · ${formatAircraftDamageSummary(u.damage)}`,
         fleet: u.fleet,
         position: u.position.clone(),
         heading,
         followDist: 42,
         followHeight: 16,
+        modulePills: getAircraftModulePills(u.damage),
       });
     }
     return res;
@@ -679,8 +760,11 @@ export class AirWingManager {
     killerFleetOverride?: FleetSide
   ): void {
     if (plane.state === 'crashing') return;
-    plane.hp -= dmg;
-    if (plane.hp <= 0) {
+    const isShrapnel = !isAirToAir && weaponTag.includes('炮') && !weaponTag.includes('碰炸');
+    const hit = applyAircraftModularHit(plane.damage, dmg, isShrapnel);
+    this.syncAircraftVisualDamage(plane);
+
+    if (hit.fatalReason) {
       plane.state = 'crashing';
       plane.velocity.y = -28;
       this.effects.spawnHitExplosion(plane.position, 'penetration', 127);
@@ -701,15 +785,15 @@ export class AirWingManager {
           fleet: killerShip.config.fleet,
           severity: 'hit',
           text: isAirToAir
-            ? `⚔ ${weaponTag} 在空战中击落 1 架 ${victimName}！`
-            : `💥 ${killerShip.config.nameCn} ${weaponTag} 击落 1 架 ${victimName}！`,
+            ? `⚔ ${weaponTag} 击落 1 架 ${victimName}（${hit.fatalReason}）！`
+            : `💥 ${killerShip.config.nameCn} ${weaponTag} 击落 1 架 ${victimName}（${hit.fatalReason}）！`,
         });
       } else if (weaponTag) {
         onLog({
           time: battleTime,
           fleet: killerFleetOverride,
           severity: 'hit',
-          text: `💥 ${weaponTag} 击落 1 架 ${victimName}！`,
+          text: `💥 ${weaponTag} 击落 1 架 ${victimName}（${hit.fatalReason}）！`,
         });
       }
     }
@@ -785,6 +869,24 @@ export class AirWingManager {
           this.removeUnit(i);
         }
         continue;
+      }
+
+      // Modular fuel-fire spread & engine smoke trail while flying!
+      const fireFatal = stepAircraftDamage(u.damage, dt);
+      if (fireFatal) {
+        u.state = 'crashing';
+        u.velocity.y = -24;
+        this.syncAircraftVisualDamage(u);
+        this.effects.spawnHitExplosion(u.position, 'penetration', 127);
+        continue;
+      }
+      if (u.damage.fuelFire || u.damage.engine < 0.72) {
+        u.smokeAccum += dt;
+        if (u.smokeAccum >= 0.14) {
+          u.smokeAccum = 0;
+          if (u.damage.fuelFire) this.effects.spawnFirePlume(u.position);
+          else this.effects.spawnFunnelSmoke(u.position, u.velocity);
+        }
       }
 
       const cruiseAlt = u.role === 'fighter' ? 180 : u.role === 'dive_bomber' ? 155 : 68;
@@ -1076,10 +1178,15 @@ export class AirWingManager {
         continue;
       }
 
-      u.position.addScaledVector(u.velocity, dt);
+      // Engine damage reduces airspeed; asymmetric wing damage induces real roll bank!
+      const engineThrustMult = 0.48 + 0.52 * u.damage.engine;
+      u.position.addScaledVector(u.velocity, dt * engineThrustMult);
       u.position.y = Math.max(10, u.position.y);
       u.mesh.position.copy(u.position);
       u.mesh.lookAt(u.position.clone().add(u.velocity));
+      const wingImbalance = (u.damage.rightWing - u.damage.leftWing) * 0.55;
+      const tailWobble = (1 - u.damage.tail) * Math.sin(battleTime * 9 + u.id) * 0.25;
+      u.mesh.rotation.z += wingImbalance + tailWobble;
     }
   }
 
