@@ -1,3 +1,5 @@
+import { AircraftLoadoutEntry } from '../types';
+
 export interface WeaponBalanceConfig {
   minRange: number;
   maxRange: number;
@@ -79,6 +81,9 @@ export interface BattleConfig {
     crewCasualtyScale: number;
   };
   airOps: {
+    /** Default island airfield aircraft loadout by concrete WWII aircraft model & count */
+    airfieldLoadout: AircraftLoadoutEntry[];
+    /** Legacy fallback counts (auto-synced from airfieldLoadout) */
     airfieldBombers: number;
     airfieldFighters: number;
   };
@@ -124,8 +129,13 @@ export const DEFAULT_BATTLE_CONFIG: BattleConfig = {
     crewCasualtyScale: 1.0,
   },
   airOps: {
-    airfieldBombers: 30,
-    airfieldFighters: 18,
+    airfieldLoadout: [
+      { modelId: 'a6m5', count: 16 },
+      { modelId: 'd4y', count: 16 },
+      { modelId: 'b6n', count: 12 },
+    ],
+    airfieldBombers: 28,
+    airfieldFighters: 16,
   },
   amphibious: {
     landingWaveIntervalSec: 14,
@@ -277,12 +287,24 @@ function deepMerge<T>(base: T, override: unknown): T {
         !Array.isArray(overVal)
       ) {
         result[key] = deepMerge(baseVal, overVal);
+      } else if (Array.isArray(baseVal) && Array.isArray(overVal)) {
+        result[key] = overVal;
       } else if (typeof overVal === typeof baseVal) {
         result[key] = overVal;
       }
     }
   }
   return result as T;
+}
+
+export function isCustomAirfieldLoadout(cfg: BattleConfig): boolean {
+  const cur = cfg.airOps.airfieldLoadout ?? [];
+  const def = DEFAULT_BATTLE_CONFIG.airOps.airfieldLoadout;
+  if (cur.length !== def.length) return true;
+  for (let i = 0; i < cur.length; i++) {
+    if (cur[i].modelId !== def[i].modelId || cur[i].count !== def[i].count) return true;
+  }
+  return false;
 }
 
 export async function loadBattleConfig(): Promise<BattleConfig> {

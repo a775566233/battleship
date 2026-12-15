@@ -30,8 +30,13 @@
     "crewCasualtyScale": 1.0
   },
   "airOps": {
-    "airfieldBombers": 30,
-    "airfieldFighters": 18
+    "airfieldLoadout": [
+      { "modelId": "a6m5", "count": 16 },
+      { "modelId": "d4y", "count": 16 },
+      { "modelId": "b6n", "count": 12 }
+    ],
+    "airfieldBombers": 28,
+    "airfieldFighters": 16
   },
   "amphibious": {
     "landingWaveIntervalSec": 14,

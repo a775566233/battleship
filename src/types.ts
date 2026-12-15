@@ -184,8 +184,60 @@ export interface TurretSpec {
   aaDamage?: number;
 }
 
+export type AircraftRoleType = 'dive_bomber' | 'torp_bomber' | 'fighter';
+
+export type AircraftModelId =
+  | 'f4f'
+  | 'f6f'
+  | 'f4u'
+  | 'p51'
+  | 'a6m2'
+  | 'a6m5'
+  | 'seafire'
+  | 'sbd'
+  | 'sb2c'
+  | 'b25'
+  | 'd3a'
+  | 'd4y'
+  | 'barracuda'
+  | 'tbd'
+  | 'tbf'
+  | 'b5n'
+  | 'b6n'
+  | 'swordfish';
+
+export type AirframeVisualStyle = 'usn_midway' | 'usn_late' | 'usn_corsair' | 'ijn_midway' | 'ijn_late' | 'rn';
+
+export interface AircraftModelSpec {
+  id: AircraftModelId;
+  nameCn: string;
+  nation: string;
+  role: AircraftRoleType;
+  speed: number;
+  firepower?: number;
+  bombDamage?: number;
+  bombPenetrationMm?: number;
+  torpDamage?: number;
+  style: AirframeVisualStyle;
+  summary: string;
+}
+
+export interface AircraftLoadoutEntry {
+  modelId: AircraftModelId;
+  count: number;
+}
+
 export interface CarrierAirWingSpec {
+  /** Total strike aircraft (diveBomberReserve + torpBomberReserve, kept synced) */
   totalAircraft: number;
+  /** Separate dive bomber count */
+  diveBomberReserve?: number;
+  /** Separate torpedo bomber count */
+  torpBomberReserve?: number;
+  /** Concrete aircraft model IDs for each wing slot */
+  fighterModelId?: AircraftModelId;
+  diveBomberModelId?: AircraftModelId;
+  torpBomberModelId?: AircraftModelId;
   squadronSize: number;
   launchCooldownSec: number;
   strikeRange: number;
@@ -200,7 +252,7 @@ export interface CarrierAirWingSpec {
   fighterSpeed: number;
   fighterFirepower: number;
   /** Visual airframe & livery style for 3D WWII aircraft differentiation */
-  airframeStyle?: 'usn_midway' | 'usn_late' | 'usn_corsair' | 'ijn_midway' | 'ijn_late' | 'rn';
+  airframeStyle?: AirframeVisualStyle;
 }
 
 export interface ShipConfig {
@@ -305,9 +357,15 @@ export interface ShipCustomOverride {
   mainDamageMult?: number;
   gunRangeMult?: number;
   aaEffectivenessMult?: number;
-  // Carrier Air Wing tuning (all CV classes!)
-  totalAircraft?: number;
+  // Carrier Air Wing tuning (all CV classes, per concrete aircraft model!)
+  fighterModelId?: AircraftModelId;
+  diveBomberModelId?: AircraftModelId;
+  torpBomberModelId?: AircraftModelId;
   fighterReserve?: number;
+  diveBomberReserve?: number;
+  torpBomberReserve?: number;
+  /** Legacy combined strike total (still supported if present) */
+  totalAircraft?: number;
   squadronSize?: number;
   launchCooldownSec?: number;
   strikeRange?: number;
@@ -319,6 +377,9 @@ export interface ShipCustomOverride {
 
 /** Key format: `${fleet}:${rosterIndex}:${classId}` */
 export type ShipOverrideMap = Record<string, ShipCustomOverride>;
+
+/** Per-airfield custom aircraft model loadout keyed by airfield ID */
+export type AirfieldOverrideMap = Record<string, AircraftLoadoutEntry[]>;
 
 export interface FleetRosterConfig {
   teamA: ShipClassId[];
@@ -351,9 +412,11 @@ export interface AirfieldSpec {
   z: number;
   heading: number;
   length: number;
-  /** Dive bomber reserve count (aircraftReserve kept for backward compatibility) */
+  /** Concrete per-model aircraft roster stationed at this airfield */
+  aircraftLoadout?: AircraftLoadoutEntry[];
+  /** Legacy dive bomber reserve count (kept for backward compatibility with sandbox saves) */
   aircraftReserve: number;
-  /** Optional dedicated torpedo bomber reserve count */
+  /** Legacy torpedo bomber reserve count */
   torpBomberReserve?: number;
   fighterReserve: number;
   fleet?: FleetSide;

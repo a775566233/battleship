@@ -1,6 +1,7 @@
 import { FleetSide, ShipCategory, ShipClassId, ShipConfig, ShipCustomOverride, ShipEra, TurretSpec } from '../types';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from './battleConfig';
 import { createExpandedWWIIShip, EXPANDED_WWII_CATALOG } from './wwiiExpandedShips';
+import { getAircraftModel } from './aircraft';
 
 export interface ShipCatalogMeta {
   classId: ShipClassId;
@@ -1810,6 +1811,11 @@ function makeEnterprise(instanceId: string, fleet: FleetSide): ShipConfig {
     turrets,
     airWing: {
       totalAircraft: 48,
+      diveBomberReserve: 30,
+      torpBomberReserve: 18,
+      fighterModelId: 'f6f',
+      diveBomberModelId: 'sbd',
+      torpBomberModelId: 'tbf',
       squadronSize: 8,
       launchCooldownSec: 23.0,
       strikeRange: 3850,
@@ -1817,7 +1823,7 @@ function makeEnterprise(instanceId: string, fleet: FleetSide): ShipConfig {
       bombDamage: 0.70,
       bombPenetrationMm: 195,
       torpDamage: 1.45,
-      diveBomberName: 'SBD无畏俯冲轰炸机',
+      diveBomberName: 'SBD-3无畏俯冲轰炸机',
       torpBomberName: 'TBF复仇者鱼雷机',
       fighterName: 'F6F地狱猫战斗机',
       fighterReserve: 24,
@@ -1926,6 +1932,11 @@ function makeAkagi(instanceId: string, fleet: FleetSide): ShipConfig {
     turrets,
     airWing: {
       totalAircraft: 48,
+      diveBomberReserve: 27,
+      torpBomberReserve: 21,
+      fighterModelId: 'a6m2',
+      diveBomberModelId: 'd3a',
+      torpBomberModelId: 'b5n',
       squadronSize: 9,
       launchCooldownSec: 22.0,
       strikeRange: 3900,
@@ -1933,8 +1944,8 @@ function makeAkagi(instanceId: string, fleet: FleetSide): ShipConfig {
       bombDamage: 0.66,
       bombPenetrationMm: 185,
       torpDamage: 1.58, // Famous Type 91 aerial torpedo (9-plane chutai anvil attack!)
-      diveBomberName: '九九式舰爆',
-      torpBomberName: '九七式舰攻',
+      diveBomberName: 'D3A1九九式舰爆',
+      torpBomberName: 'B5N2九七式舰攻',
       fighterName: 'A6M2零式战斗机',
       fighterReserve: 21,
       fighterSpeed: 256,
@@ -2747,6 +2758,11 @@ function makeIllustrious(id: string, fleet: FleetSide): ShipConfig {
     turrets,
     airWing: {
       totalAircraft: 30,
+      diveBomberReserve: 15,
+      torpBomberReserve: 15,
+      fighterModelId: 'seafire',
+      diveBomberModelId: 'barracuda',
+      torpBomberModelId: 'swordfish',
       squadronSize: 6,
       launchCooldownSec: 21.0,
       strikeRange: 3650,
@@ -2755,7 +2771,7 @@ function makeIllustrious(id: string, fleet: FleetSide): ShipConfig {
       bombPenetrationMm: 190,
       torpDamage: 1.50,
       diveBomberName: '梭鱼式舰攻',
-      torpBomberName: '剑鱼式鱼雷机',
+      torpBomberName: '剑鱼式双翼鱼雷机',
       fighterName: '海火式战斗机',
       fighterReserve: 18,
       fighterSpeed: 252,
@@ -3028,9 +3044,59 @@ export function applyShipCustomOverride(cfg: ShipConfig, ov: ShipCustomOverride)
 
   if (cfg.airWing) {
     const aw = { ...cfg.airWing };
-    if (typeof ov.totalAircraft === 'number' && Number.isFinite(ov.totalAircraft)) {
-      aw.totalAircraft = Math.max(0, Math.min(250, Math.round(ov.totalAircraft)));
+
+    // Apply concrete aircraft model swaps first (updates names, default ordnance stats & visual airframe style)
+    if (ov.fighterModelId) {
+      const m = getAircraftModel(ov.fighterModelId);
+      aw.fighterModelId = m.id;
+      aw.fighterName = m.nameCn;
+      aw.fighterFirepower = m.firepower ?? aw.fighterFirepower;
+      aw.airframeStyle = m.style;
+      if (ov.fighterSpeed === undefined) {
+        aw.fighterSpeed = Math.round(m.speed * 1.15);
+      }
     }
+    if (ov.diveBomberModelId) {
+      const m = getAircraftModel(ov.diveBomberModelId);
+      aw.diveBomberModelId = m.id;
+      aw.diveBomberName = m.nameCn;
+      if (ov.bombDamage === undefined && m.bombDamage) aw.bombDamage = m.bombDamage;
+      if (m.bombPenetrationMm) aw.bombPenetrationMm = m.bombPenetrationMm;
+    }
+    if (ov.torpBomberModelId) {
+      const m = getAircraftModel(ov.torpBomberModelId);
+      aw.torpBomberModelId = m.id;
+      aw.torpBomberName = m.nameCn;
+      if (ov.torpDamage === undefined && m.torpDamage) aw.torpDamage = m.torpDamage;
+    }
+
+    // Separate per-model reserves (dive bomber, torpedo bomber, fighter)
+    const defaultDive = aw.diveBomberReserve ?? Math.ceil(aw.totalAircraft * 0.55);
+    const defaultTorp = aw.torpBomberReserve ?? Math.max(0, aw.totalAircraft - defaultDive);
+    let diveCount = defaultDive;
+    let torpCount = defaultTorp;
+
+    if (typeof ov.diveBomberReserve === 'number' && Number.isFinite(ov.diveBomberReserve)) {
+      diveCount = Math.max(0, Math.min(200, Math.round(ov.diveBomberReserve)));
+    }
+    if (typeof ov.torpBomberReserve === 'number' && Number.isFinite(ov.torpBomberReserve)) {
+      torpCount = Math.max(0, Math.min(200, Math.round(ov.torpBomberReserve)));
+    }
+    // Legacy totalAircraft override fallback (only when separate dive/torp weren't explicitly provided)
+    if (
+      ov.diveBomberReserve === undefined &&
+      ov.torpBomberReserve === undefined &&
+      typeof ov.totalAircraft === 'number' &&
+      Number.isFinite(ov.totalAircraft)
+    ) {
+      const tot = Math.max(0, Math.min(250, Math.round(ov.totalAircraft)));
+      diveCount = Math.ceil(tot * 0.55);
+      torpCount = Math.max(0, tot - diveCount);
+    }
+    aw.diveBomberReserve = diveCount;
+    aw.torpBomberReserve = torpCount;
+    aw.totalAircraft = diveCount + torpCount;
+
     if (typeof ov.fighterReserve === 'number' && Number.isFinite(ov.fighterReserve)) {
       aw.fighterReserve = Math.max(0, Math.min(180, Math.round(ov.fighterReserve)));
     }

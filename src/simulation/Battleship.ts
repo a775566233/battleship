@@ -75,8 +75,10 @@ export class Battleship {
   public sinkPitchDir = 1;
   private sinkFxAccum = 0;
 
-  // Carrier Air Wing runtime state (only used by CV)
+  // Carrier Air Wing runtime state (only used by CV; separate reserves per concrete aircraft role/model!)
   public aircraftReserve = 0;
+  public diveBomberReserve = 0;
+  public torpBomberReserve = 0;
   public fighterReserve = 0;
   public launchTimer = 0;
   public fighterLaunchTimer = 0;
@@ -108,7 +110,11 @@ export class Battleship {
     this.sinkPitchDir = Math.random() < 0.5 ? 1 : -1;
 
     if (config.airWing) {
-      this.aircraftReserve = config.airWing.totalAircraft;
+      this.diveBomberReserve =
+        config.airWing.diveBomberReserve ?? Math.ceil(config.airWing.totalAircraft * 0.55);
+      this.torpBomberReserve =
+        config.airWing.torpBomberReserve ?? Math.max(0, config.airWing.totalAircraft - this.diveBomberReserve);
+      this.aircraftReserve = this.diveBomberReserve + this.torpBomberReserve;
       this.fighterReserve = config.airWing.fighterReserve;
       this.launchTimer = 2.5 + Math.random() * 2.5;
       this.fighterLaunchTimer = 1.0 + Math.random() * 1.5; // CAP fighters scramble immediately!
@@ -374,14 +380,22 @@ export class Battleship {
     return { maxRange, maxCaliberMm };
   }
 
-  public recoverAircraft(isFighter = false): void {
-    if (!this.config.airWing || this.isSinking()) return;
-    if (isFighter) {
-      if (this.fighterReserve < this.config.airWing.fighterReserve) {
+  public recoverAircraft(role: 'fighter' | 'dive_bomber' | 'torp_bomber' = 'dive_bomber'): void {
+    const aw = this.config.airWing;
+    if (!aw || this.isSinking()) return;
+    if (role === 'fighter') {
+      if (this.fighterReserve < aw.fighterReserve) {
         this.fighterReserve++;
       }
-    } else if (this.aircraftReserve < this.config.airWing.totalAircraft) {
-      this.aircraftReserve++;
+    } else if (role === 'dive_bomber') {
+      const maxD = aw.diveBomberReserve ?? Math.ceil(aw.totalAircraft * 0.55);
+      if (this.diveBomberReserve < maxD) this.diveBomberReserve++;
+      this.aircraftReserve = this.diveBomberReserve + this.torpBomberReserve;
+    } else {
+      const maxD = aw.diveBomberReserve ?? Math.ceil(aw.totalAircraft * 0.55);
+      const maxT = aw.torpBomberReserve ?? Math.max(0, aw.totalAircraft - maxD);
+      if (this.torpBomberReserve < maxT) this.torpBomberReserve++;
+      this.aircraftReserve = this.diveBomberReserve + this.torpBomberReserve;
     }
   }
 
@@ -440,13 +454,21 @@ export class Battleship {
     this.launchTimer -= dt;
     if (this.launchTimer > 0) return null;
 
-    const count = Math.min(aw.squadronSize, this.aircraftReserve);
+    // Pick available concrete strike role (if preferred role is depleted, seamlessly launch the other!)
+    let role: 'dive_bomber' | 'torp_bomber' = this.nextWaveRole;
+    if (role === 'dive_bomber' && this.diveBomberReserve <= 0) role = 'torp_bomber';
+    if (role === 'torp_bomber' && this.torpBomberReserve <= 0) role = 'dive_bomber';
+
+    const avail = role === 'dive_bomber' ? this.diveBomberReserve : this.torpBomberReserve;
+    const count = Math.min(aw.squadronSize, avail);
     if (count <= 0) return null;
 
-    this.aircraftReserve -= count;
+    if (role === 'dive_bomber') this.diveBomberReserve -= count;
+    else this.torpBomberReserve -= count;
+    this.aircraftReserve = this.diveBomberReserve + this.torpBomberReserve;
+
     this.stats.planesLaunched += count;
     this.launchTimer = aw.launchCooldownSec * (0.92 + Math.random() * 0.16);
-    const role = this.nextWaveRole;
     this.nextWaveRole = role === 'dive_bomber' ? 'torp_bomber' : 'dive_bomber';
     return { role, count };
   }

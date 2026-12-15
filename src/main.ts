@@ -14,6 +14,7 @@ import { Projectile, setBallisticGravity, stepProjectile } from './simulation/Ba
 import { EffectsManager } from './effects/EffectsManager';
 import { BattleHUD } from './ui/BattleHUD';
 import {
+  AirfieldOverrideMap,
   BattleLogEntry,
   CameraMode,
   FleetRosterConfig,
@@ -45,6 +46,7 @@ class NavalBattleSimulation {
     teamB: ['hood', 'fletcher'],
   };
   private currentShipOverrides: ShipOverrideMap = {};
+  private currentAirfieldOverrides: AirfieldOverrideMap = {};
 
   private teamA: Battleship[] = [];
   private teamB: Battleship[] = [];
@@ -257,10 +259,11 @@ class NavalBattleSimulation {
           }
         );
       },
-      onStartWithRoster: (roster, mapId, startDistanceRange, shipOverrides) => {
+      onStartWithRoster: (roster, mapId, startDistanceRange, shipOverrides, airfieldOverrides) => {
         this.currentRoster = roster;
         this.currentMapId = mapId;
         this.currentShipOverrides = shipOverrides ? { ...shipOverrides } : {};
+        this.currentAirfieldOverrides = airfieldOverrides ? { ...airfieldOverrides } : {};
         if (startDistanceRange) {
           const minD = Math.max(800, Math.min(8000, Math.round(startDistanceRange.min)));
           const maxD = Math.max(minD, Math.min(8000, Math.round(startDistanceRange.max)));
@@ -363,7 +366,8 @@ class NavalBattleSimulation {
         max: this.battleConfig.simulation.startDistanceMax,
       },
       this.battleConfig,
-      this.currentShipOverrides
+      this.currentShipOverrides,
+      this.currentAirfieldOverrides
     );
   }
 
@@ -405,7 +409,7 @@ class NavalBattleSimulation {
     this.sandbox.setActive(false);
     this.hud.hideSandboxPanel();
     this.terrain.loadMap(mapCfg);
-    this.amphibious.loadMap(mapCfg, this.battleConfig);
+    this.amphibious.loadMap(mapCfg, this.battleConfig, this.currentAirfieldOverrides);
 
     this.battleTime = 0;
     this.continueUntilSunkMode = false;
@@ -859,7 +863,8 @@ class NavalBattleSimulation {
         launch.count,
         launch.target,
         this.battleTime,
-        this.addLog
+        this.addLog,
+        launch.modelId
       );
     }
 

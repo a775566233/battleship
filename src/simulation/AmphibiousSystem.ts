@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 import {
+  AircraftLoadoutEntry,
+  AircraftModelId,
+  AirfieldOverrideMap,
   AirfieldSpec,
   BattleLogEntry,
   CapturePointSpec,
@@ -13,7 +16,8 @@ import {
   SelectableUnitInfo,
   TurretSpec,
 } from '../types';
-import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
+import { getAircraftModel } from '../config/aircraft';
+import { BattleConfig, DEFAULT_BATTLE_CONFIG, isCustomAirfieldLoadout } from '../config/battleConfig';
 import { IslandTerrainManager } from '../scene/IslandTerrain';
 import { EffectsManager } from '../effects/EffectsManager';
 import { Battleship } from './Battleship';
@@ -64,6 +68,7 @@ export interface AirfieldLaunchEvent {
   position: THREE.Vector3;
   heading: number;
   role: 'fighter' | 'dive_bomber' | 'torp_bomber';
+  modelId: AircraftModelId;
   count: number;
   target: Battleship | null;
 }
@@ -128,6 +133,10 @@ interface AirfieldRuntime {
   damage: AirfieldDamageState;
   destroyed: boolean;
   capturedBy: FleetSide | null;
+  /** Per-concrete-aircraft-model stock remaining on this airfield */
+  stock: AircraftLoadoutEntry[];
+  nextStrikeCursor: number;
+  nextFighterCursor: number;
   diveBomberReserve: number;
   torpBomberReserve: number;
   fighterReserve: number;
@@ -321,7 +330,11 @@ export class AmphibiousManager {
     this.defenderReinforceCount = 0;
   }
 
-  public loadMap(map: MapConfig, battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG): void {
+  public loadMap(
+    map: MapConfig,
+    battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG,
+    airfieldOverrides: AirfieldOverrideMap = {}
+  ): void {
     this.clear();
     this.mapConfig = map;
     this.battleConfig = battleConfig;
@@ -336,7 +349,8 @@ export class AmphibiousManager {
       }
       const allAfs = [...(isl.airfield ? [isl.airfield] : []), ...(isl.airfields ?? [])];
       for (const af of allAfs) {
-        this.spawnAirfield(af, af.fleet ?? isl.owner, useExactMapAirCounts);
+        const customLoadout = airfieldOverrides[af.id];
+        this.spawnAirfield(af, af.fleet ?? isl.owner, useExactMapAirCounts, customLoadout);
       }
       for (const fort of isl.fortifications ?? []) {
         this.spawnFortification(fort, fort.fleet ?? isl.owner);
@@ -473,10 +487,26 @@ export class AmphibiousManager {
     });
   }
 
+  private syncAirfieldRoleTotals(af: AirfieldRuntime): void {
+    let f = 0;
+    let d = 0;
+    let t = 0;
+    for (const entry of af.stock) {
+      const m = getAircraftModel(entry.modelId);
+      if (m.role === 'fighter') f += entry.count;
+      else if (m.role === 'dive_bomber') d += entry.count;
+      else t += entry.count;
+    }
+    af.fighterReserve = f;
+    af.diveBomberReserve = d;
+    af.torpBomberReserve = t;
+  }
+
   private spawnAirfield(
     af: AirfieldSpec,
     fleet: FleetSide,
-    useExactSpecCounts = false
+    useExactSpecCounts = false,
+    customLoadout?: AircraftLoadoutEntry[]
   ): void {
     const y = Math.max(4, this.terrain.getTerrainHeight(af.x, af.z));
     const flagPole = new THREE.Mesh(
@@ -493,17 +523,45 @@ export class AmphibiousManager {
     flagMesh.position.set(af.x + 44, y + 23, af.z - 5);
     this.root.add(flagMesh);
 
-    const diveCount = useExactSpecCounts
-      ? Math.max(0, Math.round(af.aircraftReserve))
-      : Math.max(0, Math.round(this.battleConfig.airOps.airfieldBombers * 0.65));
-    const torpCount = useExactSpecCounts
-      ? Math.max(0, Math.round(af.torpBomberReserve ?? 0))
-      : Math.max(0, Math.round(af.torpBomberReserve ?? this.battleConfig.airOps.airfieldBombers * 0.35));
-    const fighterCount = useExactSpecCounts
-      ? Math.max(0, Math.round(af.fighterReserve))
-      : Math.max(0, Math.round(this.battleConfig.airOps.airfieldFighters));
+    // Resolve concrete per-model aircraft stock:
+    // 1. Per-airfield override from pre-battle configurator
+    // 2. User-customized Global Config airfield loadout (when modified from default on non-sandbox maps)
+    // 3. Map's own historic airfield loadout (e.g. Midway Eastern Island F4F/SBD/TBF)
+    // 4. Global battleConfig.airOps.airfieldLoadout fallback
+    // 5. Legacy numeric fallback
+    let stock: AircraftLoadoutEntry[] = [];
+    if (customLoadout !== undefined) {
+      stock = customLoadout
+        .filter((e) => e.count > 0)
+        .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
+    } else if (!useExactSpecCounts && isCustomAirfieldLoadout(this.battleConfig)) {
+      stock = (this.battleConfig.airOps.airfieldLoadout ?? [])
+        .filter((e) => e.count > 0)
+        .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
+    } else if (af.aircraftLoadout && af.aircraftLoadout.length > 0) {
+      stock = af.aircraftLoadout
+        .filter((e) => e.count > 0)
+        .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
+    } else if (!useExactSpecCounts && this.battleConfig.airOps.airfieldLoadout?.length > 0) {
+      stock = this.battleConfig.airOps.airfieldLoadout
+        .filter((e) => e.count > 0)
+        .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
+    } else {
+      const diveCount = useExactSpecCounts
+        ? Math.max(0, Math.round(af.aircraftReserve))
+        : Math.max(0, Math.round(this.battleConfig.airOps.airfieldBombers * 0.65));
+      const torpCount = useExactSpecCounts
+        ? Math.max(0, Math.round(af.torpBomberReserve ?? 0))
+        : Math.max(0, Math.round(af.torpBomberReserve ?? this.battleConfig.airOps.airfieldBombers * 0.35));
+      const fighterCount = useExactSpecCounts
+        ? Math.max(0, Math.round(af.fighterReserve))
+        : Math.max(0, Math.round(this.battleConfig.airOps.airfieldFighters));
+      if (fighterCount > 0) stock.push({ modelId: fleet === 'teamA' ? 'f4f' : 'a6m5', count: fighterCount });
+      if (diveCount > 0) stock.push({ modelId: fleet === 'teamA' ? 'sbd' : 'd4y', count: diveCount });
+      if (torpCount > 0) stock.push({ modelId: fleet === 'teamA' ? 'tbf' : 'b6n', count: torpCount });
+    }
 
-    this.airfields.push({
+    const runtime: AirfieldRuntime = {
       id: af.id,
       label: af.label,
       fleet,
@@ -512,15 +570,20 @@ export class AmphibiousManager {
       damage: createAirfieldDamage(),
       destroyed: false,
       capturedBy: null,
-      diveBomberReserve: diveCount,
-      torpBomberReserve: torpCount,
-      fighterReserve: fighterCount,
-      nextStrikeRole: diveCount > 0 ? 'dive_bomber' : 'torp_bomber',
+      stock,
+      nextStrikeCursor: 0,
+      nextFighterCursor: 0,
+      diveBomberReserve: 0,
+      torpBomberReserve: 0,
+      fighterReserve: 0,
+      nextStrikeRole: 'dive_bomber',
       launchTimer: 8.5,
       fighterTimer: 3.5,
       smokeAccum: 0,
       flagMesh,
-    });
+    };
+    this.syncAirfieldRoleTotals(runtime);
+    this.airfields.push(runtime);
   }
 
   private spawnFortification(fort: FortificationSpec, fleet: FleetSide): void {
@@ -1151,14 +1214,13 @@ export class AmphibiousManager {
     const res = applyAirfieldModularHit(af.damage, power);
     if (res.planesDestroyedOnGround > 0) {
       let rem = res.planesDestroyedOnGround;
-      const cutD = Math.min(af.diveBomberReserve, rem);
-      af.diveBomberReserve -= cutD;
-      rem -= cutD;
-      const cutT = Math.min(af.torpBomberReserve, rem);
-      af.torpBomberReserve -= cutT;
-      rem -= cutT;
-      const cutF = Math.min(af.fighterReserve, rem);
-      af.fighterReserve -= cutF;
+      for (const entry of af.stock) {
+        if (rem <= 0) break;
+        const cut = Math.min(entry.count, rem);
+        entry.count -= cut;
+        rem -= cut;
+      }
+      this.syncAirfieldRoleTotals(af);
     }
     if (res.destroyed) {
       af.destroyed = true;
@@ -1647,9 +1709,13 @@ export class AmphibiousManager {
       if (enemyShips.length === 0 || af.damage.runway < 0.25) continue;
 
       af.fighterTimer -= dt * towerRate;
-      if (af.fighterTimer <= 0 && af.fighterReserve > 0) {
-        const cnt = Math.min(4, af.fighterReserve);
-        af.fighterReserve -= cnt;
+      const availFighters = af.stock.filter((e) => e.count > 0 && getAircraftModel(e.modelId).role === 'fighter');
+      if (af.fighterTimer <= 0 && availFighters.length > 0) {
+        const picked = availFighters[af.nextFighterCursor % availFighters.length];
+        af.nextFighterCursor++;
+        const cnt = Math.min(4, picked.count);
+        picked.count -= cnt;
+        this.syncAirfieldRoleTotals(af);
         af.fighterTimer = 28;
         airLaunches.push({
           fleet: af.fleet,
@@ -1657,23 +1723,22 @@ export class AmphibiousManager {
           position: af.position.clone(),
           heading: af.heading,
           role: 'fighter',
+          modelId: picked.modelId,
           count: cnt,
           target: null,
         });
       }
 
       af.launchTimer -= dt * towerRate;
-      const totalStrike = af.diveBomberReserve + af.torpBomberReserve;
-      if (af.launchTimer <= 0 && totalStrike > 0) {
-        let role: 'dive_bomber' | 'torp_bomber' = af.nextStrikeRole;
-        if (role === 'dive_bomber' && af.diveBomberReserve <= 0) role = 'torp_bomber';
-        if (role === 'torp_bomber' && af.torpBomberReserve <= 0) role = 'dive_bomber';
-
-        const cnt = role === 'dive_bomber' ? Math.min(6, af.diveBomberReserve) : Math.min(6, af.torpBomberReserve);
+      const availStrikes = af.stock.filter((e) => e.count > 0 && getAircraftModel(e.modelId).role !== 'fighter');
+      if (af.launchTimer <= 0 && availStrikes.length > 0) {
+        const picked = availStrikes[af.nextStrikeCursor % availStrikes.length];
+        af.nextStrikeCursor++;
+        const modelSpec = getAircraftModel(picked.modelId);
+        const cnt = Math.min(6, picked.count);
         if (cnt > 0) {
-          if (role === 'dive_bomber') af.diveBomberReserve -= cnt;
-          else af.torpBomberReserve -= cnt;
-          af.nextStrikeRole = role === 'dive_bomber' ? 'torp_bomber' : 'dive_bomber';
+          picked.count -= cnt;
+          this.syncAirfieldRoleTotals(af);
           af.launchTimer = 27;
           const enemyCVs = enemyShips.filter((s) => s.config.category === 'CV');
           const pool = enemyCVs.length > 0 ? enemyCVs : enemyShips;
@@ -1683,7 +1748,8 @@ export class AmphibiousManager {
             label: af.label,
             position: af.position.clone(),
             heading: af.heading,
-            role,
+            role: modelSpec.role as 'dive_bomber' | 'torp_bomber',
+            modelId: picked.modelId,
             count: cnt,
             target,
           });
@@ -2194,11 +2260,15 @@ export class AmphibiousManager {
 
     for (const af of this.airfields) {
       if (af.destroyed) continue;
+      const stockSummary = af.stock
+        .filter((e) => e.count > 0)
+        .map((e) => `${getAircraftModel(e.modelId).nameCn.replace(/俯冲轰炸机|战斗机|鱼雷机|高速舰爆|高速舰攻|双翼鱼雷机|岸基轰炸机/g, '')}×${e.count}`)
+        .join(' · ');
       list.push({
         id: `af-${af.id}`,
         kind: 'airfield',
         label: af.label,
-        sublabel: `${formatAirfieldDamageSummary(af.damage)} · 战${af.fighterReserve}/轰${af.diveBomberReserve}/雷${af.torpBomberReserve}`,
+        sublabel: `${formatAirfieldDamageSummary(af.damage)} · ${stockSummary || '机库空虚'}`,
         fleet: af.fleet,
         position: af.position.clone(),
         heading: af.heading,

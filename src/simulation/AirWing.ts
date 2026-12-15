@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { AAFuzeType, BattleLogEntry, FleetSide, SelectableUnitInfo, TurretSpec } from '../types';
+import { AAFuzeType, AircraftModelId, AircraftModelSpec, BattleLogEntry, FleetSide, SelectableUnitInfo, TurretSpec } from '../types';
+import { getAircraftModel } from '../config/aircraft';
 import { Battleship } from './Battleship';
 import { EffectsManager } from '../effects/EffectsManager';
 import { BALLISTIC_GRAVITY, normalizeAngle } from './Ballistics';
@@ -31,6 +32,8 @@ interface AircraftUnit {
   homePos: THREE.Vector3;
   fleet: FleetSide;
   role: AircraftRole;
+  modelName: string;
+  modelSpec?: AircraftModelSpec;
   targetShip: Battleship | null;
   targetGroundPos: THREE.Vector3 | null;
   targetPlaneId: number | null;
@@ -358,11 +361,26 @@ export class AirWingManager {
     const deckY = carrier.config.freeboard + 2.6;
     const vSlots = this.buildFormationOffsets(count, role);
 
+    const planeModelId =
+      role === 'fighter'
+        ? spec.fighterModelId
+        : role === 'dive_bomber'
+        ? spec.diveBomberModelId
+        : spec.torpBomberModelId;
+    const planeModel = planeModelId ? getAircraftModel(planeModelId) : undefined;
+    const planeLabel =
+      role === 'fighter'
+        ? spec.fighterName
+        : role === 'dive_bomber'
+        ? spec.diveBomberName
+        : spec.torpBomberName;
+
     for (let i = 0; i < count; i++) {
       const startPos = carrier.position.clone().addScaledVector(fwd, -60);
       startPos.y = deckY;
 
       const airStyle =
+        planeModel?.style ??
         spec.airframeStyle ??
         (carrier.config.nation === '美国' ? 'usn_late' : carrier.config.nation === '英国' ? 'rn' : 'ijn_midway');
       const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(carrier.config.fleet, role, airStyle);
@@ -384,6 +402,8 @@ export class AirWingManager {
         homePos: carrier.position.clone(),
         fleet: carrier.config.fleet,
         role,
+        modelName: planeLabel,
+        modelSpec: planeModel,
         targetShip: target,
         targetGroundPos: groundTargetPos ? groundTargetPos.clone() : null,
         targetPlaneId: null,
@@ -409,12 +429,6 @@ export class AirWingManager {
       if (i === 0) mesh.visible = true;
     }
 
-    const planeLabel =
-      role === 'fighter'
-        ? spec.fighterName
-        : role === 'dive_bomber'
-        ? spec.diveBomberName
-        : spec.torpBomberName;
     const missionText =
       role === 'fighter'
         ? '执行舰队防空巡逻与拦截 (CAP)'
@@ -442,23 +456,39 @@ export class AirWingManager {
     count: number,
     target: Battleship | null,
     battleTime: number,
-    onLog: (entry: BattleLogEntry) => void
+    onLog: (entry: BattleLogEntry) => void,
+    modelId?: AircraftModelId
   ): void {
     const squadronId = this.nextSquadronId++;
     const fwd = new THREE.Vector3(Math.sin(heading), 0, Math.cos(heading));
     const vSlots = this.buildFormationOffsets(count, role);
 
+    const fallbackModelId: AircraftModelId =
+      fleet === 'teamA'
+        ? role === 'fighter'
+          ? 'f4f'
+          : role === 'torp_bomber'
+          ? 'tbf'
+          : 'sbd'
+        : role === 'fighter'
+        ? 'a6m5'
+        : role === 'torp_bomber'
+        ? 'b6n'
+        : 'd4y';
+    const model = getAircraftModel(modelId ?? fallbackModelId);
+    const effectiveRole: AircraftRole = model.role;
+    const effectiveSpeed = Math.round(model.speed * 1.15);
+
     for (let i = 0; i < count; i++) {
       const startPos = runwayPos.clone().addScaledVector(fwd, -45);
       startPos.y = runwayPos.y + 3.0;
-      const afStyle = fleet === 'teamA' ? 'usn_midway' : 'ijn_midway';
-      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(fleet, role, afStyle);
+      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(fleet, effectiveRole, model.style);
       mesh.position.copy(startPos);
 
       const sideSign = i % 2 === 0 ? 1 : -1;
       const rank = Math.floor(i / 2);
       const attackAngleOffset =
-        role === 'torp_bomber'
+        effectiveRole === 'torp_bomber'
           ? sideSign * (0.28 + Math.min(3, rank) * 0.14)
           : sideSign * (0.08 + Math.min(3, rank) * 0.06);
 
@@ -469,7 +499,9 @@ export class AirWingManager {
         carrier: null,
         homePos: runwayPos.clone(),
         fleet,
-        role,
+        role: effectiveRole,
+        modelName: model.nameCn,
+        modelSpec: model,
         targetShip: target,
         targetGroundPos: null,
         targetPlaneId: null,
@@ -477,7 +509,7 @@ export class AirWingManager {
         launchDelay: i * 0.6,
         position: startPos,
         velocity: fwd.clone().multiplyScalar(68),
-        speed: role === 'fighter' ? 275 : role === 'torp_bomber' ? 205 : 220,
+        speed: effectiveSpeed,
         damage: createAircraftDamage(),
         age: 0,
         stateTimer: 0,
@@ -495,12 +527,11 @@ export class AirWingManager {
       if (i === 0) mesh.visible = true;
     }
 
-    const roleCn = role === 'fighter' ? '拦截战斗机' : role === 'torp_bomber' ? '鱼雷攻击机' : '俯冲轰炸机';
     onLog({
       time: battleTime,
       fleet,
       severity: 'info',
-      text: `🛫 ${airfieldLabel} 跑道起飞 ${count} 架岸基${roleCn}！`,
+      text: `🛫 ${airfieldLabel} 跑道起飞 ${count} 架 ${model.nameCn}！`,
     });
   }
 
@@ -576,13 +607,7 @@ export class AirWingManager {
     const res: SelectableUnitInfo[] = [];
     for (const u of this.units) {
       if (u.state === 'queued' || u.state === 'crashing') continue;
-      const aw = u.carrier?.config.airWing;
-      const name =
-        u.role === 'fighter'
-          ? aw?.fighterName ?? '岸基战斗机'
-          : u.role === 'torp_bomber'
-          ? aw?.torpBomberName ?? '岸基鱼雷机'
-          : aw?.diveBomberName ?? '岸基俯冲轰炸机';
+      const name = u.modelName;
       const stateCn =
         u.state === 'dogfight'
           ? '空战缠斗'
@@ -956,13 +981,7 @@ export class AirWingManager {
       plane.velocity.y = -28;
       this.effects.spawnHitExplosion(plane.position, 'penetration', 127);
 
-      const aw = plane.carrier?.config.airWing;
-      const victimName =
-        plane.role === 'fighter'
-          ? aw?.fighterName ?? '岸基战斗机'
-          : plane.role === 'dive_bomber'
-          ? aw?.diveBomberName ?? '岸基轰炸机'
-          : aw?.torpBomberName ?? '岸基鱼雷机';
+      const victimName = plane.modelName;
 
       if (killerShip) {
         killerShip.stats.planesShotDown++;
@@ -1123,7 +1142,7 @@ export class AirWingManager {
           u.velocity.lerp(toHome.normalize().multiplyScalar(egressSpeed), Math.min(1, dt * 3.0));
 
           if (distHome < 95 && u.stateTimer > 3.8) {
-            u.carrier.recoverAircraft(u.role === 'fighter');
+            u.carrier.recoverAircraft(u.role);
             this.removeUnit(i);
             continue;
           }
@@ -1178,8 +1197,8 @@ export class AirWingManager {
           if (dist <= 300 && alignment > 0.87 && u.gunCooldown <= 0) {
             u.gunCooldown = 0.25;
             this.effects.spawnAirTracer(u.position, dirToTarget, u.fleet);
-            const fp = u.carrier?.config.airWing?.fighterFirepower ?? 26;
-            const fighterName = u.carrier?.config.airWing?.fighterName ?? '岸基战斗机';
+            const fp = u.carrier?.config.airWing?.fighterFirepower ?? u.modelSpec?.firepower ?? 27;
+            const fighterName = u.modelName;
             this.damageAircraft(
               targetPlane,
               fp * (0.65 + Math.random() * 0.55),
@@ -1308,8 +1327,8 @@ export class AirWingManager {
               reloadTime: 10,
               muzzleVelocity: 235,
               dragCoeff: 0.00014,
-              damage: airSpec?.bombDamage ?? 0.68,
-              penetrationMm: airSpec?.bombPenetrationMm ?? 185,
+              damage: airSpec?.bombDamage ?? u.modelSpec?.bombDamage ?? 0.72,
+              penetrationMm: airSpec?.bombPenetrationMm ?? u.modelSpec?.bombPenetrationMm ?? 195,
               fireChance: 0.30,
               floodChance: 0.14,
               dispersionRad: 0.042,
@@ -1372,7 +1391,7 @@ export class AirWingManager {
               reloadTime: 10,
               muzzleVelocity: torpSpeed,
               dragCoeff: 0,
-              damage: airSpec?.torpDamage ?? 1.48,
+              damage: airSpec?.torpDamage ?? u.modelSpec?.torpDamage ?? 1.52,
               penetrationMm: 999,
               fireChance: 0.03,
               floodChance: 0.92,
