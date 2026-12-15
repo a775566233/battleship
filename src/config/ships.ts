@@ -195,7 +195,7 @@ export const SHIP_CATALOG: ShipCatalogMeta[] = [
     shipClass: '约克城级航空母舰 (1938/1942)',
     nation: '美国',
     year: 1938,
-    summary: 'SBD俯冲轰炸机+复仇者鱼雷机(28架) · 32.5节 · 强力防空网',
+    summary: 'SBD俯冲轰炸机+复仇者鱼雷机(48+24架 · 8机大编队) · 32.5节 · VT防空网',
   },
   {
     classId: 'akagi',
@@ -207,7 +207,7 @@ export const SHIP_CATALOG: ShipCatalogMeta[] = [
     shipClass: '赤城级航空母舰 (1927/1938)',
     nation: '日本',
     year: 1927,
-    summary: '九九舰爆+九七舰攻(30架) · 左舷舰岛+下弯烟囱 · 200mm副炮廓',
+    summary: '九九舰爆+九七舰攻(48+21架 · 9机中队) · 左舷舰岛+下弯烟囱 · 200mm副炮廓',
   },
   {
     classId: 'vittorio_veneto',
@@ -279,7 +279,7 @@ export const SHIP_CATALOG: ShipCatalogMeta[] = [
     shipClass: '光辉级装甲飞行甲板航母 (1940)',
     nation: '英国',
     year: 1940,
-    summary: '76mm装甲飞行甲板抗炸力极强 · 海火战斗机 + 梭鱼/剑鱼攻击机',
+    summary: '76mm装甲飞行甲板抗炸力极强 · 6机中队(30+18架) 海火/梭鱼/剑鱼',
   },
 ];
 
@@ -1807,19 +1807,19 @@ function makeEnterprise(instanceId: string, fleet: FleetSide): ShipConfig {
     },
     turrets,
     airWing: {
-      totalAircraft: 28,
-      squadronSize: 3,
-      launchCooldownSec: 18.0,
+      totalAircraft: 48,
+      squadronSize: 8,
+      launchCooldownSec: 23.0,
       strikeRange: 2700,
-      planeSpeed: 122,
-      bombDamage: 0.92,
+      planeSpeed: 188,
+      bombDamage: 0.70,
       bombPenetrationMm: 195,
-      torpDamage: 1.75,
+      torpDamage: 1.45,
       diveBomberName: 'SBD无畏俯冲轰炸机',
       torpBomberName: 'TBF复仇者鱼雷机',
       fighterName: 'F6F地狱猫战斗机',
-      fighterReserve: 12,
-      fighterSpeed: 158,
+      fighterReserve: 24,
+      fighterSpeed: 248,
       fighterFirepower: 28,
     },
   };
@@ -1922,19 +1922,19 @@ function makeAkagi(instanceId: string, fleet: FleetSide): ShipConfig {
     },
     turrets,
     airWing: {
-      totalAircraft: 30,
-      squadronSize: 3,
-      launchCooldownSec: 17.0,
+      totalAircraft: 48,
+      squadronSize: 9,
+      launchCooldownSec: 22.0,
       strikeRange: 2750,
-      planeSpeed: 126,
-      bombDamage: 0.88,
+      planeSpeed: 194,
+      bombDamage: 0.66,
       bombPenetrationMm: 185,
-      torpDamage: 1.95, // Famous Long-Lance-style Type 91 aerial torpedo!
+      torpDamage: 1.58, // Famous Type 91 aerial torpedo (9-plane chutai anvil attack!)
       diveBomberName: '九九式舰爆',
       torpBomberName: '九七式舰攻',
       fighterName: 'A6M2零式战斗机',
-      fighterReserve: 12,
-      fighterSpeed: 164,
+      fighterReserve: 21,
+      fighterSpeed: 256,
       fighterFirepower: 26,
     },
   };
@@ -2742,19 +2742,19 @@ function makeIllustrious(id: string, fleet: FleetSide): ShipConfig {
     },
     turrets,
     airWing: {
-      totalAircraft: 22,
-      squadronSize: 3,
-      launchCooldownSec: 18.0,
+      totalAircraft: 30,
+      squadronSize: 6,
+      launchCooldownSec: 21.0,
       strikeRange: 2550,
-      planeSpeed: 118,
-      bombDamage: 0.85,
+      planeSpeed: 176,
+      bombDamage: 0.68,
       bombPenetrationMm: 190,
-      torpDamage: 1.85,
+      torpDamage: 1.50,
       diveBomberName: '梭鱼式舰攻',
       torpBomberName: '剑鱼式鱼雷机',
       fighterName: '海火式战斗机',
-      fighterReserve: 12,
-      fighterSpeed: 162,
+      fighterReserve: 18,
+      fighterSpeed: 252,
       fighterFirepower: 28,
     },
   };
@@ -2845,50 +2845,70 @@ export function createShipConfig(
       break;
   }
 
-  // Assign historically accurate Anti-Aircraft (AA) Fuze types & ballistic parameters per nation/era/caliber!
-  // - USN 127mm/38 (1943+ Iowa, Enterprise, Fletcher): Radio Proximity VT Fuze (无线电近炸引信)
-  // - German 105mm SK C/33, IJN 127mm Type 89, Royal Navy 102mm Mk XVI: Mechanical Timed Fuze (火控解算定时引信)
-  // - 40mm Bofors, 40mm Pom-Pom, 37mm, WWI 76mm/88mm: Direct Contact Fuze (碰炸曳光速射引信)
+  // Assign historically accurate Anti-Aircraft (AA) Fuze types, effective ceilings & era accuracy!
+  // - WWI warships (1906-1915): NO fire-control radar or high-angle AA directors! Only 1-2 makeshift
+  //   76mm/88mm low-ceiling mounts on selected ships with very poor visual aim against fast WWII planes.
+  // - WWII light autocannons (40mm Bofors/Pom-Pom, 37mm): Direct Contact Fuze, low ceiling (~300m) for close-in defense.
+  // - WWII heavy DP guns (90mm-130mm):
+  //   * USN 127mm/38 (Iowa, Enterprise, Helena, Fletcher): Mk 53 Radio Proximity VT Fuze + Mk 37 Radar Director
+  //   * German 105mm, IJN 127mm, RN 102/114mm, Italian 90mm, French 100mm: Mechanical Clockwork Timed Fuze
   const isUSN = cfg.nation === '美国';
   const baseAARange = battleCfg.simulation.aaRange ?? 1250;
+  let wwiMakeshiftAACount = 0;
 
   for (const t of cfg.turrets) {
     if (t.category === 'torpedo') continue;
 
+    if (cfg.era === 'WWI') {
+      // Historically, WWI 76mm/88mm mounts were primarily low-angle anti-torpedo-boat guns;
+      // only 1-2 makeshift high-angle mounts existed on late-WWI refits (very low ceiling, slow manual tracking).
+      const maxWwiMounts = cfg.classId === 'dreadnought' ? 2 : cfg.classId === 'v25' ? 1 : 0;
+      if (t.caliberMm <= 90 && wwiMakeshiftAACount < maxWwiMounts) {
+        wwiMakeshiftAACount++;
+        t.aaFuze = 'contact';
+        t.aaRange = Math.round(baseAARange * 0.42);
+        t.aaCeiling = 215;
+        t.aaDispersionMult = 2.8;
+        t.aaMuzzleVelocity = 400;
+        t.aaReloadTime = 3.8;
+        t.aaBlastRadius = 8;
+        t.aaDamage = 18;
+      }
+      continue;
+    }
+
     if (t.caliberMm <= 45) {
-      // Rapid-fire light AA autocannons: Contact Fuze
+      // WWII rapid-fire light AA autocannons (40mm Bofors / Pom-Pom / 37mm): Contact Fuze, close-in low/mid ceiling
       t.aaFuze = 'contact';
-      t.aaRange = Math.round(baseAARange * 0.56);
-      t.aaMuzzleVelocity = 430;
-      t.aaReloadTime = 0.65;
-      t.aaBlastRadius = 12;
-      t.aaDamage = 24;
-    } else if (t.caliberMm <= 90) {
-      // WWI light QF AA (76mm / 88mm): Early Contact / rudimentary optical AA
-      t.aaFuze = 'contact';
-      t.aaRange = Math.round(baseAARange * 0.60);
-      t.aaMuzzleVelocity = 420;
-      t.aaReloadTime = 2.4;
-      t.aaBlastRadius = 14;
-      t.aaDamage = 28;
-    } else if (t.caliberMm >= 100 && t.caliberMm <= 130 && cfg.era === 'WWII') {
-      // Heavy Dual-Purpose AA Guns!
+      t.aaRange = Math.round(baseAARange * 0.62);
+      t.aaCeiling = 310;
+      t.aaDispersionMult = 1.12;
+      t.aaMuzzleVelocity = 560;
+      t.aaReloadTime = 0.44;
+      t.aaBlastRadius = 8;
+      t.aaDamage = 30;
+    } else if (t.caliberMm >= 90 && t.caliberMm <= 130) {
+      // WWII Heavy Dual-Purpose AA Guns (includes Italian 90mm, French 100mm, RN 102/114mm, German 105mm, USN/IJN 127mm)!
       if (isUSN) {
-        // Historic Mark 53 Radio Proximity VT Fuze!
+        // Historic Mark 53 Radio Proximity VT Fuze + Mk 37 Radar Director!
         t.aaFuze = 'vt_proximity';
-        t.aaRange = Math.round(baseAARange * 1.08);
-        t.aaMuzzleVelocity = 520;
-        t.aaReloadTime = 2.2;
-        t.aaBlastRadius = 38;
+        t.aaRange = Math.round(baseAARange * 1.24);
+        t.aaCeiling = 760;
+        t.aaDispersionMult = 0.76;
+        t.aaMuzzleVelocity = 680;
+        t.aaReloadTime = 1.45;
+        t.aaBlastRadius = 35;
         t.aaDamage = 58;
       } else {
-        // Historic Mechanical Clockwork Timed Fuze (German 105mm, IJN 127mm, RN 102mm)!
+        // Historic Mechanical Clockwork Timed Fuze (German 105mm, IJN 127mm, RN 102/114mm, Italian 90mm, French 100mm)!
         t.aaFuze = 'timed';
-        t.aaRange = Math.round(baseAARange * 0.96);
-        t.aaMuzzleVelocity = 500;
-        t.aaReloadTime = 2.6;
-        t.aaBlastRadius = 36;
-        t.aaDamage = 52;
+        t.aaRange = Math.round(baseAARange * 1.08);
+        t.aaCeiling = 680;
+        t.aaDispersionMult = 1.06;
+        t.aaMuzzleVelocity = 630;
+        t.aaReloadTime = 1.78;
+        t.aaBlastRadius = 32;
+        t.aaDamage = 50;
       }
     }
   }

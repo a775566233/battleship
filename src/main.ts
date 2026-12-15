@@ -639,10 +639,11 @@ class NavalBattleSimulation {
       // Carrier Strike & Fighter CAP Launches (strikes enemy ships OR island bunkers/airfields!)
       if (ship.config.airWing) {
         if (target || groundTarget) {
+          const activeStrike = this.airWing.getActiveStrikeCountForCarrier(ship.config.id);
           const wave = ship.tryLaunchAirWave(
             dt,
             target ?? (groundTarget ? ({ position: groundTarget.position, isSinking: () => false } as Battleship) : null),
-            activeAirborne
+            activeStrike
           );
           if (wave) {
             this.airWing.launchSquadron(

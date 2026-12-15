@@ -1039,12 +1039,12 @@ export class BattleHUD {
           <div class="config-sections-grid">
             <div class="config-group">
               <div class="config-group-title">✈ 航母与岛屿飞机数量</div>
-              <label class="config-field"><span>企业号 攻击机数</span><input type="number" id="cfg-ent-b" min="0" max="120" step="1" value="${cfg.airOps.enterpriseBombers}" /></label>
-              <label class="config-field"><span>企业号 战斗机数</span><input type="number" id="cfg-ent-f" min="0" max="80" step="1" value="${cfg.airOps.enterpriseFighters}" /></label>
-              <label class="config-field"><span>赤城号 攻击机数</span><input type="number" id="cfg-aka-b" min="0" max="120" step="1" value="${cfg.airOps.akagiBombers}" /></label>
-              <label class="config-field"><span>赤城号 战斗机数</span><input type="number" id="cfg-aka-f" min="0" max="80" step="1" value="${cfg.airOps.akagiFighters}" /></label>
-              <label class="config-field"><span>岛屿机场 攻击机数</span><input type="number" id="cfg-af-b" min="0" max="100" step="1" value="${cfg.airOps.airfieldBombers}" /></label>
-              <label class="config-field"><span>岛屿机场 战斗机数</span><input type="number" id="cfg-af-f" min="0" max="80" step="1" value="${cfg.airOps.airfieldFighters}" /></label>
+              <label class="config-field"><span>企业号 攻击机数</span><input type="number" id="cfg-ent-b" min="0" max="150" step="1" value="${cfg.airOps.enterpriseBombers}" /></label>
+              <label class="config-field"><span>企业号 战斗机数</span><input type="number" id="cfg-ent-f" min="0" max="100" step="1" value="${cfg.airOps.enterpriseFighters}" /></label>
+              <label class="config-field"><span>赤城号 攻击机数</span><input type="number" id="cfg-aka-b" min="0" max="150" step="1" value="${cfg.airOps.akagiBombers}" /></label>
+              <label class="config-field"><span>赤城号 战斗机数</span><input type="number" id="cfg-aka-f" min="0" max="100" step="1" value="${cfg.airOps.akagiFighters}" /></label>
+              <label class="config-field"><span>岛屿机场 攻击机数</span><input type="number" id="cfg-af-b" min="0" max="120" step="1" value="${cfg.airOps.airfieldBombers}" /></label>
+              <label class="config-field"><span>岛屿机场 战斗机数</span><input type="number" id="cfg-af-f" min="0" max="100" step="1" value="${cfg.airOps.airfieldFighters}" /></label>
             </div>
 
             <div class="config-group">
@@ -1105,12 +1105,12 @@ export class BattleHUD {
           directMagazineDetonationChance: num('cfg-det-ch', cfg.damageRules.directMagazineDetonationChance, 0, 0.5),
         },
         airOps: {
-          enterpriseBombers: Math.round(num('cfg-ent-b', cfg.airOps.enterpriseBombers, 0, 120)),
-          enterpriseFighters: Math.round(num('cfg-ent-f', cfg.airOps.enterpriseFighters, 0, 80)),
-          akagiBombers: Math.round(num('cfg-aka-b', cfg.airOps.akagiBombers, 0, 120)),
-          akagiFighters: Math.round(num('cfg-aka-f', cfg.airOps.akagiFighters, 0, 80)),
-          airfieldBombers: Math.round(num('cfg-af-b', cfg.airOps.airfieldBombers, 0, 100)),
-          airfieldFighters: Math.round(num('cfg-af-f', cfg.airOps.airfieldFighters, 0, 80)),
+          enterpriseBombers: Math.round(num('cfg-ent-b', cfg.airOps.enterpriseBombers, 0, 150)),
+          enterpriseFighters: Math.round(num('cfg-ent-f', cfg.airOps.enterpriseFighters, 0, 100)),
+          akagiBombers: Math.round(num('cfg-aka-b', cfg.airOps.akagiBombers, 0, 150)),
+          akagiFighters: Math.round(num('cfg-aka-f', cfg.airOps.akagiFighters, 0, 100)),
+          airfieldBombers: Math.round(num('cfg-af-b', cfg.airOps.airfieldBombers, 0, 120)),
+          airfieldFighters: Math.round(num('cfg-af-f', cfg.airOps.airfieldFighters, 0, 100)),
         },
         amphibious: {
           landingWaveIntervalSec: num('cfg-wave-sec', cfg.amphibious.landingWaveIntervalSec, 5, 60),

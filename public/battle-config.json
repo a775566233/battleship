@@ -30,12 +30,12 @@
     "crewCasualtyScale": 1.0
   },
   "airOps": {
-    "enterpriseBombers": 28,
-    "enterpriseFighters": 12,
-    "akagiBombers": 30,
-    "akagiFighters": 12,
-    "airfieldBombers": 18,
-    "airfieldFighters": 12
+    "enterpriseBombers": 48,
+    "enterpriseFighters": 24,
+    "akagiBombers": 48,
+    "akagiFighters": 21,
+    "airfieldBombers": 30,
+    "airfieldFighters": 18
   },
   "amphibious": {
     "landingWaveIntervalSec": 14,

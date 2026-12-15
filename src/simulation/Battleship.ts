@@ -392,18 +392,18 @@ export class Battleship {
     const aw = this.config.airWing;
     if (!aw || this.statusState !== 'combat') return 0;
     if (this.flightDeckBlocked || this.fighterReserve <= 0) return 0;
-    // Keep up to 4 CAP fighters aloft per carrier
-    if (activeFighters >= 4) return 0;
+    // Keep up to 6 CAP fighters aloft per carrier (Finger-Four + reinforcement pair)
+    if (activeFighters >= 6) return 0;
 
     this.fighterLaunchTimer -= dt;
     if (this.fighterLaunchTimer > 0) return 0;
 
-    const count = Math.min(3, this.fighterReserve, 4 - activeFighters);
+    const count = Math.min(4, this.fighterReserve, 6 - activeFighters);
     if (count <= 0) return 0;
 
     this.fighterReserve -= count;
     this.stats.planesLaunched += count;
-    this.fighterLaunchTimer = 22.0;
+    this.fighterLaunchTimer = 24.0;
     return count;
   }
 

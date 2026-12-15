@@ -312,7 +312,13 @@ export class ShipDamageModel {
 
     // Superstructure Command & Fire Control
     this.addSubsystem('bridge_fcs', '舰桥/主火控', 'bridge_fcs', 'super_fwd', new THREE.Vector3(0, 2, 4));
-    this.addSubsystem('radar_director', '主测距仪/雷达', 'radar_director', 'super_aft', new THREE.Vector3(0, 4, -4));
+    this.addSubsystem(
+      'radar_director',
+      this.shipConfig.era === 'WWI' ? '主光学测距仪' : '主测距仪/雷达',
+      'radar_director',
+      'super_aft',
+      new THREE.Vector3(0, 4, -4)
+    );
 
     // Main Turret Magazines & Hoists (linked 1-to-1 to the 4 main turrets!)
     const magPlacements = [
@@ -454,16 +460,16 @@ export class ShipDamageModel {
     // Electric traverse scales with power; manual backup hand-crank = 0.22
     const turretPowerFactor = 0.22 + 0.78 * electricalPower;
 
-    // Fire control degradation hierarchy
+    // Fire control degradation hierarchy (WWI warships historically had NO fire-control radar!)
     let fcsMode: DerivedSystemMetrics['fcsMode'] = 'local_optical';
     let fcsDispersionMult = 1.95;
     if (!bridge.destroyed && electricalPower >= 0.35) {
-      if (!radar.destroyed && electricalPower >= 0.55) {
+      if (this.shipConfig.era === 'WWII' && !radar.destroyed && electricalPower >= 0.55) {
         fcsMode = 'central_radar';
         fcsDispersionMult = 1.0;
       } else {
         fcsMode = 'central_optical';
-        fcsDispersionMult = 1.32;
+        fcsDispersionMult = this.shipConfig.era === 'WWI' ? 1.18 : 1.32;
       }
     }
 

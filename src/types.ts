@@ -162,6 +162,10 @@ export interface TurretSpec {
   /** Anti-aircraft capability: if set, this turret physically elevates and fires AA shells at aircraft! */
   aaFuze?: AAFuzeType;
   aaRange?: number;
+  /** Maximum effective engagement altitude (m) — light AA & WWI guns cannot reach high-altitude bombers! */
+  aaCeiling?: number;
+  /** Era / fire-control AA dispersion multiplier (1.0 = WWII director baseline; >2.5 = rudimentary WWI) */
+  aaDispersionMult?: number;
   aaMuzzleVelocity?: number;
   aaReloadTime?: number;
   aaBlastRadius?: number;
