@@ -22,7 +22,19 @@ export type ShipClassId =
   | 'helena'
   | 'shimakaze'
   | 'illustrious'
-  | 'iron_duke';
+  | 'iron_duke'
+  | 'yorktown'
+  | 'hornet'
+  | 'essex'
+  | 'kaga'
+  | 'hiryu'
+  | 'soryu'
+  | 'shokaku'
+  | 'kgv'
+  | 'atlanta'
+  | 'tone'
+  | 'mogami'
+  | 'yukikaze';
 
 export type ShipCategory = 'BB' | 'BC' | 'CA' | 'CL' | 'DD' | 'TB' | 'CV';
 
@@ -187,6 +199,8 @@ export interface CarrierAirWingSpec {
   fighterReserve: number;
   fighterSpeed: number;
   fighterFirepower: number;
+  /** Visual airframe & livery style for 3D WWII aircraft differentiation */
+  airframeStyle?: 'usn_midway' | 'usn_late' | 'usn_corsair' | 'ijn_midway' | 'ijn_late' | 'rn';
 }
 
 export interface ShipConfig {
@@ -280,7 +294,7 @@ export interface FleetRosterConfig {
   teamB: ShipClassId[];
 }
 
-export type MapId = 'open_ocean' | 'archipelago' | 'strait_fortress' | 'iwo_jima' | 'sandbox';
+export type MapId = 'open_ocean' | 'midway' | 'archipelago' | 'strait_fortress' | 'iwo_jima' | 'sandbox';
 
 export type GroundUnitType = 'tank' | 'artillery' | 'infantry';
 
@@ -418,6 +432,8 @@ export interface MapConfig {
     teamA?: FleetSpawnSpec;
     teamB?: FleetSpawnSpec;
   };
+  /** Optional recommended initial engagement distance (m) for historic battle demos */
+  recommendedStartDistance?: number;
   recommendedRoster?: FleetRosterConfig;
 }
 

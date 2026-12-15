@@ -1,5 +1,6 @@
 import { FleetSide, ShipCategory, ShipClassId, ShipConfig, ShipEra, TurretSpec } from '../types';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from './battleConfig';
+import { createExpandedWWIIShip, EXPANDED_WWII_CATALOG } from './wwiiExpandedShips';
 
 export interface ShipCatalogMeta {
   classId: ShipClassId;
@@ -281,6 +282,7 @@ export const SHIP_CATALOG: ShipCatalogMeta[] = [
     year: 1940,
     summary: '76mm装甲飞行甲板抗炸力极强 · 6机中队(30+18架) 海火/梭鱼/剑鱼',
   },
+  ...EXPANDED_WWII_CATALOG,
 ];
 
 // =========================================================================
@@ -1810,7 +1812,7 @@ function makeEnterprise(instanceId: string, fleet: FleetSide): ShipConfig {
       totalAircraft: 48,
       squadronSize: 8,
       launchCooldownSec: 23.0,
-      strikeRange: 3250,
+      strikeRange: 3850,
       planeSpeed: 188,
       bombDamage: 0.70,
       bombPenetrationMm: 195,
@@ -1821,6 +1823,7 @@ function makeEnterprise(instanceId: string, fleet: FleetSide): ShipConfig {
       fighterReserve: 24,
       fighterSpeed: 248,
       fighterFirepower: 28,
+      airframeStyle: 'usn_late',
     },
   };
 }
@@ -1925,7 +1928,7 @@ function makeAkagi(instanceId: string, fleet: FleetSide): ShipConfig {
       totalAircraft: 48,
       squadronSize: 9,
       launchCooldownSec: 22.0,
-      strikeRange: 3300,
+      strikeRange: 3900,
       planeSpeed: 194,
       bombDamage: 0.66,
       bombPenetrationMm: 185,
@@ -1936,6 +1939,7 @@ function makeAkagi(instanceId: string, fleet: FleetSide): ShipConfig {
       fighterReserve: 21,
       fighterSpeed: 256,
       fighterFirepower: 26,
+      airframeStyle: 'ijn_midway',
     },
   };
 }
@@ -2745,7 +2749,7 @@ function makeIllustrious(id: string, fleet: FleetSide): ShipConfig {
       totalAircraft: 30,
       squadronSize: 6,
       launchCooldownSec: 21.0,
-      strikeRange: 3050,
+      strikeRange: 3650,
       planeSpeed: 176,
       bombDamage: 0.68,
       bombPenetrationMm: 190,
@@ -2756,6 +2760,7 @@ function makeIllustrious(id: string, fleet: FleetSide): ShipConfig {
       fighterReserve: 18,
       fighterSpeed: 252,
       fighterFirepower: 28,
+      airframeStyle: 'rn',
     },
   };
 }
@@ -2843,6 +2848,20 @@ export function createShipConfig(
     case 'illustrious':
       cfg = makeIllustrious(id, fleet);
       break;
+    case 'yorktown':
+    case 'hornet':
+    case 'essex':
+    case 'kaga':
+    case 'hiryu':
+    case 'soryu':
+    case 'shokaku':
+    case 'kgv':
+    case 'atlanta':
+    case 'tone':
+    case 'mogami':
+    case 'yukikaze':
+      cfg = createExpandedWWIIShip(classId, id, fleet);
+      break;
   }
 
   // Assign historically accurate Anti-Aircraft (AA) Fuze types, effective ceilings & era accuracy!
@@ -2887,8 +2906,8 @@ export function createShipConfig(
       t.aaReloadTime = 0.52;
       t.aaBlastRadius = 7;
       t.aaDamage = 26;
-    } else if (t.caliberMm >= 90 && t.caliberMm <= 130) {
-      // WWII Heavy Dual-Purpose AA Guns (includes Italian 90mm, French 100mm, RN 102/114mm, German 105mm, USN/IJN 127mm)!
+    } else if (t.caliberMm >= 90 && t.caliberMm <= 135) {
+      // WWII Heavy Dual-Purpose AA Guns (Italian 90mm, French 100mm, RN 102/114/133mm, German 105mm, USN/IJN 127mm)!
       if (isUSN) {
         // Historic Mark 53 Radio Proximity VT Fuze + Mk 37 Radar AA Director!
         t.aaFuze = 'vt_proximity';

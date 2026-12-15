@@ -129,18 +129,33 @@ export class AirWingManager {
   private buildAircraftMesh(
     fleet: FleetSide,
     role: AircraftRole,
-    classId: string
+    style: 'usn_midway' | 'usn_late' | 'usn_corsair' | 'ijn_midway' | 'ijn_late' | 'rn'
   ): {
     mesh: THREE.Group;
     ordnanceMesh: THREE.Object3D | null;
     partVisuals: AircraftUnit['partVisuals'];
   } {
     const g = new THREE.Group();
-    const isUSN = classId === 'enterprise' || classId === 'illustrious';
     const isFighter = role === 'fighter';
-    const scale = isFighter ? 0.78 : 1.0;
+    const isIJN = style === 'ijn_midway' || style === 'ijn_late';
+    const isCorsair = style === 'usn_corsair' && isFighter;
+    const scale = isFighter ? 0.78 : role === 'torp_bomber' ? 1.06 : 0.98;
 
-    const bodyColor = isUSN ? (isFighter ? 0x3b638c : 0x4f759b) : (isFighter ? 0xc8ccb8 : 0x567355);
+    // Historically distinctive WWII aircraft liveries!
+    let bodyColor = 0x4f759b;
+    if (style === 'usn_corsair') {
+      bodyColor = isFighter ? 0x1d3557 : 0x2b4c72; // Deep Glossy Sea Blue (F4U Corsair / SB2C)
+    } else if (style === 'usn_late') {
+      bodyColor = isFighter ? 0x2f547a : 0x446a8f; // 1943+ USN Tri-Color Sea Blue (F6F / TBF)
+    } else if (style === 'usn_midway') {
+      bodyColor = isFighter ? 0x527699 : 0x6083a4; // 1942 Midway Blue-Grey (F4F / SBD-3 / TBD-1)
+    } else if (style === 'ijn_midway') {
+      bodyColor = isFighter ? 0xcfd4be : 0x4f6d4c; // Iconic Pale Grey-Green A6M2 Zero & Dark Green D3A/B5N!
+    } else if (style === 'ijn_late') {
+      bodyColor = isFighter ? 0x3b573b : 0x364f39; // Late-war IJN Dark Green (A6M5 / D4Y / B6N)
+    } else if (style === 'rn') {
+      bodyColor = isFighter ? 0x5f737d : 0x55686d; // Royal Navy Extra Dark Sea Grey
+    }
     const accentColor = fleet === 'teamA' ? 0xff6b4a : 0x38bdf8;
 
     const fuselageMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.45, metalness: 0.38 });
@@ -148,6 +163,7 @@ export class AirWingManager {
     const rightWingMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.45, metalness: 0.38 });
     const tailMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.45, metalness: 0.38 });
     const accentMat = new THREE.MeshBasicMaterial({ color: accentColor });
+    const roundelMat = new THREE.MeshBasicMaterial({ color: isIJN ? 0xdc2626 : 0xf1f5f9 });
     const darkMat = new THREE.MeshBasicMaterial({ color: 0x1e242c });
 
     const fuseGeo = new THREE.CylinderGeometry(0.45 * scale, 0.72 * scale, 10.5 * scale, 7);
@@ -156,21 +172,53 @@ export class AirWingManager {
 
     // Separate Left & Right Wing groups so snapped wings visibly shear off in 3D!
     const leftWingGroup = new THREE.Group();
-    const lwMesh = new THREE.Mesh(new THREE.BoxGeometry(7.25 * scale, 0.30 * scale, 2.5 * scale), leftWingMat);
-    lwMesh.position.set(-3.62 * scale, 0.1, 1.0 * scale);
-    leftWingGroup.add(lwMesh);
-    const lwTip = new THREE.Mesh(new THREE.BoxGeometry(1.7 * scale, 0.35 * scale, 2.1 * scale), accentMat);
-    lwTip.position.set(-6.4 * scale, 0.12, 1.0 * scale);
-    leftWingGroup.add(lwTip);
-    g.add(leftWingGroup);
-
     const rightWingGroup = new THREE.Group();
-    const rwMesh = new THREE.Mesh(new THREE.BoxGeometry(7.25 * scale, 0.30 * scale, 2.5 * scale), rightWingMat);
-    rwMesh.position.set(3.62 * scale, 0.1, 1.0 * scale);
-    rightWingGroup.add(rwMesh);
-    const rwTip = new THREE.Mesh(new THREE.BoxGeometry(1.7 * scale, 0.35 * scale, 2.1 * scale), accentMat);
-    rwTip.position.set(6.4 * scale, 0.12, 1.0 * scale);
+
+    if (isCorsair) {
+      // Iconic F4U Corsair W-shaped Inverted Gull Wing!
+      const lwIn = new THREE.Mesh(new THREE.BoxGeometry(2.8 * scale, 0.30 * scale, 2.5 * scale), leftWingMat);
+      lwIn.position.set(-1.3 * scale, -0.35 * scale, 1.0 * scale);
+      lwIn.rotation.z = 0.28;
+      leftWingGroup.add(lwIn);
+      const lwOut = new THREE.Mesh(new THREE.BoxGeometry(5.0 * scale, 0.28 * scale, 2.2 * scale), leftWingMat);
+      lwOut.position.set(-4.8 * scale, 0.1 * scale, 1.0 * scale);
+      lwOut.rotation.z = -0.16;
+      leftWingGroup.add(lwOut);
+
+      const rwIn = new THREE.Mesh(new THREE.BoxGeometry(2.8 * scale, 0.30 * scale, 2.5 * scale), rightWingMat);
+      rwIn.position.set(1.3 * scale, -0.35 * scale, 1.0 * scale);
+      rwIn.rotation.z = -0.28;
+      rightWingGroup.add(rwIn);
+      const rwOut = new THREE.Mesh(new THREE.BoxGeometry(5.0 * scale, 0.28 * scale, 2.2 * scale), rightWingMat);
+      rwOut.position.set(4.8 * scale, 0.1 * scale, 1.0 * scale);
+      rwOut.rotation.z = 0.16;
+      rightWingGroup.add(rwOut);
+    } else {
+      const lwMesh = new THREE.Mesh(new THREE.BoxGeometry(7.25 * scale, 0.30 * scale, 2.5 * scale), leftWingMat);
+      lwMesh.position.set(-3.62 * scale, 0.1, 1.0 * scale);
+      leftWingGroup.add(lwMesh);
+      const rwMesh = new THREE.Mesh(new THREE.BoxGeometry(7.25 * scale, 0.30 * scale, 2.5 * scale), rightWingMat);
+      rwMesh.position.set(3.62 * scale, 0.1, 1.0 * scale);
+      rightWingGroup.add(rwMesh);
+    }
+
+    // National wing insignia (IJN Hinomaru Red Sun / Allied White Star Bar) + Fleet-colored wingtips
+    const roundelGeo = new THREE.CylinderGeometry(0.85 * scale, 0.85 * scale, 0.36 * scale, 10);
+    const lRoundel = new THREE.Mesh(roundelGeo, roundelMat);
+    lRoundel.position.set(-4.1 * scale, 0.14, 1.0 * scale);
+    leftWingGroup.add(lRoundel);
+    const rRoundel = new THREE.Mesh(roundelGeo, roundelMat);
+    rRoundel.position.set(4.1 * scale, 0.14, 1.0 * scale);
+    rightWingGroup.add(rRoundel);
+
+    const lwTip = new THREE.Mesh(new THREE.BoxGeometry(1.4 * scale, 0.35 * scale, 2.1 * scale), accentMat);
+    lwTip.position.set(-6.5 * scale, 0.12, 1.0 * scale);
+    leftWingGroup.add(lwTip);
+    const rwTip = new THREE.Mesh(new THREE.BoxGeometry(1.4 * scale, 0.35 * scale, 2.1 * scale), accentMat);
+    rwTip.position.set(6.5 * scale, 0.12, 1.0 * scale);
     rightWingGroup.add(rwTip);
+
+    g.add(leftWingGroup);
     g.add(rightWingGroup);
 
     const hTail = new THREE.Mesh(new THREE.BoxGeometry(4.8 * scale, 0.24 * scale, 1.2 * scale), tailMat);
@@ -314,7 +362,10 @@ export class AirWingManager {
       const startPos = carrier.position.clone().addScaledVector(fwd, -60);
       startPos.y = deckY;
 
-      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(carrier.config.fleet, role, carrier.config.classId);
+      const airStyle =
+        spec.airframeStyle ??
+        (carrier.config.nation === '美国' ? 'usn_late' : carrier.config.nation === '英国' ? 'rn' : 'ijn_midway');
+      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(carrier.config.fleet, role, airStyle);
       mesh.position.copy(startPos);
 
       // Alternating left/right anvil fan angle for torpedo bombers, subtle spread for dive bombers
@@ -400,7 +451,8 @@ export class AirWingManager {
     for (let i = 0; i < count; i++) {
       const startPos = runwayPos.clone().addScaledVector(fwd, -45);
       startPos.y = runwayPos.y + 3.0;
-      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(fleet, role, fleet === 'teamA' ? 'enterprise' : 'akagi');
+      const afStyle = fleet === 'teamA' ? 'usn_midway' : 'ijn_midway';
+      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(fleet, role, afStyle);
       mesh.position.copy(startPos);
 
       const sideSign = i % 2 === 0 ? 1 : -1;
@@ -1349,7 +1401,7 @@ export class AirWingManager {
         }
       }
 
-      if (u.age > 140) {
+      if (u.age > 180) {
         this.removeUnit(i);
         continue;
       }

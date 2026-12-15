@@ -98,6 +98,7 @@ export class BattleHUD {
   private renderedRosterKeyA = '';
   private renderedRosterKeyB = '';
   private lastLogCount = 0;
+  private lastLogRef: BattleLogEntry | null = null;
 
   constructor(root: HTMLElement, callbacks: HUDCallbacks) {
     this.root = root;
@@ -695,8 +696,10 @@ export class BattleHUD {
 
     this.xrayPanel.update(teamA, teamB);
 
-    if (logs.length !== this.lastLogCount) {
+    const latestLog = logs.length > 0 ? logs[logs.length - 1] : null;
+    if (logs.length !== this.lastLogCount || latestLog !== this.lastLogRef) {
       this.lastLogCount = logs.length;
+      this.lastLogRef = latestLog;
       const recent = logs.slice(-28);
       this.logEl.innerHTML = recent
         .map(
@@ -856,13 +859,59 @@ export class BattleHUD {
       { label: '随机 2200~2800m', min: 2200, max: 2800 },
     ];
 
-    const presets: Array<{ label: string; mapId: MapId; teamA: ShipClassId[]; teamB: ShipClassId[] }> = [
-      { label: '🏝 硫磺岛战役(1945)', mapId: 'iwo_jima', teamA: ['iowa', 'enterprise', 'helena', 'fletcher', 'fletcher'], teamB: [] },
-      { label: '地中海主力决战', mapId: 'open_ocean', teamA: ['vittorio_veneto', 'richelieu', 'prinz_eugen', 'shimakaze'], teamB: ['illustrious', 'warspite', 'helena', 'fletcher'] },
-      { label: '所罗门高速夜战', mapId: 'open_ocean', teamA: ['kongo', 'shimakaze', 'shimakaze', 'akagi'], teamB: ['iowa', 'helena', 'fletcher', 'enterprise'] },
-      { label: '太平洋群岛争夺', mapId: 'archipelago', teamA: ['enterprise', 'bismarck', 'helena', 'fletcher'], teamB: ['akagi', 'yamato', 'kongo', 'shimakaze'] },
-      { label: '海峡要塞突围', mapId: 'strait_fortress', teamA: ['richelieu', 'vittorio_veneto', 'prinz_eugen', 'fletcher'], teamB: ['hood', 'warspite', 'helena'] },
-      { label: '日德兰海战(一战)', mapId: 'open_ocean', teamA: ['derfflinger', 'derfflinger', 'emden', 'v25', 'v25'], teamB: ['iron_duke', 'warspite', 'dreadnought', 'dreadnought'] },
+    const presets: Array<{
+      label: string;
+      mapId: MapId;
+      teamA: ShipClassId[];
+      teamB: ShipClassId[];
+      startDist?: number;
+    }> = [
+      {
+        label: '✈ 中途岛海战(1942)',
+        mapId: 'midway',
+        teamA: ['enterprise', 'yorktown', 'hornet', 'atlanta', 'helena', 'fletcher', 'fletcher'],
+        teamB: ['akagi', 'kaga', 'hiryu', 'soryu', 'kongo', 'tone', 'yukikaze'],
+        startDist: 4600,
+      },
+      {
+        label: '🏝 硫磺岛战役(1945)',
+        mapId: 'iwo_jima',
+        teamA: ['iowa', 'essex', 'helena', 'fletcher', 'fletcher'],
+        teamB: [],
+      },
+      {
+        label: '✈ 莱特湾海空决战(1944)',
+        mapId: 'open_ocean',
+        teamA: ['essex', 'enterprise', 'iowa', 'atlanta', 'fletcher'],
+        teamB: ['yamato', 'shokaku', 'mogami', 'shimakaze', 'yukikaze'],
+        startDist: 4400,
+      },
+      {
+        label: '⚓ 围歼俾斯麦(1941)',
+        mapId: 'open_ocean',
+        teamA: ['kgv', 'hood', 'illustrious', 'fletcher'],
+        teamB: ['bismarck', 'prinz_eugen', 's100', 's100'],
+        startDist: 2800,
+      },
+      {
+        label: '地中海主力决战',
+        mapId: 'open_ocean',
+        teamA: ['vittorio_veneto', 'richelieu', 'prinz_eugen', 'shimakaze'],
+        teamB: ['illustrious', 'warspite', 'helena', 'fletcher'],
+      },
+      {
+        label: '太平洋群岛争夺',
+        mapId: 'archipelago',
+        teamA: ['enterprise', 'atlanta', 'helena', 'fletcher'],
+        teamB: ['shokaku', 'yamato', 'tone', 'yukikaze'],
+      },
+      {
+        label: '日德兰海战(一战)',
+        mapId: 'open_ocean',
+        teamA: ['derfflinger', 'derfflinger', 'emden', 'v25', 'v25'],
+        teamB: ['iron_duke', 'warspite', 'dreadnought', 'dreadnought'],
+        startDist: 2200,
+      },
     ];
 
     const getName = (cid: ShipClassId) =>
@@ -885,7 +934,7 @@ export class BattleHUD {
               ${MAP_CATALOG.map(
                 (m) => `
                 <button class="map-card-btn ${m.id === selectedMapId ? 'active' : ''}" data-map-id="${m.id}">
-                  <div class="map-card-name">${m.isAmphibious ? '🏝' : '🌊'} ${m.name}</div>
+                  <div class="map-card-name">${m.id === 'midway' ? '✈' : m.isAmphibious ? '🏝' : '🌊'} ${m.name}</div>
                   <div class="map-card-sub">${m.subtitle}</div>
                 </button>`
               ).join('')}
@@ -996,6 +1045,10 @@ export class BattleHUD {
             roster.teamA = m.recommendedRoster.teamA.slice(0, maxPerFleet);
             roster.teamB = m.recommendedRoster.teamB.slice(0, maxPerFleet);
           }
+          if (m.recommendedStartDistance) {
+            startDistMin = m.recommendedStartDistance;
+            startDistMax = m.recommendedStartDistance;
+          }
           render();
         });
       });
@@ -1006,6 +1059,10 @@ export class BattleHUD {
           selectedMapId = p.mapId;
           roster.teamA = p.teamA.slice(0, maxPerFleet);
           roster.teamB = p.teamB.slice(0, maxPerFleet);
+          if (p.startDist) {
+            startDistMin = p.startDist;
+            startDistMax = p.startDist;
+          }
           render();
         });
       });

@@ -326,7 +326,8 @@ export class AmphibiousManager {
     this.mapConfig = map;
     this.battleConfig = battleConfig;
     this.defenderReservesLeft = Math.max(0, Math.round(battleConfig.amphibious.defenderReserveUnits));
-    if (!map.isAmphibious) return;
+    // Support island airfields/AA/batteries on non-amphibious historic maps like Midway too!
+    if (!map.isAmphibious && map.islands.length === 0) return;
 
     const useExactMapAirCounts = map.id === 'sandbox';
     for (const isl of map.islands) {
@@ -997,7 +998,7 @@ export class AmphibiousManager {
     battleTime: number,
     onLog: (entry: BattleLogEntry) => void
   ): boolean {
-    if (!this.mapConfig?.isAmphibious) return false;
+    if (!this.mapConfig || (!this.mapConfig.isAmphibious && this.mapConfig.islands.length === 0)) return false;
     const terrainY = this.terrain.getTerrainHeight(proj.position.x, proj.position.z);
 
     // 1. Direct hit on floating Landing Craft (Modular Hull Buoyancy / Engine / Ramp!)
@@ -1310,16 +1311,24 @@ export class AmphibiousManager {
     const airLaunches: AirfieldLaunchEvent[] = [];
     const aaFires: LandAAFireEvent[] = [];
 
-    if (!this.mapConfig?.isAmphibious) return { shoreShells, airLaunches, aaFires };
+    if (!this.mapConfig || (!this.mapConfig.isAmphibious && this.mapConfig.islands.length === 0)) {
+      return { shoreShells, airLaunches, aaFires };
+    }
 
     const attackerFleet = this.mapConfig.amphibiousAttacker ?? 'teamA';
     const defenderFleet: FleetSide = attackerFleet === 'teamA' ? 'teamB' : 'teamA';
     const attackerShips = (attackerFleet === 'teamA' ? teamA : teamB).filter((s) => s.statusState === 'combat');
     const summaryNow = this.getSummary();
 
-    // 1. Dispatch Amphibious Landing Craft Waves (tanks, artillery & multi-weapon Marine squads!)
+    // 1. Dispatch Amphibious Landing Craft Waves (ONLY on true amphibious invasion maps!)
     const currentAttackerGround = this.groundUnits.filter((g) => g.alive && g.fleet === attackerFleet).length;
-    if (attackerShips.length > 0 && !summaryNow.islandConquered && currentAttackerGround < 18 && this.landingCraft.length < 8) {
+    if (
+      this.mapConfig.isAmphibious &&
+      attackerShips.length > 0 &&
+      !summaryNow.islandConquered &&
+      currentAttackerGround < 18 &&
+      this.landingCraft.length < 8
+    ) {
       this.waveTimer -= dt;
       if (this.waveTimer <= 0) {
         this.waveTimer = Math.max(6, this.battleConfig.amphibious.landingWaveIntervalSec);
@@ -1666,7 +1675,9 @@ export class AmphibiousManager {
           else af.torpBomberReserve -= cnt;
           af.nextStrikeRole = role === 'dive_bomber' ? 'torp_bomber' : 'dive_bomber';
           af.launchTimer = 27;
-          const target = enemyShips[Math.floor(Math.random() * enemyShips.length)];
+          const enemyCVs = enemyShips.filter((s) => s.config.category === 'CV');
+          const pool = enemyCVs.length > 0 ? enemyCVs : enemyShips;
+          const target = pool[Math.floor(Math.random() * pool.length)];
           airLaunches.push({
             fleet: af.fleet,
             label: af.label,

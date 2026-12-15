@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { createShipConfig } from './config/ships';
+import { createShipConfig, SHIP_CATALOG } from './config/ships';
 import { getMapConfig } from './config/maps';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG, loadBattleConfig } from './config/battleConfig';
 import { OceanEnvironment } from './scene/OceanEnvironment';
@@ -488,29 +488,18 @@ class NavalBattleSimulation {
     this.commanderB = new FleetCommander('teamB', runtimeBattleCfg.ai);
 
     // Spawn both fleets in authentic Single-Column Line-of-Battle (单纵阵战列线) formations!
+    const catOf = (cid: string) => SHIP_CATALOG.find((m) => m.classId === cid)?.category ?? 'BB';
     const spawnFleet = (fleet: FleetSide, classIds: FleetRosterConfig['teamA'], sign: number) => {
       const list: Battleship[] = [];
       // Heavy line ships first (BB/BC), cruisers next (CA/CL), carriers (CV) sheltered deep astern, escorts (DD/TB) on flank
       const sorted = [...classIds].sort((a, b) => {
-        const rank = (c: string) =>
-          c === 'yamato' ||
-          c === 'bismarck' ||
-          c === 'iowa' ||
-          c === 'hood' ||
-          c === 'warspite' ||
-          c === 'dreadnought' ||
-          c === 'derfflinger' ||
-          c === 'scharnhorst' ||
-          c === 'iron_duke' ||
-          c === 'vittorio_veneto' ||
-          c === 'richelieu' ||
-          c === 'kongo'
-            ? 0
-            : c === 'prinz_eugen' || c === 'emden' || c === 'helena'
-            ? 1
-            : c === 'enterprise' || c === 'akagi' || c === 'illustrious'
-            ? 2
-            : 3;
+        const rank = (c: string) => {
+          const cat = catOf(c);
+          if (cat === 'BB' || cat === 'BC') return 0;
+          if (cat === 'CA' || cat === 'CL') return 1;
+          if (cat === 'CV') return 2;
+          return 3;
+        };
         return rank(a) - rank(b);
       });
 
@@ -527,6 +516,11 @@ class NavalBattleSimulation {
       let carrierIdx = 0;
       let escortIdx = 0;
       const columnSpacing = 365;
+      const hasNonCarriers = sorted.some((c) => catOf(c) !== 'CV');
+      const allEscorts = sorted.every((c) => {
+        const cat = catOf(c);
+        return cat === 'DD' || cat === 'TB';
+      });
 
       sorted.forEach((cid, idx) => {
         const cfg = createShipConfig(cid, fleet, idx, runtimeBattleCfg);
@@ -539,9 +533,9 @@ class NavalBattleSimulation {
         const anchorX = customSpawn ? customSpawn.x : sign * dirX * halfD;
         const anchorZ = customSpawn ? customSpawn.z : sign * dirZ * halfD;
 
-        if (isCarrier && sorted.some((c) => c !== 'enterprise' && c !== 'akagi' && c !== 'illustrious')) {
+        if (isCarrier && hasNonCarriers) {
           // Place carriers deep behind friendly battle line (~650m further from enemy guns!)
-          const asternDist = carrierIdx * 390 + 180;
+          const asternDist = carrierIdx * 420 + 120;
           let awayX = sign * dirX;
           let awayZ = sign * dirZ;
           if (customSpawn) {
@@ -554,14 +548,14 @@ class NavalBattleSimulation {
           x = anchorX + awayX * 650 - lineFwdX * asternDist;
           z = anchorZ + awayZ * 650 - lineFwdZ * asternDist;
           carrierIdx++;
-        } else if (!isEscort || sorted.every((c) => c === 'fletcher' || c === 's100' || c === 'v25' || c === 'shimakaze')) {
+        } else if (!isEscort || allEscorts) {
           const asternDist = lineIdx * columnSpacing;
           x = anchorX - lineFwdX * asternDist;
           z = anchorZ - lineFwdZ * asternDist;
           lineIdx++;
         } else {
           const flankDir = -sign;
-          const asternDist = (escortIdx - 0.5) * 260;
+          const asternDist = (escortIdx - 0.5) * 280;
           x = anchorX + lineRightX * flankDir * 240 - lineFwdX * asternDist;
           z = anchorZ + lineRightZ * flankDir * 240 - lineFwdZ * asternDist;
           escortIdx++;
@@ -588,9 +582,12 @@ class NavalBattleSimulation {
     this.addLog({
       time: 0,
       severity: 'info',
-      text: mapCfg.isAmphibious
-        ? `🏝 【${mapCfg.name}】两栖登陆战役打响！红方舰队 ${this.teamA.length} 艘发起抢滩登陆（设定初始交战距离 ${Math.round(startDist)} m）！`
-        : `⚔ 舰队遭遇战打响！红方 ${this.teamA.length} 艘 vs 蓝方 ${this.teamB.length} 艘，初始交战距离 ${Math.round(startDist)} m。`,
+      text:
+        mapCfg.id === 'midway'
+          ? `✈ 【中途岛海战 (1942)】打响！红方 ${this.teamA.length} 艘(+中途岛东岛机场) vs 蓝方 ${this.teamB.length} 艘，初始交战距离 ${Math.round(startDist)} m，双方航母大编队升空决战！`
+          : mapCfg.isAmphibious
+          ? `🏝 【${mapCfg.name}】两栖登陆战役打响！红方舰队 ${this.teamA.length} 艘发起抢滩登陆（设定初始交战距离 ${Math.round(startDist)} m）！`
+          : `⚔ 舰队遭遇战打响！红方 ${this.teamA.length} 艘 vs 蓝方 ${this.teamB.length} 艘，初始交战距离 ${Math.round(startDist)} m。`,
     });
 
     const { mid, span } = this.computeFleetBounds();
@@ -623,6 +620,8 @@ class NavalBattleSimulation {
   private pickTargetFor(ship: Battleship): Battleship | null {
     const enemies = ship.config.fleet === 'teamA' ? this.teamB : this.teamA;
     // Mission-killed ships NEVER lose aggro! Only a minor 180m tie-breaker favors active threats at equal range.
+    // Carriers historically prioritize enemy Carriers (CV) and capital ships (BB/BC) over screening destroyers!
+    const isCarrier = ship.config.category === 'CV';
     let best: Battleship | null = null;
     let bestScore = Infinity;
 
@@ -630,7 +629,12 @@ class NavalBattleSimulation {
       if (e.isSinking()) continue;
       const dist = ship.position.distanceTo(e.position);
       const tieBreaker = e.statusState === 'mission_kill' ? 180 : 0;
-      const score = dist + tieBreaker;
+      let priorityBonus = 0;
+      if (isCarrier) {
+        if (e.config.category === 'CV') priorityBonus = -1650;
+        else if (e.config.category === 'BB' || e.config.category === 'BC') priorityBonus = -550;
+      }
+      const score = dist + tieBreaker + priorityBonus;
       if (score < bestScore) {
         bestScore = score;
         best = e;

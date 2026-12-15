@@ -753,14 +753,14 @@ export function buildHistoricalShipModel(config: ShipConfig): BuiltShipModel {
   const hullTint =
     cid === 'emden'
       ? 0xd6d1c2 // Iconic WWI East Asia Squadron tropical white/buff!
-      : cid === 'dreadnought' || cid === 'warspite' || cid === 'hood'
+      : cid === 'dreadnought' || cid === 'warspite' || cid === 'hood' || cid === 'kgv' || cid === 'illustrious'
       ? 0x546270 // Royal Navy Admiralty Grey
       : cid === 'derfflinger' || cid === 'v25'
       ? 0x7b858e // Imperial German High Seas Fleet Pale Grey
-      : cid === 'yamato'
+      : cid === 'yamato' || cid === 'kaga' || cid === 'hiryu' || cid === 'soryu' || cid === 'shokaku' || cid === 'tone' || cid === 'mogami' || cid === 'yukikaze'
       ? 0x5c6670 // IJN Kure Naval Grey
-      : cid === 'iowa'
-      ? 0x566b82 // USN Measure 22 Navy Blue-Grey
+      : cid === 'iowa' || cid === 'yorktown' || cid === 'hornet' || cid === 'essex' || cid === 'atlanta' || cid === 'enterprise'
+      ? 0x516880 // USN Measure 21/22 Navy Blue-Grey
       : cid === 's100'
       ? 0x9aa4ac
       : 0x68737e; // Kriegsmarine Grey
@@ -1373,10 +1373,106 @@ export function buildHistoricalShipModel(config: ShipConfig): BuiltShipModel {
     mast.position.set(0, fb + 4.8, 0.5);
     hullGroup.add(mast);
     funnelTips.push(new THREE.Vector3(0, fb + 1.5, -14));
-  } else if (cid === 'enterprise' || cid === 'akagi' || cid === 'illustrious') {
-    // ===== WWII FLEET AIRCRAFT CARRIERS (USS ENTERPRISE / IJN AKAGI / HMS ILLUSTRIOUS) =====
-    const isEnterprise = cid === 'enterprise' || cid === 'illustrious';
-    const deckW = cid === 'illustrious' ? 29.0 : isEnterprise ? 31.0 : 30.5;
+  } else if (cid === 'kgv') {
+    // ===== HMS KING GEORGE V (1940): Iconic "Queen Anne's Mansions" Blocky Bridge + Twin Upright Funnels =====
+    const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(17.8, 5.0, 66), superMat);
+    deckhouse.position.set(0, fb + 2.5, -2);
+    deckhouse.castShadow = true;
+    hullGroup.add(deckhouse);
+    const mansion = new THREE.Mesh(new THREE.BoxGeometry(14.0, 15.5, 16), superMat);
+    mansion.position.set(0, fb + 12.2, 22);
+    mansion.castShadow = true;
+    hullGroup.add(mansion);
+    const topDir = new THREE.Mesh(new THREE.BoxGeometry(8.5, 4.2, 8.5), darkMat);
+    topDir.position.set(0, fb + 22.0, 22);
+    hullGroup.add(topDir);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.72, 18, 8), darkMat);
+    mast.position.set(0, fb + 32.0, 20);
+    hullGroup.add(mast);
+    const type273 = new THREE.Mesh(new THREE.BoxGeometry(4.5, 2.2, 0.45), darkMat);
+    type273.position.set(0, fb + 37.5, 20);
+    hullGroup.add(type273);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 5.0, 4, 4.2, 15.5, 1.3, 0.03, superMat, darkMat);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 5.0, -24, 4.0, 15.0, 1.25, 0.03, superMat, darkMat);
+    addFloatplaneCatapult(hullGroup, 0, fb + 5.0, -10, Math.PI / 2, darkMat, planeMat);
+  } else if (cid === 'atlanta') {
+    // ===== USS ATLANTA (1941): Sleek AA Cruiser with Twin Upright Funnels + Dual Mk 37 Directors =====
+    const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(9.6, 3.6, 48), superMat);
+    deckhouse.position.set(0, fb + 1.8, 0);
+    hullGroup.add(deckhouse);
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(8.4, 9.6, 12), superMat);
+    bridge.position.set(0, fb + 8.0, 16);
+    bridge.castShadow = true;
+    hullGroup.add(bridge);
+    const mk37Fwd = new THREE.Mesh(new THREE.BoxGeometry(3.8, 2.6, 4.0), darkMat);
+    mk37Fwd.position.set(0, fb + 14.0, 17);
+    hullGroup.add(mk37Fwd);
+    const mk37Aft = new THREE.Mesh(new THREE.BoxGeometry(3.6, 2.4, 3.8), darkMat);
+    mk37Aft.position.set(0, fb + 9.2, -16);
+    hullGroup.add(mk37Aft);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.48, 18, 8), darkMat);
+    mast.position.set(0, fb + 20.0, 13);
+    hullGroup.add(mast);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 3.6, 4, 2.5, 11.2, 1.15, 0.05, superMat, darkMat);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 3.6, -12, 2.4, 10.6, 1.15, 0.05, superMat, darkMat);
+  } else if (cid === 'tone') {
+    // ===== IJN TONE (1938): Iconic All-Forward Turrets + Trunked IJN Funnel + Aft Floatplane Flight Deck =====
+    const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(11.8, 3.8, 44), superMat);
+    deckhouse.position.set(0, fb + 1.9, -12);
+    hullGroup.add(deckhouse);
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(9.4, 12.8, 12), superMat);
+    bridge.position.set(0, fb + 10.0, 2);
+    bridge.castShadow = true;
+    hullGroup.add(bridge);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.56, 20, 8), darkMat);
+    mast.position.set(0, fb + 22.0, -2);
+    hullGroup.add(mast);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 3.8, -14, 3.9, 14.5, 1.45, 0.22, superMat, darkMat);
+    // Broad aft reconnaissance floatplane deck with twin catapults!
+    addFloatplaneCatapult(hullGroup, 5.2, fb + 0.6, -58, 0.28, darkMat, planeMat);
+    addFloatplaneCatapult(hullGroup, -5.2, fb + 0.6, -58, -0.28, darkMat, planeMat);
+  } else if (cid === 'mogami') {
+    // ===== IJN MOGAMI (1935/1942): Sleek IJN Heavy Cruiser with Trunked Funnel & Midship Catapults =====
+    const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(12.2, 3.8, 52), superMat);
+    deckhouse.position.set(0, fb + 1.9, -4);
+    hullGroup.add(deckhouse);
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(9.6, 12.2, 13), superMat);
+    bridge.position.set(0, fb + 9.6, 16);
+    bridge.castShadow = true;
+    hullGroup.add(bridge);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.56, 20, 8), darkMat);
+    mast.position.set(0, fb + 21.5, 12);
+    hullGroup.add(mast);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 3.8, -2, 3.8, 14.2, 1.45, 0.22, superMat, darkMat);
+    addFloatplaneCatapult(hullGroup, 6.2, fb + 3.8, -24, 0.35, darkMat, planeMat);
+    addFloatplaneCatapult(hullGroup, -6.2, fb + 3.8, -24, -0.35, darkMat, planeMat);
+  } else if (cid === 'yukikaze') {
+    // ===== IJN YUKIKAZE (1940): Kagero-Class Destroyer Twin Raked Funnels =====
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(6.0, 5.8, 10.5), superMat);
+    bridge.position.set(0, fb + 2.9, 20);
+    bridge.castShadow = true;
+    hullGroup.add(bridge);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.38, 13, 6), darkMat);
+    mast.position.set(0, fb + 12.2, 18);
+    hullGroup.add(mast);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 1.0, 10, 1.7, 8.2, 1.3, 0.16, superMat, darkMat);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 1.0, -10, 1.6, 7.8, 1.2, 0.16, superMat, darkMat);
+  } else if (config.category === 'CV') {
+    // ===== WWII FLEET AIRCRAFT CARRIERS (USN Yorktown/Essex, RN Illustrious, IJN Akagi/Kaga/Hiryu/Soryu/Shokaku) =====
+    const isUSNOrRN = config.nation === '美国' || config.nation === '英国';
+    const isPortIslandIJN = cid === 'akagi' || cid === 'hiryu';
+    const deckW =
+      cid === 'essex'
+        ? 33.4
+        : cid === 'hiryu' || cid === 'soryu'
+        ? 26.8
+        : cid === 'shokaku'
+        ? 29.6
+        : cid === 'illustrious'
+        ? 29.0
+        : isUSNOrRN
+        ? 31.0
+        : 31.2;
     const deckL = config.length * 0.96;
     const deckY = fb + 1.6;
 
@@ -1392,7 +1488,7 @@ export function buildHistoricalShipModel(config: ShipConfig): BuiltShipModel {
     // Full-Length Textured Flight Deck!
     const flightDeckMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      map: isEnterprise ? tex.usnFlightDeck : tex.ijnFlightDeck,
+      map: isUSNOrRN ? tex.usnFlightDeck : tex.ijnFlightDeck,
       roughness: 0.82,
       metalness: 0.1,
     });
@@ -1420,10 +1516,11 @@ export function buildHistoricalShipModel(config: ShipConfig): BuiltShipModel {
       }
     }
 
-    if (isEnterprise) {
-      // USS Enterprise: Iconic Starboard Island with integrated Funnel + CXAM/SC Radar Mast
+    if (isUSNOrRN) {
+      // USN Yorktown/Essex & RN Illustrious: Iconic Starboard Island with integrated Funnel + Radar Mast
       const islandX = deckW * 0.43;
-      const islandBase = new THREE.Mesh(new THREE.BoxGeometry(5.6, 12.0, 34), superMat);
+      const islandLen = cid === 'essex' ? 38 : 34;
+      const islandBase = new THREE.Mesh(new THREE.BoxGeometry(5.6, 12.0, islandLen), superMat);
       islandBase.position.set(islandX, deckY + 6.0, 12);
       islandBase.castShadow = true;
       hullGroup.add(islandBase);
@@ -1441,32 +1538,37 @@ export function buildHistoricalShipModel(config: ShipConfig): BuiltShipModel {
       cxam.position.set(islandX, deckY + 32.5, 21.5);
       hullGroup.add(cxam);
     } else {
-      // IJN Akagi: Historic PORT-SIDE Island + Massive Starboard Downward-Curved Funnel!
-      const islandX = -deckW * 0.43;
-      const islandBase = new THREE.Mesh(new THREE.BoxGeometry(4.8, 11.2, 24), superMat);
-      islandBase.position.set(islandX, deckY + 5.6, 20);
+      // IJN Fleet Carriers:
+      // - Akagi & Hiryu: Historic PORT-SIDE island!
+      // - Kaga, Soryu, Shokaku: Historic compact STARBOARD island!
+      // All feature IJN's unmistakable Starboard Downward-Curved Funnel!
+      const islandSide = isPortIslandIJN ? -1 : 1;
+      const islandX = islandSide * deckW * 0.43;
+      const islandZ = cid === 'hiryu' ? 4 : cid === 'kaga' ? 28 : 22;
+      const islandBase = new THREE.Mesh(new THREE.BoxGeometry(4.6, 10.8, 22), superMat);
+      islandBase.position.set(islandX, deckY + 5.4, islandZ);
       islandBase.castShadow = true;
       hullGroup.add(islandBase);
 
-      const bridgeTop = new THREE.Mesh(new THREE.BoxGeometry(5.4, 4.4, 10), superMat);
-      bridgeTop.position.set(islandX, deckY + 13.4, 24);
+      const bridgeTop = new THREE.Mesh(new THREE.BoxGeometry(5.2, 4.2, 9.5), superMat);
+      bridgeTop.position.set(islandX, deckY + 12.8, islandZ + 4);
       hullGroup.add(bridgeTop);
 
-      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.55, 18, 6), darkMat);
-      mast.position.set(islandX, deckY + 21.5, 16);
+      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.55, 17, 6), darkMat);
+      mast.position.set(islandX, deckY + 20.5, islandZ - 4);
       hullGroup.add(mast);
 
       // Iconic Downward-Curved Starboard Funnel projecting out of starboard hull!
-      const funnelOut = new THREE.Mesh(new THREE.CylinderGeometry(2.8, 3.6, 18, 12), darkMat);
+      const funnelOut = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 3.4, 17, 12), darkMat);
       funnelOut.rotation.z = Math.PI / 2 + 0.32;
-      funnelOut.position.set(deckW * 0.56, deckY - 3.6, 2);
+      funnelOut.position.set(deckW * 0.55, deckY - 3.6, cid === 'kaga' ? -8 : 2);
       hullGroup.add(funnelOut);
-      funnelTips.push(new THREE.Vector3(deckW * 0.85, deckY - 5.2, 2));
+      funnelTips.push(new THREE.Vector3(deckW * 0.84, deckY - 5.2, cid === 'kaga' ? -8 : 2));
     }
 
     // Parked Miniature Carrier Aircraft spotted on the aft flight deck!
     const parkedMat = new THREE.MeshStandardMaterial({
-      color: isEnterprise ? 0x5c7c99 : 0x5d7a5c,
+      color: isUSNOrRN ? 0x4b6e91 : 0x567355,
       roughness: 0.5,
       metalness: 0.35,
     });
