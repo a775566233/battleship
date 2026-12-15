@@ -11,13 +11,15 @@ import {
   SelectableUnitInfo,
   SelectableUnitKind,
   ShipClassId,
+  ShipCustomOverride,
+  ShipOverrideMap,
   WeaponCategory,
 } from '../types';
 import { Battleship } from '../simulation/Battleship';
-import { SHIP_CATALOG } from '../config/ships';
+import { createShipConfig, SHIP_CATALOG } from '../config/ships';
 import { getMapConfig, MAP_CATALOG } from '../config/maps';
 import { AmphibiousSummary } from '../simulation/AmphibiousSystem';
-import { BattleConfig } from '../config/battleConfig';
+import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { SandboxBrushOptions, SandboxTool } from '../sandbox/SandboxEditor';
 import { XRayPanel } from './XRayPanel';
 
@@ -40,7 +42,8 @@ export interface HUDCallbacks {
   onStartWithRoster: (
     roster: FleetRosterConfig,
     mapId: MapId,
-    startDistanceRange?: { min: number; max: number }
+    startDistanceRange?: { min: number; max: number },
+    shipOverrides?: ShipOverrideMap
   ) => void;
   onContinueUntilSunk: () => void;
   onRestart: () => void;
@@ -77,6 +80,14 @@ export class BattleHUD {
   private lastUnitPickerRenderMs = 0;
   private latestSelectableUnits: SelectableUnitInfo[] = [];
   private latestFocusedId: string | null = null;
+  private unitPickerInitialized = false;
+  private unitPickerListEl: HTMLElement | null = null;
+  private unitPickerEmptyEl: HTMLElement | null = null;
+  private unitPickerTabButtons = new Map<'all' | SelectableUnitKind, HTMLButtonElement>();
+  private unitPickerRowCache = new Map<
+    string,
+    { btn: HTMLButtonElement; nameEl: HTMLSpanElement; subEl: HTMLSpanElement }
+  >();
   private camButtons: Map<CameraMode, HTMLButtonElement> = new Map();
   private speedButtons: Map<number, HTMLButtonElement> = new Map();
   private pauseBtn!: HTMLButtonElement;
@@ -150,8 +161,13 @@ export class BattleHUD {
       e.stopPropagation();
       const tab = (e.target as HTMLElement).closest('[data-unit-filter]') as HTMLElement | null;
       if (tab?.dataset.unitFilter) {
-        this.unitPickerFilter = tab.dataset.unitFilter as 'all' | SelectableUnitKind;
+        const nextFilter = tab.dataset.unitFilter as 'all' | SelectableUnitKind;
+        const filterChanged = nextFilter !== this.unitPickerFilter;
+        this.unitPickerFilter = nextFilter;
         this.renderUnitPicker(true);
+        if (filterChanged && this.unitPickerListEl) {
+          this.unitPickerListEl.scrollTop = 0;
+        }
         return;
       }
       const item = (e.target as HTMLElement).closest('[data-pick-unit]') as HTMLElement | null;
@@ -166,6 +182,7 @@ export class BattleHUD {
         this.unitPickerBtn.classList.remove('active');
       }
     });
+    this.unitPickerEl.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
     this.focusedBannerEl.addEventListener('pointerdown', (e) => {
       e.stopPropagation();
       if ((e.target as HTMLElement).closest('#clear-follow-btn')) {
@@ -376,14 +393,12 @@ export class BattleHUD {
     `;
   }
 
-  private renderUnitPicker(force = false): void {
-    if (!this.unitPickerOpen) return;
-    const now = performance.now();
-    if (!force && now - this.lastUnitPickerRenderMs < 550) return;
-    this.lastUnitPickerRenderMs = now;
+  private ensureUnitPickerScaffold(): void {
+    if (this.unitPickerInitialized) return;
+    this.unitPickerInitialized = true;
 
-    const tabs: Array<['all' | SelectableUnitKind, string]> = [
-      ['all', `全部(${this.latestSelectableUnits.length})`],
+    const tabDefs: Array<['all' | SelectableUnitKind, string]> = [
+      ['all', '全部(0)'],
       ['ship', '⚓舰船'],
       ['aircraft', '✈飞机'],
       ['landing_craft', '🚤登陆艇'],
@@ -394,10 +409,58 @@ export class BattleHUD {
       ['capture_point', '🚩据点'],
     ];
 
-    const filtered =
+    this.unitPickerEl.innerHTML = `
+      <div class="up-header">
+        <span>🎥 选中任意单位作为视角（也可直接左键点击3D场景单位）</span>
+        <button class="rm-btn" id="unit-picker-close">×</button>
+      </div>
+      <div class="up-tabs"></div>
+      <div class="up-list"></div>
+    `;
+
+    const tabsContainer = this.unitPickerEl.querySelector('.up-tabs') as HTMLElement;
+    for (const [k, lbl] of tabDefs) {
+      const btn = document.createElement('button');
+      btn.className = 'up-tab';
+      btn.dataset.unitFilter = k;
+      btn.textContent = lbl;
+      tabsContainer.appendChild(btn);
+      this.unitPickerTabButtons.set(k, btn);
+    }
+
+    this.unitPickerListEl = this.unitPickerEl.querySelector('.up-list') as HTMLElement;
+    this.unitPickerEmptyEl = document.createElement('div');
+    this.unitPickerEmptyEl.className = 'fleet-empty';
+    this.unitPickerEmptyEl.textContent = '当前分类暂无存活单位';
+    this.unitPickerEmptyEl.style.display = 'none';
+    this.unitPickerListEl.appendChild(this.unitPickerEmptyEl);
+  }
+
+  private renderUnitPicker(force = false): void {
+    if (!this.unitPickerOpen) return;
+    const now = performance.now();
+    if (!force && now - this.lastUnitPickerRenderMs < 550) return;
+    this.lastUnitPickerRenderMs = now;
+
+    this.ensureUnitPickerScaffold();
+    const listEl = this.unitPickerListEl;
+    const emptyEl = this.unitPickerEmptyEl;
+    if (!listEl || !emptyEl) return;
+
+    // Update tab labels & active highlight in place (never destroys scroll container!)
+    const allTab = this.unitPickerTabButtons.get('all');
+    if (allTab) {
+      allTab.textContent = `全部(${this.latestSelectableUnits.length})`;
+    }
+    this.unitPickerTabButtons.forEach((btn, k) => {
+      btn.classList.toggle('active', this.unitPickerFilter === k);
+    });
+
+    const filtered = (
       this.unitPickerFilter === 'all'
         ? this.latestSelectableUnits
-        : this.latestSelectableUnits.filter((u) => u.kind === this.unitPickerFilter);
+        : this.latestSelectableUnits.filter((u) => u.kind === this.unitPickerFilter)
+    ).slice(0, 120);
 
     const iconFor = (k: SelectableUnitKind) =>
       k === 'ship'
@@ -416,38 +479,64 @@ export class BattleHUD {
         ? '🛫'
         : '🚩';
 
-    this.unitPickerEl.innerHTML = `
-      <div class="up-header">
-        <span>🎥 选中任意单位作为视角（也可直接左键点击3D场景单位）</span>
-        <button class="rm-btn" id="unit-picker-close">×</button>
-      </div>
-      <div class="up-tabs">
-        ${tabs
-          .map(
-            ([k, lbl]) =>
-              `<button class="up-tab ${this.unitPickerFilter === k ? 'active' : ''}" data-unit-filter="${k}">${lbl}</button>`
-          )
-          .join('')}
-      </div>
-      <div class="up-list">
-        ${
-          filtered.length === 0
-            ? '<div class="fleet-empty">当前分类暂无存活单位</div>'
-            : filtered
-                .slice(0, 60)
-                .map((u) => {
-                  const col = u.fleet === 'teamA' ? '#ff8b70' : u.fleet === 'teamB' ? '#7dd3fc' : '#e2e8f0';
-                  const active = u.id === this.latestFocusedId ? 'active' : '';
-                  return `
-                    <button class="up-item ${active}" data-pick-unit="${u.id}">
-                      <span class="up-name" style="color:${col}">${iconFor(u.kind)} ${u.label}</span>
-                      <span class="up-sub">${u.sublabel}</span>
-                    </button>`;
-                })
-                .join('')
+    // Preserve scroll position even if rows above viewport disappear (e.g. planes landing or shot down)
+    const prevScrollTop = listEl.scrollTop;
+    let removedAboveHeight = 0;
+    const activeIds = new Set<string>();
+    for (const u of filtered) activeIds.add(u.id);
+
+    for (const [id, entry] of this.unitPickerRowCache.entries()) {
+      if (!activeIds.has(id)) {
+        if (entry.btn.offsetTop + entry.btn.offsetHeight <= prevScrollTop) {
+          removedAboveHeight += entry.btn.offsetHeight + 4;
         }
-      </div>
-    `;
+        entry.btn.remove();
+        this.unitPickerRowCache.delete(id);
+      }
+    }
+
+    if (filtered.length === 0) {
+      emptyEl.style.display = 'block';
+      return;
+    }
+    emptyEl.style.display = 'none';
+
+    // Patch existing rows in place and append/reorder only when needed so scrolling NEVER resets or jitters!
+    let cursorNode: ChildNode | null = emptyEl.nextSibling;
+    for (const u of filtered) {
+      let entry = this.unitPickerRowCache.get(u.id);
+      const col = u.fleet === 'teamA' ? '#ff8b70' : u.fleet === 'teamB' ? '#7dd3fc' : '#e2e8f0';
+      const nameText = `${iconFor(u.kind)} ${u.label}`;
+
+      if (!entry) {
+        const btn = document.createElement('button');
+        btn.className = 'up-item';
+        btn.dataset.pickUnit = u.id;
+        const nameEl = document.createElement('span');
+        nameEl.className = 'up-name';
+        const subEl = document.createElement('span');
+        subEl.className = 'up-sub';
+        btn.appendChild(nameEl);
+        btn.appendChild(subEl);
+        entry = { btn, nameEl, subEl };
+        this.unitPickerRowCache.set(u.id, entry);
+      }
+
+      entry.btn.classList.toggle('active', u.id === this.latestFocusedId);
+      if (entry.nameEl.style.color !== col) entry.nameEl.style.color = col;
+      if (entry.nameEl.textContent !== nameText) entry.nameEl.textContent = nameText;
+      if (entry.subEl.textContent !== u.sublabel) entry.subEl.textContent = u.sublabel;
+
+      if (entry.btn !== cursorNode) {
+        listEl.insertBefore(entry.btn, cursorNode);
+      } else {
+        cursorNode = cursorNode.nextSibling;
+      }
+    }
+
+    if (removedAboveHeight > 0 && prevScrollTop > 0) {
+      listEl.scrollTop = Math.max(0, prevScrollTop - removedAboveHeight);
+    }
   }
 
   public showSandboxPanel(brush: SandboxBrushOptions, statsSummary: string, statusMsg?: string): void {
@@ -841,7 +930,9 @@ export class BattleHUD {
     initialRoster: FleetRosterConfig,
     maxPerFleet = 10,
     initialMapId: MapId = 'open_ocean',
-    initialStartDist: { min: number; max: number } = { min: 2200, max: 2800 }
+    initialStartDist: { min: number; max: number } = { min: 2200, max: 2800 },
+    battleCfg: BattleConfig = DEFAULT_BATTLE_CONFIG,
+    initialOverrides: ShipOverrideMap = {}
   ): void {
     const roster: FleetRosterConfig = {
       teamA: [...initialRoster.teamA],
@@ -850,6 +941,94 @@ export class BattleHUD {
     let selectedMapId: MapId = initialMapId;
     let startDistMin = Math.round(initialStartDist.min);
     let startDistMax = Math.max(startDistMin, Math.round(initialStartDist.max));
+    let overrides: ShipOverrideMap = {};
+    for (const [k, v] of Object.entries(initialOverrides)) {
+      if (v && Object.keys(v).length > 0) overrides[k] = { ...v };
+    }
+
+    let viewMode: 'setup' | 'ship_tuning' = 'setup';
+    let tuningTarget: { fleet: FleetSide; idx: number } | null = null;
+
+    const makeOvKey = (fleet: FleetSide, idx: number, cid: ShipClassId) => `${fleet}:${idx}:${cid}`;
+
+    const hasOverride = (fleet: FleetSide, idx: number, cid: ShipClassId) => {
+      const ov = overrides[makeOvKey(fleet, idx, cid)];
+      return !!ov && Object.keys(ov).length > 0;
+    };
+
+    const countModifiedShips = () => {
+      let n = 0;
+      roster.teamA.forEach((cid, idx) => {
+        if (hasOverride('teamA', idx, cid)) n++;
+      });
+      roster.teamB.forEach((cid, idx) => {
+        if (hasOverride('teamB', idx, cid)) n++;
+      });
+      return n;
+    };
+
+    const removeShipAt = (fleet: FleetSide, removeIdx: number) => {
+      const prevList = [...roster[fleet]];
+      roster[fleet].splice(removeIdx, 1);
+      // Re-index overrides for slots after removeIdx so remaining ships keep their exact custom stats!
+      const nextOverrides: ShipOverrideMap = {};
+      for (const [k, v] of Object.entries(overrides)) {
+        if (!k.startsWith(`${fleet}:`)) {
+          nextOverrides[k] = v;
+        }
+      }
+      prevList.forEach((cid, oldIdx) => {
+        if (oldIdx === removeIdx) return;
+        const oldOv = overrides[makeOvKey(fleet, oldIdx, cid)];
+        if (oldOv && Object.keys(oldOv).length > 0) {
+          const newIdx = oldIdx > removeIdx ? oldIdx - 1 : oldIdx;
+          nextOverrides[makeOvKey(fleet, newIdx, cid)] = oldOv;
+        }
+      });
+      overrides = nextOverrides;
+    };
+
+    const ensureValidTuningTarget = (): { fleet: FleetSide; idx: number; cid: ShipClassId } | null => {
+      if (tuningTarget && roster[tuningTarget.fleet][tuningTarget.idx]) {
+        return {
+          fleet: tuningTarget.fleet,
+          idx: tuningTarget.idx,
+          cid: roster[tuningTarget.fleet][tuningTarget.idx],
+        };
+      }
+      if (roster.teamA.length > 0) {
+        tuningTarget = { fleet: 'teamA', idx: 0 };
+        return { fleet: 'teamA', idx: 0, cid: roster.teamA[0] };
+      }
+      if (roster.teamB.length > 0) {
+        tuningTarget = { fleet: 'teamB', idx: 0 };
+        return { fleet: 'teamB', idx: 0, cid: roster.teamB[0] };
+      }
+      tuningTarget = null;
+      return null;
+    };
+
+    const launchBattle = () => {
+      const finalMin = Math.max(800, Math.min(8000, Math.round(startDistMin)));
+      const finalMax = Math.max(finalMin, Math.min(8000, Math.round(startDistMax)));
+      // Only pass overrides that belong to currently selected ships
+      const cleaned: ShipOverrideMap = {};
+      (['teamA', 'teamB'] as const).forEach((fl) => {
+        roster[fl].forEach((cid, idx) => {
+          const k = makeOvKey(fl, idx, cid);
+          if (overrides[k] && Object.keys(overrides[k]).length > 0) {
+            cleaned[k] = { ...overrides[k] };
+          }
+        });
+      });
+      this.hideModal();
+      this.callbacks.onStartWithRoster(
+        { teamA: [...roster.teamA], teamB: [...roster.teamB] },
+        selectedMapId,
+        { min: finalMin, max: finalMax },
+        cleaned
+      );
+    };
 
     const distPresets: Array<{ label: string; min: number; max: number }> = [
       { label: '近距 1200m', min: 1200, max: 1200 },
@@ -919,16 +1098,271 @@ export class BattleHUD {
     const getCat = (cid: ShipClassId) =>
       SHIP_CATALOG.find((m) => m.classId === cid)?.categoryCn ?? '';
 
+    const renderShipTuningView = () => {
+      const curMap = getMapConfig(selectedMapId);
+      const canStart = roster.teamA.length > 0 && (roster.teamB.length > 0 || curMap.isAmphibious);
+      const active = ensureValidTuningTarget();
+      if (!active) {
+        viewMode = 'setup';
+        render();
+        return;
+      }
+
+      const activeKey = makeOvKey(active.fleet, active.idx, active.cid);
+      const baseCfg = createShipConfig(active.cid, active.fleet, active.idx, battleCfg);
+      const activeOv: ShipCustomOverride = overrides[activeKey] ?? {};
+      const effCfg = createShipConfig(active.cid, active.fleet, active.idx, battleCfg, activeOv);
+      const mainTurret = baseCfg.turrets.find((t) => t.category === 'main');
+      const hasAnyGuns = baseCfg.turrets.some((t) => t.shellType !== 'TORP');
+      const hasAnyAA = baseCfg.turrets.some((t) => !!t.aaFuze);
+
+      const renderFleetSideList = (fleet: FleetSide, title: string, accent: string) => {
+        const list = roster[fleet];
+        if (list.length === 0) {
+          return `<div class="tuning-side-group"><div class="tuning-side-title" style="color:${accent}">${title} (0)</div><div class="fleet-empty">无参战舰船</div></div>`;
+        }
+        return `
+          <div class="tuning-side-group">
+            <div class="tuning-side-title" style="color:${accent}">${title} (${list.length})</div>
+            ${list
+              .map((cid, idx) => {
+                const isSel = active.fleet === fleet && active.idx === idx;
+                const mod = hasOverride(fleet, idx, cid);
+                const previewCfg = createShipConfig(cid, fleet, idx, battleCfg, overrides[makeOvKey(fleet, idx, cid)]);
+                const cvTag = previewCfg.airWing
+                  ? `<div class="tuning-item-sub">✈ 攻${previewCfg.airWing.totalAircraft} / 战${previewCfg.airWing.fighterReserve} · ${previewCfg.airWing.squadronSize}架/波</div>`
+                  : `<div class="tuning-item-sub">${previewCfg.maxSpeedKnots.toFixed(1)}kt · 浮力${previewCfg.reserveBuoyancyM3}m³ · 带甲${previewCfg.armor.beltMm}mm</div>`;
+                return `
+                  <button class="tuning-ship-btn ${isSel ? 'active' : ''} ${mod ? 'modified' : ''}" data-tune-fleet="${fleet}" data-tune-idx="${idx}">
+                    <div class="tuning-item-head">
+                      <span><strong>#${idx + 1} ${getName(cid)}</strong> <small>(${getCat(cid)})</small></span>
+                      ${mod ? '<span class="mod-dot" title="已自定义修改">● 已改</span>' : ''}
+                    </div>
+                    ${cvTag}
+                  </button>`;
+              })
+              .join('')}
+          </div>`;
+      };
+
+      const numVal = (v: number, digits = 0) =>
+        digits > 0 ? Number(v.toFixed(digits)) : Math.round(v);
+
+      const sameClassCount =
+        roster.teamA.filter((c) => c === active.cid).length +
+        roster.teamB.filter((c) => c === active.cid).length;
+
+      this.modalEl.innerHTML = `
+        <div class="modal-backdrop">
+          <div class="modal-card ship-tuning-card">
+            <div class="modal-title" style="color:#f8fafc">🔧 参战舰船数据与航空联队配置</div>
+            <div class="modal-subtitle">自由调整本场战役中每一艘已编成舰船的物理性能、装甲、火炮、防空及全部航母的飞机数量与出动波次</div>
+
+            <div class="ship-tuning-layout">
+              <div class="tuning-sidebar">
+                ${renderFleetSideList('teamA', '红方参战舰队', '#ff6b4a')}
+                ${renderFleetSideList('teamB', '蓝方参战舰队', '#38bdf8')}
+              </div>
+
+              <div class="tuning-editor">
+                <div class="tuning-editor-header">
+                  <div>
+                    <div class="tuning-ship-heading">
+                      <span class="cat-pill" style="background:${active.fleet === 'teamA' ? 'rgba(255,107,74,0.28);color:#ffb19e' : 'rgba(56,189,248,0.26);color:#99e2ff'}">
+                        ${active.fleet === 'teamA' ? '红方' : '蓝方'} #${active.idx + 1}
+                      </span>
+                      <strong>${baseCfg.nameCn}</strong>
+                      <small style="color:#94b1cc">${baseCfg.shipClass} · ${baseCfg.displacementTons.toLocaleString()}吨</small>
+                    </div>
+                  </div>
+                  <div class="tuning-header-actions">
+                    ${
+                      sameClassCount > 1
+                        ? `<button class="ctrl-btn" id="tune-sync-class-btn" title="将本舰修改同步复制到本场所有同型舰船">📋 同步全部 ${baseCfg.nameCn}</button>`
+                        : ''
+                    }
+                    <button class="ctrl-btn" id="tune-reset-one-btn">↺ 恢复本舰默认</button>
+                  </div>
+                </div>
+
+                <div class="tuning-sections-scroll">
+                  ${
+                    effCfg.airWing && baseCfg.airWing
+                      ? `
+                  <div class="tuning-section tuning-section-cv">
+                    <div class="config-group-title">✈ 航母舰载机联队配置（${baseCfg.airWing.fighterName} / ${baseCfg.airWing.diveBomberName} / ${baseCfg.airWing.torpBomberName}）</div>
+                    <div class="tuning-fields-grid">
+                      <label class="config-field"><span>攻击机总数 <small>(默认 ${baseCfg.airWing.totalAircraft})</small></span><input type="number" data-ov-field="totalAircraft" min="0" max="250" step="1" value="${effCfg.airWing.totalAircraft}" /></label>
+                      <label class="config-field"><span>战斗机总数 <small>(默认 ${baseCfg.airWing.fighterReserve})</small></span><input type="number" data-ov-field="fighterReserve" min="0" max="180" step="1" value="${effCfg.airWing.fighterReserve}" /></label>
+                      <label class="config-field"><span>单波次出动架次 <small>(默认 ${baseCfg.airWing.squadronSize})</small></span><input type="number" data-ov-field="squadronSize" min="1" max="16" step="1" value="${effCfg.airWing.squadronSize}" /></label>
+                      <label class="config-field"><span>放飞整备冷却 (秒) <small>(默认 ${baseCfg.airWing.launchCooldownSec})</small></span><input type="number" data-ov-field="launchCooldownSec" min="4" max="90" step="1" value="${numVal(effCfg.airWing.launchCooldownSec, 1)}" /></label>
+                      <label class="config-field"><span>航空打击半径 (m) <small>(默认 ${baseCfg.airWing.strikeRange})</small></span><input type="number" data-ov-field="strikeRange" min="1200" max="10000" step="100" value="${effCfg.airWing.strikeRange}" /></label>
+                      <label class="config-field"><span>攻击机航速 <small>(默认 ${baseCfg.airWing.planeSpeed})</small></span><input type="number" data-ov-field="planeSpeed" min="80" max="450" step="5" value="${effCfg.airWing.planeSpeed}" /></label>
+                      <label class="config-field"><span>战斗机航速 <small>(默认 ${baseCfg.airWing.fighterSpeed})</small></span><input type="number" data-ov-field="fighterSpeed" min="100" max="520" step="5" value="${effCfg.airWing.fighterSpeed}" /></label>
+                      <label class="config-field"><span>穿甲航弹毁伤 <small>(默认 ${baseCfg.airWing.bombDamage})</small></span><input type="number" data-ov-field="bombDamage" min="0.1" max="3.5" step="0.05" value="${numVal(effCfg.airWing.bombDamage, 2)}" /></label>
+                      <label class="config-field"><span>航空鱼雷毁伤 <small>(默认 ${baseCfg.airWing.torpDamage})</small></span><input type="number" data-ov-field="torpDamage" min="0.2" max="5.0" step="0.05" value="${numVal(effCfg.airWing.torpDamage, 2)}" /></label>
+                    </div>
+                  </div>`
+                      : ''
+                  }
+
+                  <div class="tuning-section">
+                    <div class="config-group-title">🛡 舰体浮力、航速、装甲与损管（无血条物理参数）</div>
+                    <div class="tuning-fields-grid">
+                      <label class="config-field"><span>最大航速 (kt) <small>(默认 ${baseCfg.maxSpeedKnots})</small></span><input type="number" data-ov-field="maxSpeedKnots" min="8" max="60" step="0.5" value="${numVal(effCfg.maxSpeedKnots, 1)}" /></label>
+                      <label class="config-field"><span>储备浮力 (m³) <small>(默认 ${baseCfg.reserveBuoyancyM3})</small></span><input type="number" data-ov-field="reserveBuoyancyM3" min="150" max="80000" step="200" value="${effCfg.reserveBuoyancyM3}" /></label>
+                      <label class="config-field"><span>舰员编制 (人) <small>(默认 ${baseCfg.crewTotal})</small></span><input type="number" data-ov-field="crewTotal" min="10" max="6000" step="20" value="${effCfg.crewTotal}" /></label>
+                      <label class="config-field"><span>损管编队数量 <small>(默认 ${baseCfg.dcTeamCapacity})</small></span><input type="number" data-ov-field="dcTeamCapacity" min="1" max="12" step="1" value="${effCfg.dcTeamCapacity}" /></label>
+                      <label class="config-field"><span>排水泵排量 (m³/s) <small>(默认 ${baseCfg.pumpRateM3PerSec})</small></span><input type="number" data-ov-field="pumpRateM3PerSec" min="2" max="200" step="2" value="${numVal(effCfg.pumpRateM3PerSec, 1)}" /></label>
+                      <label class="config-field"><span>主装甲带 (mm) <small>(默认 ${baseCfg.armor.beltMm})</small></span><input type="number" data-ov-field="beltMm" min="5" max="800" step="10" value="${effCfg.armor.beltMm}" /></label>
+                      <label class="config-field"><span>水平甲板甲 (mm) <small>(默认 ${baseCfg.armor.deckMm})</small></span><input type="number" data-ov-field="deckMm" min="5" max="500" step="5" value="${effCfg.armor.deckMm}" /></label>
+                      <label class="config-field"><span>炮塔正面甲 (mm) <small>(默认 ${baseCfg.armor.turretFaceMm})</small></span><input type="number" data-ov-field="turretFaceMm" min="5" max="900" step="10" value="${effCfg.armor.turretFaceMm}" /></label>
+                    </div>
+                  </div>
+
+                  ${
+                    hasAnyGuns || hasAnyAA
+                      ? `
+                  <div class="tuning-section">
+                    <div class="config-group-title">💥 武器火控、穿深与防空修正</div>
+                    <div class="tuning-fields-grid">
+                      ${
+                        mainTurret
+                          ? `
+                      <label class="config-field"><span>主炮装填 (秒) <small>(默认 ${numVal(mainTurret.reloadTime, 1)})</small></span><input type="number" data-ov-field="mainReloadTime" min="1" max="40" step="0.2" value="${numVal(effCfg.turrets.find((t) => t.category === 'main')?.reloadTime ?? mainTurret.reloadTime, 1)}" /></label>
+                      <label class="config-field"><span>主炮穿深 (mm) <small>(默认 ${mainTurret.penetrationMm})</small></span><input type="number" data-ov-field="mainPenetrationMm" min="10" max="1200" step="10" value="${effCfg.turrets.find((t) => t.category === 'main')?.penetrationMm ?? mainTurret.penetrationMm}" /></label>
+                      <label class="config-field"><span>主炮毁伤倍率 (×) <small>(默认 1.0)</small></span><input type="number" data-ov-field="mainDamageMult" min="0.2" max="4.0" step="0.1" value="${numVal(activeOv.mainDamageMult ?? 1.0, 2)}" /></label>
+                      `
+                          : ''
+                      }
+                      ${
+                        hasAnyGuns
+                          ? `<label class="config-field"><span>火炮射程倍率 (×) <small>(默认 1.0)</small></span><input type="number" data-ov-field="gunRangeMult" min="0.4" max="3.0" step="0.05" value="${numVal(activeOv.gunRangeMult ?? 1.0, 2)}" /></label>`
+                          : ''
+                      }
+                      ${
+                        hasAnyAA
+                          ? `<label class="config-field"><span>防空效能倍率 (×) <small>(默认 1.0)</small></span><input type="number" data-ov-field="aaEffectivenessMult" min="0.1" max="4.0" step="0.1" value="${numVal(activeOv.aaEffectivenessMult ?? 1.0, 2)}" /></label>`
+                          : ''
+                      }
+                    </div>
+                  </div>`
+                      : ''
+                  }
+                </div>
+              </div>
+            </div>
+
+            <div class="modal-actions">
+              <button class="ctrl-btn" style="padding:10px 16px;font-size:13.5px" id="tune-back-btn">← 返回舰队编成</button>
+              <button class="ctrl-btn" style="padding:10px 16px;font-size:13.5px" id="tune-reset-all-btn">↺ 重置全部舰船</button>
+              <button class="primary-restart" id="tune-start-btn" ${canStart ? '' : 'disabled'}>
+                ${curMap.isAmphibious ? '🚤 应用并开始两栖战役' : '⚔ 应用并开始战斗'}
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      // Bind left-sidebar ship selection
+      this.modalEl.querySelectorAll('[data-tune-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const el = btn as HTMLElement;
+          tuningTarget = {
+            fleet: el.dataset.tuneFleet as FleetSide,
+            idx: Number(el.dataset.tuneIdx),
+          };
+          render();
+        });
+      });
+
+      // Live-bind every numeric field -> updates overrides in place and refreshes left-hand ship preview without losing focus!
+      this.modalEl.querySelectorAll<HTMLInputElement>('[data-ov-field]').forEach((input) => {
+        input.addEventListener('input', () => {
+          const field = input.dataset.ovField as keyof ShipCustomOverride;
+          const v = Number(input.value);
+          if (!Number.isFinite(v)) return;
+          const minAttr = input.min ? Number(input.min) : -Infinity;
+          const maxAttr = input.max ? Number(input.max) : Infinity;
+          const clamped = Math.max(minAttr, Math.min(maxAttr, v));
+          if (!overrides[activeKey]) overrides[activeKey] = {};
+          overrides[activeKey][field] = clamped;
+
+          // Update sidebar preview button text live without re-rendering the editor!
+          const sideBtn = this.modalEl.querySelector(
+            `.tuning-ship-btn[data-tune-fleet="${active.fleet}"][data-tune-idx="${active.idx}"]`
+          );
+          if (sideBtn) {
+            sideBtn.classList.add('modified');
+            const headEl = sideBtn.querySelector('.tuning-item-head');
+            if (headEl && !headEl.querySelector('.mod-dot')) {
+              const dot = document.createElement('span');
+              dot.className = 'mod-dot';
+              dot.textContent = '● 已改';
+              headEl.appendChild(dot);
+            }
+            const subEl = sideBtn.querySelector('.tuning-item-sub');
+            if (subEl) {
+              const updatedPreview = createShipConfig(active.cid, active.fleet, active.idx, battleCfg, overrides[activeKey]);
+              subEl.textContent = updatedPreview.airWing
+                ? `✈ 攻${updatedPreview.airWing.totalAircraft} / 战${updatedPreview.airWing.fighterReserve} · ${updatedPreview.airWing.squadronSize}架/波`
+                : `${updatedPreview.maxSpeedKnots.toFixed(1)}kt · 浮力${updatedPreview.reserveBuoyancyM3}m³ · 带甲${updatedPreview.armor.beltMm}mm`;
+            }
+          }
+        });
+      });
+
+      this.modalEl.querySelector('#tune-sync-class-btn')?.addEventListener('click', () => {
+        const curOv = overrides[activeKey];
+        (['teamA', 'teamB'] as const).forEach((fl) => {
+          roster[fl].forEach((cid, idx) => {
+            if (cid === active.cid) {
+              const k = makeOvKey(fl, idx, cid);
+              if (curOv && Object.keys(curOv).length > 0) overrides[k] = { ...curOv };
+              else delete overrides[k];
+            }
+          });
+        });
+        render();
+      });
+
+      this.modalEl.querySelector('#tune-reset-one-btn')?.addEventListener('click', () => {
+        delete overrides[activeKey];
+        render();
+      });
+
+      this.modalEl.querySelector('#tune-reset-all-btn')?.addEventListener('click', () => {
+        overrides = {};
+        render();
+      });
+
+      this.modalEl.querySelector('#tune-back-btn')?.addEventListener('click', () => {
+        viewMode = 'setup';
+        render();
+      });
+
+      this.modalEl.querySelector('#tune-start-btn')?.addEventListener('click', () => {
+        if (canStart) launchBattle();
+      });
+    };
+
     const render = () => {
+      if (viewMode === 'ship_tuning') {
+        renderShipTuningView();
+        return;
+      }
+
       const curMap = getMapConfig(selectedMapId);
       // On amphibious maps with island fortresses, defender Team B may even have 0 ships (pure fortress defense!)
       const canStart = roster.teamA.length > 0 && (roster.teamB.length > 0 || curMap.isAmphibious);
+      const totalSelectedShips = roster.teamA.length + roster.teamB.length;
+      const modCount = countModifiedShips();
 
       this.modalEl.innerHTML = `
         <div class="modal-backdrop">
           <div class="modal-card fleet-setup-card">
             <div class="modal-title" style="color:#f8fafc">⚓ 战场地图与舰队编成</div>
-            <div class="modal-subtitle">选择海战/两栖登陆地图，并自由配置双方舰队（每方最多 ${maxPerFleet} 艘）</div>
+            <div class="modal-subtitle">选择海战/两栖登陆地图，自由配置双方舰队，并可点每舰旁的 ⚙ 或下方按钮独立调整所有舰船数据与航母飞机数</div>
 
             <div class="map-selector-bar">
               ${MAP_CATALOG.map(
@@ -975,13 +1409,17 @@ export class BattleHUD {
                     roster.teamA.length === 0
                       ? '<div class="fleet-empty">请从中间舰船库添加舰船</div>'
                       : roster.teamA
-                          .map(
-                            (cid, idx) => `
+                          .map((cid, idx) => {
+                            const mod = hasOverride('teamA', idx, cid);
+                            return `
                             <div class="fleet-member">
                               <span>${getName(cid)} <small>(${getCat(cid)})</small></span>
-                              <button class="rm-btn" data-rm-fleet="teamA" data-rm-idx="${idx}">×</button>
-                            </div>`
-                          )
+                              <div class="fleet-member-actions">
+                                <button class="tune-mini-btn ${mod ? 'modified' : ''}" data-tune-open-fleet="teamA" data-tune-open-idx="${idx}" title="配置该舰属性 / 航母飞机数量">${mod ? '⚙已改' : '⚙'}</button>
+                                <button class="rm-btn" data-rm-fleet="teamA" data-rm-idx="${idx}">×</button>
+                              </div>
+                            </div>`;
+                          })
                           .join('')
                   }
                 </div>
@@ -1013,13 +1451,17 @@ export class BattleHUD {
                     roster.teamB.length === 0
                       ? `<div class="fleet-empty">${curMap.isAmphibious ? '仅由岛屿岸防要塞、机场与守备陆军驻守（也可添加护航舰）' : '请从中间舰船库添加舰船'}</div>`
                       : roster.teamB
-                          .map(
-                            (cid, idx) => `
+                          .map((cid, idx) => {
+                            const mod = hasOverride('teamB', idx, cid);
+                            return `
                             <div class="fleet-member">
                               <span>${getName(cid)} <small>(${getCat(cid)})</small></span>
-                              <button class="rm-btn" data-rm-fleet="teamB" data-rm-idx="${idx}">×</button>
-                            </div>`
-                          )
+                              <div class="fleet-member-actions">
+                                <button class="tune-mini-btn ${mod ? 'modified' : ''}" data-tune-open-fleet="teamB" data-tune-open-idx="${idx}" title="配置该舰属性 / 航母飞机数量">${mod ? '⚙已改' : '⚙'}</button>
+                                <button class="rm-btn" data-rm-fleet="teamB" data-rm-idx="${idx}">×</button>
+                              </div>
+                            </div>`;
+                          })
                           .join('')
                   }
                 </div>
@@ -1027,8 +1469,11 @@ export class BattleHUD {
             </div>
 
             <div class="modal-actions">
-              <button class="ctrl-btn" style="padding:10px 16px;font-size:13.5px" id="open-sandbox-from-setup-btn">🛠 沙盒地图编辑器</button>
-              <button class="ctrl-btn" style="padding:10px 16px;font-size:13.5px" id="open-config-from-setup-btn">⚙ 参数与飞机数量配置</button>
+              <button class="ctrl-btn" style="padding:10px 14px;font-size:13px" id="open-sandbox-from-setup-btn">🛠 沙盒编辑器</button>
+              <button class="ctrl-btn" style="padding:10px 14px;font-size:13px" id="open-config-from-setup-btn">⚙ 战场全局参数</button>
+              <button class="ctrl-btn tune-fleet-btn" style="padding:10px 15px;font-size:13.5px" id="open-ship-tuning-btn" ${totalSelectedShips === 0 ? 'disabled' : ''}>
+                🔧 配置参战舰船数据${modCount > 0 ? ` (${modCount}艘已改)` : ''}
+              </button>
               <button class="primary-restart" id="start-fleet-battle-btn" ${canStart ? '' : 'disabled'}>
                 ${curMap.isAmphibious ? '🚤 开始两栖登陆战役' : '⚔ 开始舰队对轰'}
               </button>
@@ -1044,6 +1489,7 @@ export class BattleHUD {
           if (m.recommendedRoster) {
             roster.teamA = m.recommendedRoster.teamA.slice(0, maxPerFleet);
             roster.teamB = m.recommendedRoster.teamB.slice(0, maxPerFleet);
+            overrides = {};
           }
           if (m.recommendedStartDistance) {
             startDistMin = m.recommendedStartDistance;
@@ -1059,6 +1505,7 @@ export class BattleHUD {
           selectedMapId = p.mapId;
           roster.teamA = p.teamA.slice(0, maxPerFleet);
           roster.teamB = p.teamB.slice(0, maxPerFleet);
+          overrides = {};
           if (p.startDist) {
             startDistMin = p.startDist;
             startDistMax = p.startDist;
@@ -1084,9 +1531,28 @@ export class BattleHUD {
           const el = btn as HTMLElement;
           const fleet = el.dataset.rmFleet as FleetSide;
           const idx = Number(el.dataset.rmIdx);
-          roster[fleet].splice(idx, 1);
+          removeShipAt(fleet, idx);
           render();
         });
+      });
+
+      this.modalEl.querySelectorAll('[data-tune-open-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const el = btn as HTMLElement;
+          tuningTarget = {
+            fleet: el.dataset.tuneOpenFleet as FleetSide,
+            idx: Number(el.dataset.tuneOpenIdx),
+          };
+          viewMode = 'ship_tuning';
+          render();
+        });
+      });
+
+      this.modalEl.querySelector('#open-ship-tuning-btn')?.addEventListener('click', () => {
+        if (totalSelectedShips > 0) {
+          viewMode = 'ship_tuning';
+          render();
+        }
       });
 
       const minInput = this.modalEl.querySelector('#setup-dist-min') as HTMLInputElement | null;
@@ -1144,14 +1610,9 @@ export class BattleHUD {
 
       this.modalEl.querySelector('#start-fleet-battle-btn')?.addEventListener('click', () => {
         if (canStart) {
-          const finalMin = Math.max(800, Math.min(8000, Math.round(Number(minInput?.value ?? startDistMin) || startDistMin)));
-          const finalMax = Math.max(finalMin, Math.min(8000, Math.round(Number(maxInput?.value ?? startDistMax) || startDistMax)));
-          this.hideModal();
-          this.callbacks.onStartWithRoster(
-            { teamA: [...roster.teamA], teamB: [...roster.teamB] },
-            selectedMapId,
-            { min: finalMin, max: finalMax }
-          );
+          startDistMin = Math.max(800, Math.min(8000, Math.round(Number(minInput?.value ?? startDistMin) || startDistMin)));
+          startDistMax = Math.max(startDistMin, Math.min(8000, Math.round(Number(maxInput?.value ?? startDistMax) || startDistMax)));
+          launchBattle();
         }
       });
     };
@@ -1183,6 +1644,7 @@ export class BattleHUD {
               <label class="config-field"><span>赤城号 战斗机数</span><input type="number" id="cfg-aka-f" min="0" max="100" step="1" value="${cfg.airOps.akagiFighters}" /></label>
               <label class="config-field"><span>岛屿机场 攻击机数</span><input type="number" id="cfg-af-b" min="0" max="120" step="1" value="${cfg.airOps.airfieldBombers}" /></label>
               <label class="config-field"><span>岛屿机场 战斗机数</span><input type="number" id="cfg-af-f" min="0" max="100" step="1" value="${cfg.airOps.airfieldFighters}" /></label>
+              <div style="margin-top:8px;font-size:11px;line-height:1.45;color:#8cb4d6">💡 如需调整所有参战舰船与全部 10 型航母（约克城/大黄蜂/埃塞克斯/加贺/飞龙/苍龙/翔鹤等）的飞机数与属性，请在「编队/地图 → 🔧 配置参战舰船数据」中逐舰设置。</div>
             </div>
 
             <div class="config-group">

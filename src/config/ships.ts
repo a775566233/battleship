@@ -1,4 +1,4 @@
-import { FleetSide, ShipCategory, ShipClassId, ShipConfig, ShipEra, TurretSpec } from '../types';
+import { FleetSide, ShipCategory, ShipClassId, ShipConfig, ShipCustomOverride, ShipEra, TurretSpec } from '../types';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from './battleConfig';
 import { createExpandedWWIIShip, EXPANDED_WWII_CATALOG } from './wwiiExpandedShips';
 
@@ -2769,7 +2769,8 @@ export function createShipConfig(
   classId: ShipClassId,
   fleet: FleetSide,
   indexInFleet: number,
-  battleCfg: BattleConfig = DEFAULT_BATTLE_CONFIG
+  battleCfg: BattleConfig = DEFAULT_BATTLE_CONFIG,
+  override?: ShipCustomOverride
 ): ShipConfig {
   const id = `${fleet}-${indexInFleet}-${classId}`;
   let cfg: ShipConfig;
@@ -2955,5 +2956,113 @@ export function createShipConfig(
     }
   }
 
+  if (override) {
+    applyShipCustomOverride(cfg, override);
+  }
+
   return cfg;
+}
+
+/**
+ * Applies per-ship pre-battle custom overrides AFTER global range/AA scaling,
+ * so exact numbers entered by the user in the Ship Data Configurator take direct physical effect!
+ */
+export function applyShipCustomOverride(cfg: ShipConfig, ov: ShipCustomOverride): void {
+  if (typeof ov.maxSpeedKnots === 'number' && Number.isFinite(ov.maxSpeedKnots) && ov.maxSpeedKnots > 0) {
+    const ratio = ov.maxSpeedKnots / Math.max(1, cfg.maxSpeedKnots);
+    cfg.maxSpeedKnots = ov.maxSpeedKnots;
+    cfg.maxSpeedUnits = Math.max(5, cfg.maxSpeedUnits * ratio);
+  }
+  if (typeof ov.reserveBuoyancyM3 === 'number' && Number.isFinite(ov.reserveBuoyancyM3)) {
+    cfg.reserveBuoyancyM3 = Math.max(150, Math.round(ov.reserveBuoyancyM3));
+  }
+  if (typeof ov.crewTotal === 'number' && Number.isFinite(ov.crewTotal)) {
+    cfg.crewTotal = Math.max(10, Math.round(ov.crewTotal));
+  }
+  if (typeof ov.dcTeamCapacity === 'number' && Number.isFinite(ov.dcTeamCapacity)) {
+    cfg.dcTeamCapacity = Math.max(1, Math.min(12, Math.round(ov.dcTeamCapacity)));
+  }
+  if (typeof ov.pumpRateM3PerSec === 'number' && Number.isFinite(ov.pumpRateM3PerSec)) {
+    cfg.pumpRateM3PerSec = Math.max(2, ov.pumpRateM3PerSec);
+  }
+  if (typeof ov.beltMm === 'number' && Number.isFinite(ov.beltMm)) {
+    const delta = ov.beltMm - cfg.armor.beltMm;
+    cfg.armor.beltMm = Math.max(5, Math.round(ov.beltMm));
+    cfg.armor.citadelBeltMm = Math.max(5, Math.round(cfg.armor.citadelBeltMm + delta));
+  }
+  if (typeof ov.deckMm === 'number' && Number.isFinite(ov.deckMm)) {
+    cfg.armor.deckMm = Math.max(5, Math.round(ov.deckMm));
+  }
+  if (typeof ov.turretFaceMm === 'number' && Number.isFinite(ov.turretFaceMm)) {
+    cfg.armor.turretFaceMm = Math.max(5, Math.round(ov.turretFaceMm));
+  }
+
+  const gunRangeMult =
+    typeof ov.gunRangeMult === 'number' && Number.isFinite(ov.gunRangeMult)
+      ? Math.max(0.4, Math.min(3.0, ov.gunRangeMult))
+      : 1.0;
+  const mainDmgMult =
+    typeof ov.mainDamageMult === 'number' && Number.isFinite(ov.mainDamageMult)
+      ? Math.max(0.2, Math.min(4.0, ov.mainDamageMult))
+      : 1.0;
+  const aaMult =
+    typeof ov.aaEffectivenessMult === 'number' && Number.isFinite(ov.aaEffectivenessMult)
+      ? Math.max(0.1, Math.min(4.0, ov.aaEffectivenessMult))
+      : 1.0;
+
+  for (const t of cfg.turrets) {
+    if (t.category === 'main') {
+      if (typeof ov.mainReloadTime === 'number' && Number.isFinite(ov.mainReloadTime)) {
+        t.reloadTime = Math.max(1.0, ov.mainReloadTime);
+      }
+      if (typeof ov.mainPenetrationMm === 'number' && Number.isFinite(ov.mainPenetrationMm)) {
+        t.penetrationMm = Math.max(10, Math.round(ov.mainPenetrationMm));
+      }
+      if (mainDmgMult !== 1.0) {
+        t.damage = t.damage * mainDmgMult;
+      }
+    }
+    if (gunRangeMult !== 1.0 && t.shellType !== 'TORP') {
+      t.maxRange = Math.round(t.maxRange * gunRangeMult);
+      t.muzzleVelocity = t.muzzleVelocity * Math.sqrt(gunRangeMult);
+      t.dragCoeff = t.dragCoeff / gunRangeMult;
+    }
+    if (aaMult !== 1.0 && t.aaFuze) {
+      if (t.aaReloadTime) t.aaReloadTime = Math.max(0.18, t.aaReloadTime / Math.sqrt(aaMult));
+      if (t.aaDamage) t.aaDamage = t.aaDamage * Math.pow(aaMult, 0.45);
+      if (t.aaDispersionMult) t.aaDispersionMult = Math.max(0.35, t.aaDispersionMult / Math.pow(aaMult, 0.35));
+    }
+  }
+
+  if (cfg.airWing) {
+    const aw = { ...cfg.airWing };
+    if (typeof ov.totalAircraft === 'number' && Number.isFinite(ov.totalAircraft)) {
+      aw.totalAircraft = Math.max(0, Math.min(250, Math.round(ov.totalAircraft)));
+    }
+    if (typeof ov.fighterReserve === 'number' && Number.isFinite(ov.fighterReserve)) {
+      aw.fighterReserve = Math.max(0, Math.min(180, Math.round(ov.fighterReserve)));
+    }
+    if (typeof ov.squadronSize === 'number' && Number.isFinite(ov.squadronSize)) {
+      aw.squadronSize = Math.max(1, Math.min(16, Math.round(ov.squadronSize)));
+    }
+    if (typeof ov.launchCooldownSec === 'number' && Number.isFinite(ov.launchCooldownSec)) {
+      aw.launchCooldownSec = Math.max(4, Math.min(90, ov.launchCooldownSec));
+    }
+    if (typeof ov.strikeRange === 'number' && Number.isFinite(ov.strikeRange)) {
+      aw.strikeRange = Math.max(1200, Math.min(10000, Math.round(ov.strikeRange)));
+    }
+    if (typeof ov.planeSpeed === 'number' && Number.isFinite(ov.planeSpeed)) {
+      aw.planeSpeed = Math.max(80, Math.min(450, Math.round(ov.planeSpeed)));
+    }
+    if (typeof ov.fighterSpeed === 'number' && Number.isFinite(ov.fighterSpeed)) {
+      aw.fighterSpeed = Math.max(100, Math.min(520, Math.round(ov.fighterSpeed)));
+    }
+    if (typeof ov.bombDamage === 'number' && Number.isFinite(ov.bombDamage)) {
+      aw.bombDamage = Math.max(0.1, Math.min(3.5, ov.bombDamage));
+    }
+    if (typeof ov.torpDamage === 'number' && Number.isFinite(ov.torpDamage)) {
+      aw.torpDamage = Math.max(0.2, Math.min(5.0, ov.torpDamage));
+    }
+    cfg.airWing = aw;
+  }
 }

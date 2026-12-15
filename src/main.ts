@@ -20,6 +20,7 @@ import {
   FleetSide,
   MapId,
   SelectableUnitInfo,
+  ShipOverrideMap,
 } from './types';
 
 class NavalBattleSimulation {
@@ -43,6 +44,7 @@ class NavalBattleSimulation {
     teamA: ['bismarck', 'prinz_eugen'],
     teamB: ['hood', 'fletcher'],
   };
+  private currentShipOverrides: ShipOverrideMap = {};
 
   private teamA: Battleship[] = [];
   private teamB: Battleship[] = [];
@@ -255,9 +257,10 @@ class NavalBattleSimulation {
           }
         );
       },
-      onStartWithRoster: (roster, mapId, startDistanceRange) => {
+      onStartWithRoster: (roster, mapId, startDistanceRange, shipOverrides) => {
         this.currentRoster = roster;
         this.currentMapId = mapId;
+        this.currentShipOverrides = shipOverrides ? { ...shipOverrides } : {};
         if (startDistanceRange) {
           const minD = Math.max(800, Math.min(8000, Math.round(startDistanceRange.min)));
           const maxD = Math.max(minD, Math.min(8000, Math.round(startDistanceRange.max)));
@@ -358,7 +361,9 @@ class NavalBattleSimulation {
       {
         min: this.battleConfig.simulation.startDistanceMin,
         max: this.battleConfig.simulation.startDistanceMax,
-      }
+      },
+      this.battleConfig,
+      this.currentShipOverrides
     );
   }
 
@@ -492,16 +497,19 @@ class NavalBattleSimulation {
     const spawnFleet = (fleet: FleetSide, classIds: FleetRosterConfig['teamA'], sign: number) => {
       const list: Battleship[] = [];
       // Heavy line ships first (BB/BC), cruisers next (CA/CL), carriers (CV) sheltered deep astern, escorts (DD/TB) on flank
-      const sorted = [...classIds].sort((a, b) => {
-        const rank = (c: string) => {
-          const cat = catOf(c);
-          if (cat === 'BB' || cat === 'BC') return 0;
-          if (cat === 'CA' || cat === 'CL') return 1;
-          if (cat === 'CV') return 2;
-          return 3;
-        };
-        return rank(a) - rank(b);
-      });
+      // Preserve original roster slot index so per-ship custom overrides always map to the exact ship configured!
+      const sorted = classIds
+        .map((cid, rosterIdx) => ({ cid, rosterIdx }))
+        .sort((a, b) => {
+          const rank = (c: string) => {
+            const cat = catOf(c);
+            if (cat === 'BB' || cat === 'BC') return 0;
+            if (cat === 'CA' || cat === 'CL') return 1;
+            if (cat === 'CV') return 2;
+            return 3;
+          };
+          return rank(a.cid) - rank(b.cid);
+        });
 
       const customSpawn = scaledFleetSpawns[fleet];
       const lineHeading = customSpawn
@@ -516,14 +524,16 @@ class NavalBattleSimulation {
       let carrierIdx = 0;
       let escortIdx = 0;
       const columnSpacing = 365;
-      const hasNonCarriers = sorted.some((c) => catOf(c) !== 'CV');
-      const allEscorts = sorted.every((c) => {
-        const cat = catOf(c);
+      const hasNonCarriers = sorted.some((entry) => catOf(entry.cid) !== 'CV');
+      const allEscorts = sorted.every((entry) => {
+        const cat = catOf(entry.cid);
         return cat === 'DD' || cat === 'TB';
       });
 
-      sorted.forEach((cid, idx) => {
-        const cfg = createShipConfig(cid, fleet, idx, runtimeBattleCfg);
+      sorted.forEach(({ cid, rosterIdx }, idx) => {
+        const ovKey = `${fleet}:${rosterIdx}:${cid}`;
+        const override = this.currentShipOverrides[ovKey];
+        const cfg = createShipConfig(cid, fleet, idx, runtimeBattleCfg, override);
         const ship = new Battleship(cfg, runtimeBattleCfg);
         const isEscort = cfg.category === 'DD' || cfg.category === 'TB';
         const isCarrier = cfg.category === 'CV';

@@ -289,6 +289,37 @@ export interface BattleLogEntry {
   fleet?: FleetSide;
 }
 
+export interface ShipCustomOverride {
+  // Hull, Mobility, Buoyancy & Armor (Zero-HP physical stats!)
+  maxSpeedKnots?: number;
+  reserveBuoyancyM3?: number;
+  crewTotal?: number;
+  dcTeamCapacity?: number;
+  pumpRateM3PerSec?: number;
+  beltMm?: number;
+  deckMm?: number;
+  turretFaceMm?: number;
+  // Armament tuning
+  mainReloadTime?: number;
+  mainPenetrationMm?: number;
+  mainDamageMult?: number;
+  gunRangeMult?: number;
+  aaEffectivenessMult?: number;
+  // Carrier Air Wing tuning (all CV classes!)
+  totalAircraft?: number;
+  fighterReserve?: number;
+  squadronSize?: number;
+  launchCooldownSec?: number;
+  strikeRange?: number;
+  planeSpeed?: number;
+  fighterSpeed?: number;
+  bombDamage?: number;
+  torpDamage?: number;
+}
+
+/** Key format: `${fleet}:${rosterIndex}:${classId}` */
+export type ShipOverrideMap = Record<string, ShipCustomOverride>;
+
 export interface FleetRosterConfig {
   teamA: ShipClassId[];
   teamB: ShipClassId[];
