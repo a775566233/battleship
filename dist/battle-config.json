@@ -29,6 +29,19 @@
     "abandonShipCrewRatio": 0.24,
     "crewCasualtyScale": 1.0
   },
+  "airOps": {
+    "enterpriseBombers": 28,
+    "enterpriseFighters": 12,
+    "akagiBombers": 30,
+    "akagiFighters": 12,
+    "airfieldBombers": 18,
+    "airfieldFighters": 12
+  },
+  "amphibious": {
+    "landingWaveIntervalSec": 14,
+    "captureSpeed": 1.0,
+    "defenderReserveUnits": 14
+  },
   "ships": {
     "bismarck": {
       "reserveBuoyancyM3": 18500,

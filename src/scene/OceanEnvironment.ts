@@ -18,7 +18,7 @@ export class OceanEnvironment {
 
   constructor(scene: THREE.Scene) {
     const fogColor = new THREE.Color(0x9fb5c8);
-    scene.fog = new THREE.FogExp2(fogColor.getHex(), 0.000075);
+    scene.fog = new THREE.FogExp2(fogColor.getHex(), 0.000052);
 
     // Lighting
     const hemiLight = new THREE.HemisphereLight(0xcbe2f5, 0x162b3d, 0.95);
@@ -45,7 +45,7 @@ export class OceanEnvironment {
     scene.add(fillLight);
 
     // Sky Dome
-    const skyGeo = new THREE.SphereGeometry(24000, 32, 20);
+    const skyGeo = new THREE.SphereGeometry(34000, 32, 20);
     const skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
@@ -94,8 +94,8 @@ export class OceanEnvironment {
     this.skyMesh = new THREE.Mesh(skyGeo, skyMat);
     scene.add(this.skyMesh);
 
-    // Ocean Surface (expanded for large Carrier / Fleet theater!)
-    const oceanGeo = new THREE.PlaneGeometry(34000, 34000, 220, 220);
+    // Ocean Surface (expanded for large Carrier / Fleet / Massive Island theater!)
+    const oceanGeo = new THREE.PlaneGeometry(46000, 46000, 220, 220);
     oceanGeo.rotateX(-Math.PI / 2);
 
     this.oceanUniforms = {
@@ -106,7 +106,7 @@ export class OceanEnvironment {
       uDeepColor: { value: new THREE.Color(0x0b2238) },
       uShallowColor: { value: new THREE.Color(0x184361) },
       uFogColor: { value: fogColor.clone() },
-      uFogDensity: { value: 0.000075 },
+      uFogDensity: { value: 0.000052 },
     };
 
     const oceanMat = new THREE.ShaderMaterial({

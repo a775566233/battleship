@@ -1274,6 +1274,91 @@ export function buildHistoricalShipModel(config: ShipConfig): BuiltShipModel {
 
     addDetailedFunnel(hullGroup, funnelTips, 0, fb + 1.0, 2, 1.9, 8.6, 1.15, 0.06, superMat, darkMat);
     addDetailedFunnel(hullGroup, funnelTips, 0, fb + 1.0, -13, 1.9, 8.2, 1.15, 0.06, superMat, darkMat);
+  } else if (cid === 'shimakaze') {
+    // ===== IJN SHIMAKAZE (1943): Twin raked funnels & compact IJN destroyer bridge =====
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(6.4, 6.4, 11.5), superMat);
+    bridge.position.set(0, fb + 3.2, 24);
+    bridge.castShadow = true;
+    hullGroup.add(bridge);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.42, 14, 6), darkMat);
+    mast.position.set(0, fb + 13.0, 22);
+    hullGroup.add(mast);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 1.2, 16, 1.8, 8.8, 1.35, 0.16, superMat, darkMat);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 1.2, -10, 1.7, 8.2, 1.25, 0.16, superMat, darkMat);
+  } else if (cid === 'helena') {
+    // ===== USS HELENA (1939): Brooklyn/St. Louis Cruiser with twin raked funnels =====
+    const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(11.6, 3.8, 56), superMat);
+    deckhouse.position.set(0, fb + 1.9, -4);
+    hullGroup.add(deckhouse);
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(9.6, 10.5, 14), superMat);
+    bridge.position.set(0, fb + 8.8, 14);
+    bridge.castShadow = true;
+    hullGroup.add(bridge);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.58, 20, 8), darkMat);
+    mast.position.set(0, fb + 21, 12);
+    hullGroup.add(mast);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 3.8, 1, 3.0, 12.5, 1.25, 0.12, superMat, darkMat);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 3.8, -18, 2.9, 12.0, 1.25, 0.12, superMat, darkMat);
+  } else if (cid === 'richelieu') {
+    // ===== MN RICHELIEU (1940): Towering aft-shifted French bridge + combined funnel-mast =====
+    const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(18.5, 5.2, 68), superMat);
+    deckhouse.position.set(0, fb + 2.6, -12);
+    hullGroup.add(deckhouse);
+    const tower = new THREE.Mesh(new THREE.BoxGeometry(13.0, 22.0, 16), superMat);
+    tower.position.set(0, fb + 15.5, 6);
+    tower.castShadow = true;
+    hullGroup.add(tower);
+    const rfBar = new THREE.Mesh(new THREE.BoxGeometry(11.5, 1.1, 1.1), darkMat);
+    rfBar.position.set(0, fb + 27.5, 6);
+    hullGroup.add(rfBar);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 5.2, -18, 4.6, 17.5, 1.45, 0.22, superMat, darkMat);
+  } else if (cid === 'vittorio_veneto') {
+    // ===== RN VITTORIO VENETO (1940): Sleek Italian conning tower + twin raked funnels =====
+    const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(18.0, 4.8, 76), superMat);
+    deckhouse.position.set(0, fb + 2.4, -4);
+    hullGroup.add(deckhouse);
+    const tower = new THREE.Mesh(new THREE.CylinderGeometry(5.2, 6.8, 20, 12), superMat);
+    tower.position.set(0, fb + 14.2, 18);
+    tower.castShadow = true;
+    hullGroup.add(tower);
+    const rfBar = new THREE.Mesh(new THREE.BoxGeometry(10.8, 1.0, 1.0), darkMat);
+    rfBar.position.set(0, fb + 25.0, 18);
+    hullGroup.add(rfBar);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 4.8, -2, 4.2, 15.5, 1.35, 0.14, superMat, darkMat);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 4.8, -24, 4.0, 14.5, 1.30, 0.14, superMat, darkMat);
+  } else if (cid === 'kongo') {
+    // ===== IJN KONGO (1941): Iconic Japanese Pagoda Bridge + twin funnels =====
+    const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(16.8, 4.6, 74), superMat);
+    deckhouse.position.set(0, fb + 2.3, -2);
+    hullGroup.add(deckhouse);
+    for (let lv = 0; lv < 5; lv++) {
+      const w = 13.5 - lv * 1.6;
+      const tier = new THREE.Mesh(new THREE.BoxGeometry(w, 4.2, 14 - lv * 1.4), superMat);
+      tier.position.set(0, fb + 6.5 + lv * 4.4, 22 - lv * 0.4);
+      tier.castShadow = true;
+      hullGroup.add(tier);
+    }
+    const rfBar = new THREE.Mesh(new THREE.BoxGeometry(10.5, 1.0, 1.0), darkMat);
+    rfBar.position.set(0, fb + 29.0, 20);
+    hullGroup.add(rfBar);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 4.6, 2, 4.1, 16.5, 1.35, 0.12, superMat, darkMat);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 4.6, -18, 4.0, 15.5, 1.30, 0.12, superMat, darkMat);
+  } else if (cid === 'iron_duke') {
+    // ===== HMS IRON DUKE (1914): WWI Super-Dreadnought Tripod Mast & Twin Funnels =====
+    const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(15.2, 4.0, 62), superMat);
+    deckhouse.position.set(0, fb + 2.0, 2);
+    hullGroup.add(deckhouse);
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(10.8, 9.2, 13), superMat);
+    bridge.position.set(0, fb + 8.4, 22);
+    hullGroup.add(bridge);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.85, 22, 8), darkMat);
+    mast.position.set(0, fb + 21.5, 19);
+    hullGroup.add(mast);
+    const spottingTop = new THREE.Mesh(new THREE.BoxGeometry(4.8, 2.2, 3.8), superMat);
+    spottingTop.position.set(0, fb + 26.5, 19);
+    hullGroup.add(spottingTop);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 4.0, 10, 3.8, 15.0, 1.3, 0.04, superMat, darkMat);
+    addDetailedFunnel(hullGroup, funnelTips, 0, fb + 4.0, -18, 3.8, 14.5, 1.3, 0.04, superMat, darkMat);
   } else if (cid === 's100') {
     // ===== KMS S-100 SCHNELLBOOT (1943): Streamlined Armored Kalotte Wheelhouse =====
     const wheelhouse = new THREE.Mesh(new THREE.BoxGeometry(3.8, 2.2, 9.5), superMat);
@@ -1288,10 +1373,10 @@ export function buildHistoricalShipModel(config: ShipConfig): BuiltShipModel {
     mast.position.set(0, fb + 4.8, 0.5);
     hullGroup.add(mast);
     funnelTips.push(new THREE.Vector3(0, fb + 1.5, -14));
-  } else if (cid === 'enterprise' || cid === 'akagi') {
-    // ===== WWII FLEET AIRCRAFT CARRIERS (USS ENTERPRISE CV-6 / IJN AKAGI) =====
-    const isEnterprise = cid === 'enterprise';
-    const deckW = isEnterprise ? 31.0 : 30.5;
+  } else if (cid === 'enterprise' || cid === 'akagi' || cid === 'illustrious') {
+    // ===== WWII FLEET AIRCRAFT CARRIERS (USS ENTERPRISE / IJN AKAGI / HMS ILLUSTRIOUS) =====
+    const isEnterprise = cid === 'enterprise' || cid === 'illustrious';
+    const deckW = cid === 'illustrious' ? 29.0 : isEnterprise ? 31.0 : 30.5;
     const deckL = config.length * 0.96;
     const deckY = fb + 1.6;
 

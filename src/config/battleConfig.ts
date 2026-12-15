@@ -68,24 +68,28 @@ export interface BattleConfig {
     closeInDurationSec: number;
   };
   damageRules: {
-    /** Water inflow multiplier per m^2 of breach area (m^3/s per m^2) */
     floodRatePerM2: number;
-    /** Fire temperature rise rate (°C/s at full fire intensity) */
     fireHeatRateCPerSec: number;
-    /** Temperature threshold (°C) at which fire spreads to adjacent compartments */
     fireSpreadTempC: number;
-    /** Magazine temperature threshold (°C) for flash-fire detonation risk */
     magazineDetonationTempC: number;
-    /** Magazine emergency flood trigger temperature (°C) by DC */
     magazineEmergencyFloodTempC: number;
-    /** Direct AP penetration into active magazine detonation probability */
     directMagazineDetonationChance: number;
-    /** AP autobounce obliquity angle in degrees */
     autobounceAngleDeg: number;
-    /** Crew survival ratio below which crew abandons ship (Mission Kill) */
     abandonShipCrewRatio: number;
-    /** Global multiplier for crew casualties (1.0 = historical realistic rate) */
     crewCasualtyScale: number;
+  };
+  airOps: {
+    enterpriseBombers: number;
+    enterpriseFighters: number;
+    akagiBombers: number;
+    akagiFighters: number;
+    airfieldBombers: number;
+    airfieldFighters: number;
+  };
+  amphibious: {
+    landingWaveIntervalSec: number;
+    captureSpeed: number;
+    defenderReserveUnits: number;
   };
   ships: {
     bismarck: ShipBalanceConfig;
@@ -122,6 +126,19 @@ export const DEFAULT_BATTLE_CONFIG: BattleConfig = {
     autobounceAngleDeg: 68,
     abandonShipCrewRatio: 0.24,
     crewCasualtyScale: 1.0,
+  },
+  airOps: {
+    enterpriseBombers: 28,
+    enterpriseFighters: 12,
+    akagiBombers: 30,
+    akagiFighters: 12,
+    airfieldBombers: 18,
+    airfieldFighters: 12,
+  },
+  amphibious: {
+    landingWaveIntervalSec: 14,
+    captureSpeed: 1.0,
+    defenderReserveUnits: 14,
   },
   ships: {
     bismarck: {

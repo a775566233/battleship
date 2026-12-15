@@ -4,6 +4,7 @@ import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { ShipCategory } from '../types';
 import { FleetFormationOrder } from './FleetCommander';
 import { IslandObstacle } from '../scene/IslandTerrain';
+import { CoastalThreatInfo } from './AmphibiousSystem';
 
 export interface HelmCommand {
   targetRudder: number;
@@ -73,7 +74,12 @@ export class ShipNavigationAI {
     buoyancyRatio: number,
     allShips: NeighborShipObstacle[],
     fleetOrder?: FleetFormationOrder,
-    islands: IslandObstacle[] = []
+    islands: IslandObstacle[] = [],
+    shoreAssaultContext?: {
+      coastalThreat: CoastalThreatInfo;
+      mainGunMaxRange: number;
+      mainGunCaliberMm: number;
+    }
   ): HelmCommand {
     this.phaseTimer += dt;
     this.weavePhase += dt * (this.category === 'DD' || this.category === 'TB' ? 0.25 : 0.14);
@@ -91,8 +97,60 @@ export class ShipNavigationAI {
     const maxCombatDist = this.aiConfig.maxCombatDistance;
     const arenaRadius = this.aiConfig.arenaRadius;
 
-    // 1. Base tactical heading: Fleet Line-of-Battle / Crossing-the-T order OR solo broadside duel
-    if (fleetOrder) {
+    // 1. Base tactical heading: Threat-Aware Naval Gunfire Support (when no enemy warships) OR Naval Fleet Battle
+    if (shoreAssaultContext && shoreAssaultContext.coastalThreat.hasEnemyIsland && shoreAssaultContext.coastalThreat.islandCenter) {
+      const ct = shoreAssaultContext.coastalThreat;
+      const gunRange = Math.max(600, shoreAssaultContext.mainGunMaxRange);
+      const caliberMm = shoreAssaultContext.mainGunCaliberMm;
+      const isCarrier = this.category === 'CV';
+      const isHeavyOrMediumGunship =
+        caliberMm >= 150 || this.category === 'BB' || this.category === 'BC' || this.category === 'CA' || this.category === 'CL';
+      const isTorpedoBoat = this.category === 'TB' || gunRange < 1100;
+
+      // Measure directly against the active shore target (enemyPos) so ships ALWAYS bring their guns onto the beach/batteries!
+      let desiredTargetDist: number;
+      let weaveAmp = 0.12;
+
+      if (isCarrier) {
+        desiredTargetDist = ct.activeBatteries > 0
+          ? Math.max(ct.maxCoastalRange + 420, 3100)
+          : Math.min(gunRange * 0.72, 2650);
+        tacticalState = ct.activeBatteries > 0 ? '航母远距起降·航空掩护' : '航母近海航空支援';
+      } else if (ct.activeBatteries > 0) {
+        if (isHeavyOrMediumGunship) {
+          // Ships with 150mm+ guns (BB/BC/CA/CL) actively close inside their gun range to hammer coastal batteries & cover landing!
+          const dmgCaution = buoyancyRatio < 0.55 ? 0.80 : 0.68;
+          desiredTargetDist = Math.min(gunRange * dmgCaution, 2150);
+          tacticalState = buoyancyRatio < 0.55 ? '受损外围压制岸防' : '舰炮压制岸防·掩护登陆';
+        } else if (isTorpedoBoat) {
+          // Tiny torpedo boats (37mm/torps) stay outside coastal kill zone until shore batteries are knocked out
+          desiredTargetDist = Math.max(ct.maxCoastalRange + 350, 2900);
+          tacticalState = '确认岸炮火力·外围警戒';
+        } else {
+          // Destroyers (120-127mm guns): if healthy, weave rapidly at outer ~76% of their OWN gun range to cover beachhead & suppress shore batteries;
+          // if damaged by accurate shore fire, fall back cautiously to avoid being sunk!
+          if (buoyancyRatio < 0.72) {
+            desiredTargetDist = Math.max(ct.maxCoastalRange + 260, 2750);
+            tacticalState = '受损规避岸炮·外围损管';
+          } else {
+            desiredTargetDist = Math.min(gunRange * 0.76, 1650);
+            weaveAmp = 0.24;
+            tacticalState = '高速机动·护滩压制岸防';
+          }
+        }
+      } else {
+        // Coastal batteries confirmed silenced! All surface combatants close in cleanly to support landing troops!
+        desiredTargetDist = isHeavyOrMediumGunship
+          ? Math.min(gunRange * 0.56, 1650)
+          : Math.min(gunRange * 0.64, 1300);
+        tacticalState = isHeavyOrMediumGunship ? '岸炮肃清·近岸炮火支援' : '岸炮肃清·抵近掩护登陆';
+      }
+
+      const rangeError = THREE.MathUtils.clamp((dist - desiredTargetDist) / 480, -0.72, 0.76);
+      const orbitOffset = this.preferredSide * (Math.PI * 0.5 - rangeError * 0.80);
+      desiredHeading = normalizeAngle(bearingToEnemy - orbitOffset + Math.sin(this.weavePhase * 1.7) * weaveAmp);
+      targetThrottle = Math.abs(dist - desiredTargetDist) > 380 || weaveAmp > 0.2 ? 0.94 : 0.72;
+    } else if (fleetOrder) {
       desiredHeading = fleetOrder.desiredHeading;
       targetThrottle = fleetOrder.recommendedThrottle;
       tacticalState = fleetOrder.tacticLabel;
@@ -153,7 +211,7 @@ export class ShipNavigationAI {
       const dx = selfPos.x - isl.x;
       const dz = selfPos.z - isl.z;
       const d = Math.hypot(dx, dz);
-      const safeCoast = isl.radius + selfLength * 0.65 + 140;
+      const safeCoast = isl.radius + selfLength * 0.52 + 85;
       if (d < safeCoast) {
         const bearingAway = Math.atan2(dx, dz);
         const tangentA = normalizeAngle(bearingAway + Math.PI * 0.48);

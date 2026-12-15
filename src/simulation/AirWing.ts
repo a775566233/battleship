@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { AAFuzeType, BattleLogEntry, FleetSide, TurretSpec } from '../types';
+import { AAFuzeType, BattleLogEntry, FleetSide, SelectableUnitInfo, TurretSpec } from '../types';
 import { Battleship } from './Battleship';
 import { EffectsManager } from '../effects/EffectsManager';
 import { BALLISTIC_GRAVITY, normalizeAngle } from './Ballistics';
@@ -43,7 +43,8 @@ interface AircraftUnit {
 
 interface AAProjectile {
   id: number;
-  ownerShip: Battleship;
+  ownerShip: Battleship | null;
+  ownerLabel?: string;
   fleet: FleetSide;
   fuze: AAFuzeType;
   position: THREE.Vector3;
@@ -242,7 +243,7 @@ export class AirWingManager {
     airfieldLabel: string,
     runwayPos: THREE.Vector3,
     heading: number,
-    role: 'fighter' | 'dive_bomber',
+    role: 'fighter' | 'dive_bomber' | 'torp_bomber',
     count: number,
     target: Battleship | null,
     battleTime: number,
@@ -277,8 +278,8 @@ export class AirWingManager {
         launchDelay: i * 0.9,
         position: startPos,
         velocity: fwd.clone().multiplyScalar(55),
-        speed: role === 'fighter' ? 168 : 132,
-        hp: role === 'fighter' ? 88 : 105,
+        speed: role === 'fighter' ? 168 : role === 'torp_bomber' ? 124 : 132,
+        hp: role === 'fighter' ? 88 : role === 'torp_bomber' ? 116 : 105,
         age: 0,
         stateTimer: 0,
         gunCooldown: 0,
@@ -291,12 +292,118 @@ export class AirWingManager {
       if (i === 0) mesh.visible = true;
     }
 
+    const roleCn = role === 'fighter' ? '拦截战斗机' : role === 'torp_bomber' ? '鱼雷攻击机' : '俯冲轰炸机';
     onLog({
       time: battleTime,
       fleet,
       severity: 'info',
-      text: `🛫 ${airfieldLabel} 跑道起飞 ${count} 架岸基${role === 'fighter' ? '拦截战斗机' : '轰炸机'}！`,
+      text: `🛫 ${airfieldLabel} 跑道起飞 ${count} 架岸基${roleCn}！`,
     });
+  }
+
+  /**
+   * Allows land-based AA Flak Forts to fire real 3D timed-fuze AA shells at hostile aircraft!
+   */
+  public fireLandAAShell(
+    fleet: FleetSide,
+    ownerLabel: string,
+    origin: THREE.Vector3,
+    targetPos: THREE.Vector3,
+    targetVel: THREE.Vector3
+  ): void {
+    const v0 = 510;
+    const dist = origin.distanceTo(targetPos);
+    let tFlight = dist / v0;
+    const lead = targetPos.clone();
+    for (let k = 0; k < 2; k++) {
+      lead.copy(targetPos).addScaledVector(targetVel, tFlight);
+      tFlight = origin.distanceTo(lead) / v0;
+    }
+    const dx = lead.x - origin.x;
+    const dz = lead.z - origin.z;
+    const horiz = Math.hypot(dx, dz);
+    const dy = lead.y - origin.y + 0.5 * BALLISTIC_GRAVITY * tFlight * tFlight;
+    const worldYaw = Math.atan2(dx, dz) + (Math.random() - 0.5) * 0.035;
+    const pitch = Math.max(0.08, Math.atan2(dy, Math.max(1, horiz)) + (Math.random() - 0.5) * 0.03);
+    const hv = Math.cos(pitch) * v0;
+    const vel = new THREE.Vector3(Math.sin(worldYaw) * hv, Math.sin(pitch) * v0, Math.cos(worldYaw) * hv);
+
+    const mesh = this.effects.createAAShellMesh('timed');
+    mesh.position.copy(origin);
+    mesh.lookAt(origin.clone().add(vel));
+    this.effects.spawnMuzzleFlash(origin, vel.clone().normalize(), 88);
+
+    this.aaProjectiles.push({
+      id: this.nextAAId++,
+      ownerShip: null,
+      ownerLabel,
+      fleet,
+      fuze: 'timed',
+      position: origin.clone(),
+      prevPosition: origin.clone(),
+      velocity: vel,
+      age: 0,
+      fuzeTime: Math.max(0.25, tFlight + (Math.random() - 0.5) * 0.14),
+      maxAge: 6.5,
+      blastRadius: 38,
+      damage: 48,
+      mesh,
+    });
+  }
+
+  public getNearestEnemyAircraft(
+    friendlyFleet: FleetSide,
+    fromPos: THREE.Vector3,
+    maxRange: number
+  ): { position: THREE.Vector3; velocity: THREE.Vector3 } | null {
+    let best: { position: THREE.Vector3; velocity: THREE.Vector3 } | null = null;
+    let bestD = maxRange;
+    for (const u of this.units) {
+      if (u.fleet === friendlyFleet || u.state === 'queued' || u.state === 'crashing') continue;
+      const d = fromPos.distanceTo(u.position);
+      if (d < bestD) {
+        bestD = d;
+        best = { position: u.position.clone(), velocity: u.velocity.clone() };
+      }
+    }
+    return best;
+  }
+
+  public getSelectableUnits(): SelectableUnitInfo[] {
+    const res: SelectableUnitInfo[] = [];
+    for (const u of this.units) {
+      if (u.state === 'queued' || u.state === 'crashing') continue;
+      const aw = u.carrier?.config.airWing;
+      const name =
+        u.role === 'fighter'
+          ? aw?.fighterName ?? '岸基战斗机'
+          : u.role === 'torp_bomber'
+          ? aw?.torpBomberName ?? '岸基鱼雷机'
+          : aw?.diveBomberName ?? '岸基俯冲轰炸机';
+      const stateCn =
+        u.state === 'dogfight'
+          ? '空战缠斗'
+          : u.state === 'attack'
+          ? '俯冲/投雷攻击'
+          : u.state === 'rtb'
+          ? '返航'
+          : u.state === 'cap'
+          ? '防空巡逻'
+          : '编队突击';
+      const heading = Math.atan2(u.velocity.x, u.velocity.z);
+      res.push({
+        id: `air-${u.id}`,
+        kind: 'aircraft',
+        label: `${name} #${u.id}`,
+        sublabel: `${stateCn} · 高度 ${Math.round(u.position.y)}m`,
+        fleet: u.fleet,
+        position: u.position.clone(),
+        heading,
+        followDist: 42,
+        followHeight: 16,
+      });
+    }
+    return res;
   }
 
   public update(
@@ -537,14 +644,18 @@ export class AirWingManager {
 
       if (detonated && isAirburst) {
         this.effects.spawnFlakBurst(p.position, p.fuze === 'vt_proximity');
-        const fuzeName = p.fuze === 'vt_proximity' ? 'VT近炸防空炮' : '定时引信高炮';
+        const fuzeName = p.ownerLabel
+          ? `${p.ownerLabel}(高炮)`
+          : p.fuze === 'vt_proximity'
+          ? 'VT近炸防空炮'
+          : '定时引信高炮';
         // Apply spherical 3D shrapnel blast damage to all hostile aircraft inside blastRadius!
         for (const u of this.units) {
           if (u.fleet === p.fleet || u.state === 'queued' || u.state === 'crashing') continue;
           const d = p.position.distanceTo(u.position);
           if (d <= p.blastRadius) {
             const falloff = 1.0 - (d / p.blastRadius) * 0.72;
-            this.damageAircraft(u, p.damage * falloff, p.ownerShip, fuzeName, battleTime, onLog);
+            this.damageAircraft(u, p.damage * falloff, p.ownerShip, fuzeName, battleTime, onLog, false, p.fleet);
           }
         }
       }
@@ -564,7 +675,8 @@ export class AirWingManager {
     weaponTag: string,
     battleTime: number,
     onLog: (entry: BattleLogEntry) => void,
-    isAirToAir = false
+    isAirToAir = false,
+    killerFleetOverride?: FleetSide
   ): void {
     if (plane.state === 'crashing') return;
     plane.hp -= dmg;
@@ -579,7 +691,7 @@ export class AirWingManager {
           ? aw?.fighterName ?? '岸基战斗机'
           : plane.role === 'dive_bomber'
           ? aw?.diveBomberName ?? '岸基轰炸机'
-          : aw?.torpBomberName ?? '鱼雷轰炸机';
+          : aw?.torpBomberName ?? '岸基鱼雷机';
 
       if (killerShip) {
         killerShip.stats.planesShotDown++;
@@ -591,6 +703,13 @@ export class AirWingManager {
           text: isAirToAir
             ? `⚔ ${weaponTag} 在空战中击落 1 架 ${victimName}！`
             : `💥 ${killerShip.config.nameCn} ${weaponTag} 击落 1 架 ${victimName}！`,
+        });
+      } else if (weaponTag) {
+        onLog({
+          time: battleTime,
+          fleet: killerFleetOverride,
+          severity: 'hit',
+          text: `💥 ${weaponTag} 击落 1 架 ${victimName}！`,
         });
       }
     }

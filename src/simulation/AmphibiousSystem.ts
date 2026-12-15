@@ -1,0 +1,1968 @@
+import * as THREE from 'three';
+import {
+  AirfieldSpec,
+  BattleLogEntry,
+  CapturePointSpec,
+  FleetSide,
+  FortificationSpec,
+  FortificationType,
+  GroundUnitType,
+  InfantryWeaponType,
+  IslandSpec,
+  MapConfig,
+  SelectableUnitInfo,
+  TurretSpec,
+} from '../types';
+import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
+import { IslandTerrainManager } from '../scene/IslandTerrain';
+import { EffectsManager } from '../effects/EffectsManager';
+import { Battleship } from './Battleship';
+import { Projectile, solveBallisticSolution } from './Ballistics';
+
+export interface ShoreFiredShell {
+  fleet: FleetSide;
+  label: string;
+  muzzlePos: THREE.Vector3;
+  velocity: THREE.Vector3;
+  spec: TurretSpec;
+}
+
+export interface AirfieldLaunchEvent {
+  fleet: FleetSide;
+  label: string;
+  position: THREE.Vector3;
+  heading: number;
+  role: 'fighter' | 'dive_bomber' | 'torp_bomber';
+  count: number;
+  target: Battleship | null;
+}
+
+export interface LandAAFireEvent {
+  fleet: FleetSide;
+  label: string;
+  origin: THREE.Vector3;
+  targetPos: THREE.Vector3;
+  targetVel: THREE.Vector3;
+}
+
+export interface GroundTargetInfo {
+  id: string;
+  label: string;
+  fleet: FleetSide;
+  position: THREE.Vector3;
+  radius: number;
+}
+
+export interface CoastalThreatInfo {
+  hasEnemyIsland: boolean;
+  activeBatteries: number;
+  maxCoastalRange: number;
+  islandCenter: THREE.Vector3 | null;
+  islandAvoidRadius: number;
+}
+
+export interface CapturePointHUDStatus {
+  id: string;
+  code: string;
+  name: string;
+  owner: FleetSide | 'neutral';
+  progress: number; // -1 (teamB) .. 0 (neutral) .. +1 (teamA)
+  contested: boolean;
+}
+
+interface CoastalBatteryRuntime {
+  id: string;
+  label: string;
+  fleet: FleetSide;
+  position: THREE.Vector3;
+  caliberMm: number;
+  range: number;
+  reloadTime: number;
+  reloadTimer: number;
+  integrity: number;
+  destroyed: boolean;
+  mesh: THREE.Group;
+  turretGroup: THREE.Group;
+  barrelGroup: THREE.Group;
+}
+
+interface AirfieldRuntime {
+  id: string;
+  label: string;
+  fleet: FleetSide;
+  position: THREE.Vector3;
+  heading: number;
+  integrity: number;
+  destroyed: boolean;
+  capturedBy: FleetSide | null;
+  diveBomberReserve: number;
+  torpBomberReserve: number;
+  fighterReserve: number;
+  nextStrikeRole: 'dive_bomber' | 'torp_bomber';
+  launchTimer: number;
+  fighterTimer: number;
+  smokeAccum: number;
+  flagMesh: THREE.Mesh;
+}
+
+interface FortificationRuntime {
+  id: string;
+  label: string;
+  type: FortificationType;
+  fleet: FleetSide;
+  position: THREE.Vector3;
+  heading: number;
+  length: number;
+  hp: number;
+  maxHp: number;
+  destroyed: boolean;
+  range: number;
+  reloadTime: number;
+  reloadTimer: number;
+  mesh: THREE.Group;
+  turretGroup?: THREE.Group;
+}
+
+interface CapturePointRuntime {
+  id: string;
+  code: string;
+  name: string;
+  islandId: string;
+  position: THREE.Vector3;
+  radius: number;
+  owner: FleetSide | 'neutral';
+  progress: number; // -1 (teamB) .. +1 (teamA)
+  contested: boolean;
+  poleHeight: number;
+  flagMesh: THREE.Mesh;
+  ringLine: THREE.LineLoop;
+}
+
+interface LandingCraftRuntime {
+  id: number;
+  fleet: FleetSide;
+  position: THREE.Vector3;
+  targetBeach: { x: number; z: number; inwardX: number; inwardZ: number };
+  cargo: GroundUnitType;
+  infantryWeapon?: InfantryWeaponType;
+  speed: number;
+  hp: number;
+  alive: boolean;
+  wakeAccum: number;
+  mesh: THREE.Group;
+}
+
+interface GroundUnitRuntime {
+  id: number;
+  label: string;
+  fleet: FleetSide;
+  type: GroundUnitType;
+  weapon?: InfantryWeaponType;
+  position: THREE.Vector3;
+  heading: number;
+  speed: number;
+  range: number;
+  reloadTime: number;
+  reloadTimer: number;
+  hp: number;
+  maxHp: number;
+  alive: boolean;
+  mesh: THREE.Group;
+  turretGroup?: THREE.Group;
+}
+
+export interface AmphibiousSummary {
+  enabled: boolean;
+  batteriesAlive: number;
+  batteriesTotal: number;
+  airfieldsOperational: number;
+  airfieldsTotal: number;
+  redGroundCount: number;
+  blueGroundCount: number;
+  defenderReservesLeft: number;
+  landingCraftActive: number;
+  capturePoints: CapturePointHUDStatus[];
+  islandConquered: boolean;
+}
+
+const INFANTRY_WEAPON_ROTATION: InfantryWeaponType[] = ['mg', 'flamethrower', 'mortar', 'grenade'];
+
+export class AmphibiousManager {
+  private scene: THREE.Scene;
+  private terrain: IslandTerrainManager;
+  private effects: EffectsManager;
+  private root = new THREE.Group();
+
+  private mapConfig: MapConfig | null = null;
+  private battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG;
+  private batteries: CoastalBatteryRuntime[] = [];
+  private airfields: AirfieldRuntime[] = [];
+  private fortifications: FortificationRuntime[] = [];
+  private capturePoints: CapturePointRuntime[] = [];
+  private landingCraft: LandingCraftRuntime[] = [];
+  private groundUnits: GroundUnitRuntime[] = [];
+
+  private nextId = 1;
+  private waveTimer = 4.5;
+  private wavesDispatched = 0;
+  private defenderReinforceTimer = 16.0;
+  private defenderReservesLeft = 14;
+  private defenderReinforceCount = 0;
+  private groundSmokeAccum = 0;
+
+  constructor(scene: THREE.Scene, terrain: IslandTerrainManager, effects: EffectsManager) {
+    this.scene = scene;
+    this.terrain = terrain;
+    this.effects = effects;
+    this.scene.add(this.root);
+  }
+
+  public clear(): void {
+    while (this.root.children.length > 0) {
+      this.root.remove(this.root.children.pop()!);
+    }
+    this.batteries = [];
+    this.airfields = [];
+    this.fortifications = [];
+    this.capturePoints = [];
+    this.landingCraft = [];
+    this.groundUnits = [];
+    this.mapConfig = null;
+    this.waveTimer = 4.5;
+    this.wavesDispatched = 0;
+    this.defenderReinforceTimer = 16.0;
+    this.defenderReinforceCount = 0;
+  }
+
+  public loadMap(map: MapConfig, battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG): void {
+    this.clear();
+    this.mapConfig = map;
+    this.battleConfig = battleConfig;
+    this.defenderReservesLeft = Math.max(0, Math.round(battleConfig.amphibious.defenderReserveUnits));
+    if (!map.isAmphibious) return;
+
+    const useExactMapAirCounts = map.id === 'sandbox';
+    for (const isl of map.islands) {
+      for (const cb of isl.coastalBatteries) {
+        this.spawnCoastalBattery(cb, cb.fleet ?? isl.owner);
+      }
+      const allAfs = [...(isl.airfield ? [isl.airfield] : []), ...(isl.airfields ?? [])];
+      for (const af of allAfs) {
+        this.spawnAirfield(af, af.fleet ?? isl.owner, useExactMapAirCounts);
+      }
+      for (const fort of isl.fortifications ?? []) {
+        this.spawnFortification(fort, fort.fleet ?? isl.owner);
+      }
+      for (const cp of isl.capturePoints ?? []) {
+        const owner = cp.initialOwner ?? isl.owner;
+        this.spawnCapturePoint(cp, isl.id, owner);
+      }
+      for (const g of isl.initialGarrison) {
+        this.spawnGroundUnit(g.type, g.fleet ?? isl.owner, g.x, g.z, g.label, g.weapon);
+      }
+    }
+  }
+
+  private spawnCapturePoint(cp: CapturePointSpec, islandId: string, initialOwner: FleetSide | 'neutral'): void {
+    const y = Math.max(1.5, this.terrain.getTerrainHeight(cp.x, cp.z));
+    const poleHeight = 62;
+    const g = new THREE.Group();
+    g.position.set(cp.x, y, cp.z);
+
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0xdbe4ee, metalness: 0.55, roughness: 0.35 });
+    const baseMat = new THREE.MeshStandardMaterial({ color: 0x5c5346, roughness: 0.92 });
+
+    // Concrete / sandbag command bunker pedestal
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(10, 13, 4.5, 10), baseMat);
+    base.position.y = 2.0;
+    g.add(base);
+
+    // Tall BFV-style objective flagpole
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.9, poleHeight, 8), poleMat);
+    pole.position.y = poleHeight * 0.5;
+    g.add(pole);
+
+    // Large brightly colored flag banner that slides up/down with capture progress!
+    const initColor = initialOwner === 'teamA' ? 0xff5a3d : initialOwner === 'teamB' ? 0x38bdf8 : 0xe2e8f0;
+    const flagMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(30, 17),
+      new THREE.MeshBasicMaterial({ color: initColor, side: THREE.DoubleSide })
+    );
+    flagMesh.position.set(15.5, poleHeight - 10, 0);
+    g.add(flagMesh);
+    this.root.add(g);
+
+    // Terrain-hugging glowing circular capture boundary!
+    const segs = 48;
+    const ringPts: THREE.Vector3[] = [];
+    for (let i = 0; i < segs; i++) {
+      const ang = (i / segs) * Math.PI * 2;
+      const rx = cp.x + Math.cos(ang) * cp.radius;
+      const rz = cp.z + Math.sin(ang) * cp.radius;
+      const ry = Math.max(1.2, this.terrain.getTerrainHeight(rx, rz)) + 2.4;
+      ringPts.push(new THREE.Vector3(rx, ry, rz));
+    }
+    const ringGeo = new THREE.BufferGeometry().setFromPoints(ringPts);
+    const ringMat = new THREE.LineBasicMaterial({ color: initColor, transparent: true, opacity: 0.85 });
+    const ringLine = new THREE.LineLoop(ringGeo, ringMat);
+    this.root.add(ringLine);
+
+    this.capturePoints.push({
+      id: cp.id,
+      code: cp.code,
+      name: cp.name,
+      islandId,
+      position: new THREE.Vector3(cp.x, y + 2, cp.z),
+      radius: cp.radius,
+      owner: initialOwner,
+      progress: initialOwner === 'teamA' ? 1.0 : initialOwner === 'teamB' ? -1.0 : 0.0,
+      contested: false,
+      poleHeight,
+      flagMesh,
+      ringLine,
+    });
+  }
+
+  private spawnCoastalBattery(
+    cb: IslandSpec['coastalBatteries'][number],
+    fleet: FleetSide
+  ): void {
+    const y = Math.max(2, this.terrain.getTerrainHeight(cb.x, cb.z));
+    const g = new THREE.Group();
+    g.position.set(cb.x, y, cb.z);
+
+    const concreteMat = new THREE.MeshStandardMaterial({ color: 0x6f7370, roughness: 0.92 });
+    const steelMat = new THREE.MeshStandardMaterial({ color: 0x3b4046, roughness: 0.55, metalness: 0.45 });
+    const accentMat = new THREE.MeshBasicMaterial({ color: fleet === 'teamA' ? 0xff6b4a : 0x38bdf8 });
+
+    const bunker = new THREE.Mesh(new THREE.CylinderGeometry(12.5, 15.5, 6.8, 8), concreteMat);
+    bunker.position.y = 2.8;
+    bunker.castShadow = true;
+    bunker.receiveShadow = true;
+    g.add(bunker);
+
+    const turretGroup = new THREE.Group();
+    turretGroup.position.y = 6.6;
+    const gunHouse = new THREE.Mesh(new THREE.BoxGeometry(9.2, 4.0, 11.2), steelMat);
+    gunHouse.position.y = 2.0;
+    gunHouse.castShadow = true;
+    turretGroup.add(gunHouse);
+
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(7.8, 0.35, 7.8), accentMat);
+    stripe.position.y = 4.15;
+    turretGroup.add(stripe);
+
+    const barrelGroup = new THREE.Group();
+    barrelGroup.position.set(0, 2.3, 5.2);
+    const barrelLen = cb.caliberMm >= 200 ? 15.5 : 11.5;
+    for (const ox of [-1.5, 1.5]) {
+      const bGeo = new THREE.CylinderGeometry(0.38, 0.55, barrelLen, 8);
+      bGeo.rotateX(Math.PI / 2);
+      const bMesh = new THREE.Mesh(bGeo, steelMat);
+      bMesh.position.set(ox, 0, barrelLen * 0.5);
+      barrelGroup.add(bMesh);
+    }
+    turretGroup.add(barrelGroup);
+    g.add(turretGroup);
+
+    this.root.add(g);
+    this.batteries.push({
+      id: cb.id,
+      label: cb.label,
+      fleet,
+      position: new THREE.Vector3(cb.x, y + 7.5, cb.z),
+      caliberMm: cb.caliberMm,
+      range: cb.range * Math.max(0.75, this.battleConfig.simulation.weaponRangeScale / 1.55),
+      reloadTime: cb.reloadTime,
+      reloadTimer: 2 + Math.random() * 4,
+      integrity: 1.0,
+      destroyed: false,
+      mesh: g,
+      turretGroup,
+      barrelGroup,
+    });
+  }
+
+  private spawnAirfield(
+    af: AirfieldSpec,
+    fleet: FleetSide,
+    useExactSpecCounts = false
+  ): void {
+    const y = Math.max(4, this.terrain.getTerrainHeight(af.x, af.z));
+    const flagPole = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.45, 0.45, 28, 6),
+      new THREE.MeshStandardMaterial({ color: 0x333840 })
+    );
+    flagPole.position.set(af.x + 36, y + 14, af.z - 5);
+    this.root.add(flagPole);
+
+    const flagMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(16, 9),
+      new THREE.MeshBasicMaterial({ color: fleet === 'teamA' ? 0xff6b4a : 0x38bdf8, side: THREE.DoubleSide })
+    );
+    flagMesh.position.set(af.x + 44, y + 23, af.z - 5);
+    this.root.add(flagMesh);
+
+    const diveCount = useExactSpecCounts
+      ? Math.max(0, Math.round(af.aircraftReserve))
+      : Math.max(0, Math.round(this.battleConfig.airOps.airfieldBombers * 0.65));
+    const torpCount = useExactSpecCounts
+      ? Math.max(0, Math.round(af.torpBomberReserve ?? 0))
+      : Math.max(0, Math.round(af.torpBomberReserve ?? this.battleConfig.airOps.airfieldBombers * 0.35));
+    const fighterCount = useExactSpecCounts
+      ? Math.max(0, Math.round(af.fighterReserve))
+      : Math.max(0, Math.round(this.battleConfig.airOps.airfieldFighters));
+
+    this.airfields.push({
+      id: af.id,
+      label: af.label,
+      fleet,
+      position: new THREE.Vector3(af.x, y + 2, af.z),
+      heading: af.heading,
+      integrity: 1.0,
+      destroyed: false,
+      capturedBy: null,
+      diveBomberReserve: diveCount,
+      torpBomberReserve: torpCount,
+      fighterReserve: fighterCount,
+      nextStrikeRole: diveCount > 0 ? 'dive_bomber' : 'torp_bomber',
+      launchTimer: 8.5,
+      fighterTimer: 3.5,
+      smokeAccum: 0,
+      flagMesh,
+    });
+  }
+
+  private spawnFortification(fort: FortificationSpec, fleet: FleetSide): void {
+    const y = Math.max(1.0, this.terrain.getTerrainHeight(fort.x, fort.z));
+    const heading = fort.heading ?? 0;
+    const len = fort.length ?? 62;
+    const g = new THREE.Group();
+    g.position.set(fort.x, y, fort.z);
+    g.rotation.y = heading;
+
+    const concreteMat = new THREE.MeshStandardMaterial({ color: 0x6b6f6a, roughness: 0.94 });
+    const sandbagMat = new THREE.MeshStandardMaterial({ color: 0x8b7e62, roughness: 0.95 });
+    const earthMat = new THREE.MeshStandardMaterial({ color: 0x453d34, roughness: 0.96 });
+    const steelMat = new THREE.MeshStandardMaterial({ color: 0x2f343a, metalness: 0.5, roughness: 0.5 });
+    const accentMat = new THREE.MeshBasicMaterial({ color: fleet === 'teamA' ? 0xff6b4a : 0x38bdf8 });
+
+    let turretGroup: THREE.Group | undefined;
+    let maxHp = 260;
+    let range = 420;
+    let reloadTime = 1.0;
+
+    if (fort.type === 'pillbox') {
+      // Octagonal reinforced concrete machine-gun pillbox with firing embrasure!
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(8.5, 10.2, 4.6, 8), concreteMat);
+      base.position.y = 2.0;
+      base.castShadow = true;
+      base.receiveShadow = true;
+      g.add(base);
+      const slit = new THREE.Mesh(new THREE.CylinderGeometry(8.7, 8.7, 0.9, 8), steelMat);
+      slit.position.y = 3.1;
+      g.add(slit);
+      const roof = new THREE.Mesh(new THREE.CylinderGeometry(9.2, 9.6, 1.3, 8), concreteMat);
+      roof.position.y = 4.6;
+      g.add(roof);
+      const mark = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.35, 3.6), accentMat);
+      mark.position.y = 5.4;
+      g.add(mark);
+      maxHp = 270;
+      range = 430;
+      reloadTime = 0.72;
+    } else if (fort.type === 'at_bunker') {
+      // Low-profile armored anti-tank casemate with 75mm/88mm long barrel!
+      const hull = new THREE.Mesh(new THREE.BoxGeometry(14.5, 4.8, 12.5), concreteMat);
+      hull.position.y = 2.2;
+      hull.castShadow = true;
+      g.add(hull);
+      const berm = new THREE.Mesh(new THREE.BoxGeometry(17.5, 2.2, 15.2), earthMat);
+      berm.position.y = 0.9;
+      g.add(berm);
+      turretGroup = new THREE.Group();
+      turretGroup.position.set(0, 3.4, 0);
+      const shield = new THREE.Mesh(new THREE.BoxGeometry(4.8, 2.8, 4.2), steelMat);
+      turretGroup.add(shield);
+      const bGeo = new THREE.CylinderGeometry(0.28, 0.38, 11.5, 7);
+      bGeo.rotateX(Math.PI / 2);
+      const barrel = new THREE.Mesh(bGeo, steelMat);
+      barrel.position.set(0, 0.2, 6.2);
+      turretGroup.add(barrel);
+      const mark = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.35, 3.8), accentMat);
+      mark.position.set(0, 2.1, 0);
+      turretGroup.add(mark);
+      g.add(turretGroup);
+      maxHp = 320;
+      range = 760;
+      reloadTime = 4.2;
+    } else if (fort.type === 'aa_fort') {
+      // Sandbagged circular AA Flak Pit with rotating twin heavy AA barrels!
+      const pit = new THREE.Mesh(new THREE.CylinderGeometry(11.5, 13.0, 3.2, 12, 1, true), sandbagMat);
+      pit.position.y = 1.6;
+      g.add(pit);
+      const floor = new THREE.Mesh(new THREE.CylinderGeometry(11.2, 11.2, 0.6, 12), concreteMat);
+      floor.position.y = 0.4;
+      g.add(floor);
+      turretGroup = new THREE.Group();
+      turretGroup.position.set(0, 2.4, 0);
+      const mount = new THREE.Mesh(new THREE.BoxGeometry(4.4, 2.6, 4.8), steelMat);
+      turretGroup.add(mount);
+      for (const ox of [-0.9, 0.9]) {
+        const bGeo = new THREE.CylinderGeometry(0.22, 0.32, 9.8, 6);
+        bGeo.rotateX(Math.PI / 2 - 0.55);
+        const barrel = new THREE.Mesh(bGeo, steelMat);
+        barrel.position.set(ox, 2.6, 3.5);
+        turretGroup.add(barrel);
+      }
+      const mark = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.35, 3.2), accentMat);
+      mark.position.set(0, 1.5, 0);
+      turretGroup.add(mark);
+      g.add(turretGroup);
+      maxHp = 230;
+      range = 1420;
+      reloadTime = 2.4;
+    } else {
+      // Zig-zag Defensive Trench Line with sandbag parapets (provides 50% cover to friendly infantry!)
+      const segs = 3;
+      const segL = len / segs;
+      for (let s = 0; s < segs; s++) {
+        const zOff = (s - 1) * segL * 0.92;
+        const xOff = s % 2 === 0 ? -3.5 : 3.5;
+        const ditch = new THREE.Mesh(new THREE.BoxGeometry(5.6, 1.2, segL), earthMat);
+        ditch.position.set(xOff, 0.4, zOff);
+        g.add(ditch);
+        for (const side of [-3.4, 3.4]) {
+          const parapet = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.3, segL + 1.2), sandbagMat);
+          parapet.position.set(xOff + side, 1.2, zOff);
+          parapet.castShadow = true;
+          g.add(parapet);
+        }
+      }
+      const mark = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.6, 0.4), accentMat);
+      mark.position.set(0, 3.8, 0);
+      g.add(mark);
+      maxHp = 460;
+      range = 340;
+      reloadTime = 1.25;
+    }
+
+    this.root.add(g);
+    this.fortifications.push({
+      id: fort.id,
+      label: fort.label,
+      type: fort.type,
+      fleet,
+      position: new THREE.Vector3(fort.x, y + 3.0, fort.z),
+      heading,
+      length: len,
+      hp: maxHp,
+      maxHp,
+      destroyed: false,
+      range,
+      reloadTime,
+      reloadTimer: 1 + Math.random() * 2,
+      mesh: g,
+      turretGroup,
+    });
+  }
+
+  private spawnLandingCraft(
+    fleet: FleetSide,
+    spawnX: number,
+    spawnZ: number,
+    beach: { x: number; z: number; inwardX: number; inwardZ: number },
+    cargo: GroundUnitType,
+    infantryWeapon?: InfantryWeaponType
+  ): void {
+    const g = new THREE.Group();
+    const hullMat = new THREE.MeshStandardMaterial({ color: 0x5c665d, roughness: 0.8 });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x2a2e33, roughness: 0.7 });
+    const accentMat = new THREE.MeshBasicMaterial({ color: fleet === 'teamA' ? 0xff6b4a : 0x38bdf8 });
+
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(6.2, 2.4, 17.5), hullMat);
+    hull.position.y = 1.2;
+    hull.castShadow = true;
+    g.add(hull);
+    const ramp = new THREE.Mesh(new THREE.BoxGeometry(5.6, 3.2, 0.7), darkMat);
+    ramp.position.set(0, 1.7, 9.0);
+    ramp.rotation.x = 0.18;
+    g.add(ramp);
+    const marker = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.3, 4.4), accentMat);
+    marker.position.set(0, 2.4, -1.5);
+    g.add(marker);
+
+    g.position.set(spawnX, 0.4, spawnZ);
+    this.root.add(g);
+
+    this.landingCraft.push({
+      id: this.nextId++,
+      fleet,
+      position: new THREE.Vector3(spawnX, 0.4, spawnZ),
+      targetBeach: beach,
+      cargo,
+      infantryWeapon,
+      speed: 38,
+      hp: 195,
+      alive: true,
+      wakeAccum: 0,
+      mesh: g,
+    });
+  }
+
+  private spawnGroundUnit(
+    type: GroundUnitType,
+    fleet: FleetSide,
+    x: number,
+    z: number,
+    label: string,
+    weapon?: InfantryWeaponType
+  ): void {
+    const y = Math.max(0.5, this.terrain.getTerrainHeight(x, z));
+    const g = new THREE.Group();
+    g.position.set(x, y, z);
+
+    const isRed = fleet === 'teamA';
+    const armorMat = new THREE.MeshStandardMaterial({
+      color: isRed ? 0x4f6142 : 0x73694f,
+      roughness: 0.82,
+    });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x26292d, roughness: 0.75 });
+    const accentMat = new THREE.MeshBasicMaterial({ color: isRed ? 0xff6b4a : 0x38bdf8 });
+
+    let turretGroup: THREE.Group | undefined;
+    const infWeapon: InfantryWeaponType | undefined =
+      type === 'infantry' ? weapon ?? INFANTRY_WEAPON_ROTATION[this.nextId % INFANTRY_WEAPON_ROTATION.length] : undefined;
+
+    if (type === 'tank') {
+      const body = new THREE.Mesh(new THREE.BoxGeometry(6.0, 2.7, 10.8), armorMat);
+      body.position.y = 1.8;
+      body.castShadow = true;
+      g.add(body);
+      for (const tx of [-3.2, 3.2]) {
+        const track = new THREE.Mesh(new THREE.BoxGeometry(1.25, 2.0, 11.0), darkMat);
+        track.position.set(tx, 1.0, 0);
+        g.add(track);
+      }
+      turretGroup = new THREE.Group();
+      turretGroup.position.set(0, 3.4, 0.4);
+      const tHead = new THREE.Mesh(new THREE.BoxGeometry(4.1, 2.0, 5.0), armorMat);
+      tHead.position.y = 1.0;
+      turretGroup.add(tHead);
+      const tMark = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.28, 2.7), accentMat);
+      tMark.position.y = 2.1;
+      turretGroup.add(tMark);
+      const barrelGeo = new THREE.CylinderGeometry(0.28, 0.34, 7.0, 6);
+      barrelGeo.rotateX(Math.PI / 2);
+      const barrel = new THREE.Mesh(barrelGeo, darkMat);
+      barrel.position.set(0, 1.05, 5.1);
+      turretGroup.add(barrel);
+      g.add(turretGroup);
+    } else if (type === 'artillery') {
+      turretGroup = new THREE.Group();
+      const shield = new THREE.Mesh(new THREE.BoxGeometry(5.6, 3.6, 0.7), armorMat);
+      shield.position.set(0, 2.2, 1.3);
+      turretGroup.add(shield);
+      const trail = new THREE.Mesh(new THREE.BoxGeometry(1.8, 1.0, 8.0), darkMat);
+      trail.position.set(0, 0.8, -2.8);
+      turretGroup.add(trail);
+      const bGeo = new THREE.CylinderGeometry(0.32, 0.46, 9.0, 7);
+      bGeo.rotateX(Math.PI / 2 - 0.35);
+      const barrel = new THREE.Mesh(bGeo, darkMat);
+      barrel.position.set(0, 3.6, 3.9);
+      turretGroup.add(barrel);
+      const mark = new THREE.Mesh(new THREE.SphereGeometry(0.95, 6, 6), accentMat);
+      mark.position.set(0, 4.7, 0);
+      turretGroup.add(mark);
+      g.add(turretGroup);
+    } else {
+      // 3D Infantry Squad with weapon-specific visual gear!
+      const offsets: Array<[number, number]> = [
+        [-3.6, -2.0],
+        [3.6, -2.0],
+        [-2.0, 2.8],
+        [2.4, 2.6],
+      ];
+      for (const [ox, oz] of offsets) {
+        const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.9, 2.8, 6), armorMat);
+        torso.position.set(ox, 1.5, oz);
+        g.add(torso);
+        const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.75, 6, 6), darkMat);
+        helmet.position.set(ox, 3.2, oz);
+        g.add(helmet);
+      }
+
+      // Weapon specialist prop in squad center
+      if (infWeapon === 'flamethrower') {
+        const tankMat = new THREE.MeshBasicMaterial({ color: 0xf97316 });
+        const fuelPack = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 2.2, 6), tankMat);
+        fuelPack.position.set(0, 2.1, 0);
+        g.add(fuelPack);
+      } else if (infWeapon === 'mortar') {
+        const tubeGeo = new THREE.CylinderGeometry(0.38, 0.45, 3.6, 6);
+        tubeGeo.rotateX(0.45);
+        const tube = new THREE.Mesh(tubeGeo, darkMat);
+        tube.position.set(0, 1.8, 0.4);
+        g.add(tube);
+      } else if (infWeapon === 'mg') {
+        const tripod = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.0, 3.2), darkMat);
+        tripod.position.set(0, 1.4, 1.2);
+        g.add(tripod);
+      } else if (infWeapon === 'grenade') {
+        const satchel = new THREE.Mesh(new THREE.SphereGeometry(0.85, 6, 6), new THREE.MeshBasicMaterial({ color: 0xfacc15 }));
+        satchel.position.set(0, 2.6, 0.8);
+        g.add(satchel);
+      }
+
+      // Color-coded squad marker pip above squad
+      const pip = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.3, 0.3), accentMat);
+      pip.position.set(0, 6.2, 0);
+      g.add(pip);
+    }
+
+    this.root.add(g);
+
+    let maxHp = 110;
+    let speed = 0;
+    let range = 360;
+    let reloadTime = 1.0;
+
+    if (type === 'tank') {
+      maxHp = isRed ? 275 : 210;
+      speed = 25;
+      range = 520;
+      reloadTime = 3.8;
+    } else if (type === 'artillery') {
+      maxHp = 135;
+      speed = 0;
+      range = 1750;
+      reloadTime = 6.5;
+    } else {
+      const baseInfHp = infWeapon === 'flamethrower' ? 135 : 115;
+      maxHp = isRed ? Math.round(baseInfHp * 1.35) : baseInfHp;
+      speed = infWeapon === 'mortar' ? 12.5 : 16.5;
+      if (infWeapon === 'mg') {
+        range = 360;
+        reloadTime = 0.85;
+      } else if (infWeapon === 'mortar') {
+        range = 600;
+        reloadTime = 4.2;
+      } else if (infWeapon === 'grenade') {
+        range = 190;
+        reloadTime = 2.4;
+      } else {
+        // flamethrower
+        range = 145;
+        reloadTime = 0.72;
+      }
+    }
+
+    this.groundUnits.push({
+      id: this.nextId++,
+      label,
+      fleet,
+      type,
+      weapon: infWeapon,
+      position: new THREE.Vector3(x, y, z),
+      heading: 0,
+      speed,
+      range,
+      reloadTime,
+      reloadTimer: 0.8 + Math.random() * 1.8,
+      hp: maxHp,
+      maxHp,
+      alive: true,
+      mesh: g,
+      turretGroup,
+    });
+  }
+
+  /**
+   * Used by threat-aware naval AI when there are no defending enemy ships:
+   * Destroyers / light ships check whether enemy coastal guns are still active before closing toward shore!
+   */
+  public getCoastalThreatInfo(attackerFleet: FleetSide): CoastalThreatInfo {
+    if (!this.mapConfig?.isAmphibious) {
+      return {
+        hasEnemyIsland: false,
+        activeBatteries: 0,
+        maxCoastalRange: 0,
+        islandCenter: null,
+        islandAvoidRadius: 0,
+      };
+    }
+
+    const enemyIslands = this.mapConfig.islands.filter((isl) => isl.owner !== attackerFleet);
+    if (enemyIslands.length === 0) {
+      return {
+        hasEnemyIsland: false,
+        activeBatteries: 0,
+        maxCoastalRange: 0,
+        islandCenter: null,
+        islandAvoidRadius: 0,
+      };
+    }
+
+    const primaryIsl = enemyIslands[0];
+    let activeBatteries = 0;
+    let maxCoastalRange = 0;
+    for (const cb of this.batteries) {
+      if (!cb.destroyed && cb.fleet !== attackerFleet) {
+        activeBatteries++;
+        if (cb.range > maxCoastalRange) maxCoastalRange = cb.range;
+      }
+    }
+
+    return {
+      hasEnemyIsland: true,
+      activeBatteries,
+      maxCoastalRange,
+      islandCenter: new THREE.Vector3(primaryIsl.x, 0, primaryIsl.z),
+      islandAvoidRadius: primaryIsl.avoidRadius,
+    };
+  }
+
+  public getNearestEnemyGroundTarget(
+    attackerFleet: FleetSide,
+    fromPos: THREE.Vector3,
+    maxGunRange?: number
+  ): GroundTargetInfo | null {
+    // 1. If maxGunRange is given, prioritize active Coastal Batteries INSIDE gun range first!
+    if (maxGunRange && maxGunRange > 0) {
+      let bestBatInRange: GroundTargetInfo | null = null;
+      let bestBatDist = maxGunRange * 0.98;
+      for (const cb of this.batteries) {
+        if (cb.destroyed || cb.fleet === attackerFleet) continue;
+        const d = fromPos.distanceTo(cb.position);
+        if (d < bestBatDist) {
+          bestBatDist = d;
+          bestBatInRange = { id: cb.id, label: cb.label, fleet: cb.fleet, position: cb.position, radius: 22 };
+        }
+      }
+      if (bestBatInRange) return bestBatInRange;
+
+      // 2. Next, engage enemy ground troops or airfields INSIDE gun range to cover landing forces!
+      let bestSupInRange: GroundTargetInfo | null = null;
+      let bestSupDist = maxGunRange * 0.98;
+      for (const gu of this.groundUnits) {
+        if (!gu.alive || gu.fleet === attackerFleet) continue;
+        const d = fromPos.distanceTo(gu.position);
+        if (d < bestSupDist) {
+          bestSupDist = d;
+          bestSupInRange = { id: `gu-${gu.id}`, label: gu.label, fleet: gu.fleet, position: gu.position, radius: 16 };
+        }
+      }
+      for (const af of this.airfields) {
+        if (af.destroyed || af.fleet === attackerFleet) continue;
+        const d = fromPos.distanceTo(af.position);
+        if (d < bestSupDist) {
+          bestSupDist = d;
+          bestSupInRange = { id: af.id, label: af.label, fleet: af.fleet, position: af.position, radius: 40 };
+        }
+      }
+      if (bestSupInRange) return bestSupInRange;
+    }
+
+    // 3. Fallback (nothing in range yet): guide ship toward nearest active Coastal Battery, then Airfield, then Ground Unit!
+    let best: GroundTargetInfo | null = null;
+    let bestDist = Infinity;
+
+    for (const cb of this.batteries) {
+      if (cb.destroyed || cb.fleet === attackerFleet) continue;
+      const d = fromPos.distanceTo(cb.position);
+      if (d < bestDist) {
+        bestDist = d;
+        best = { id: cb.id, label: cb.label, fleet: cb.fleet, position: cb.position, radius: 22 };
+      }
+    }
+    if (best) return best;
+
+    for (const af of this.airfields) {
+      if (af.destroyed || af.fleet === attackerFleet) continue;
+      const d = fromPos.distanceTo(af.position);
+      if (d < bestDist) {
+        bestDist = d;
+        best = { id: af.id, label: af.label, fleet: af.fleet, position: af.position, radius: 40 };
+      }
+    }
+
+    for (const gu of this.groundUnits) {
+      if (!gu.alive || gu.fleet === attackerFleet) continue;
+      const d = fromPos.distanceTo(gu.position);
+      if (d < bestDist) {
+        bestDist = d;
+        best = { id: `gu-${gu.id}`, label: gu.label, fleet: gu.fleet, position: gu.position, radius: 16 };
+      }
+    }
+
+    return best;
+  }
+
+  public checkProjectileImpact(
+    proj: Projectile,
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void
+  ): boolean {
+    if (!this.mapConfig?.isAmphibious) return false;
+    const terrainY = this.terrain.getTerrainHeight(proj.position.x, proj.position.z);
+
+    // 1. Direct hit on floating Landing Craft
+    for (const lc of this.landingCraft) {
+      if (!lc.alive || lc.fleet === proj.ownerFleet) continue;
+      if (proj.position.distanceTo(lc.position) <= 19) {
+        lc.hp -= 115 * Math.max(0.35, proj.spec.damage);
+        this.effects.spawnHitExplosion(lc.position, 'penetration', proj.spec.caliberMm);
+        if (lc.hp <= 0) {
+          lc.alive = false;
+          this.root.remove(lc.mesh);
+          onLog({
+            time: battleTime,
+            fleet: lc.fleet,
+            severity: 'hit',
+            text: `💥 1 艘两栖登陆艇在抢滩途中被炮火击沉！`,
+          });
+        }
+        return true;
+      }
+    }
+
+    // 2. Terrain impact (naval shell, aerial bomb, field artillery, or infantry mortar!)
+    if (!proj.isTorpedo && terrainY >= 0 && proj.position.y <= terrainY + 2.6) {
+      const impactPt = new THREE.Vector3(proj.position.x, terrainY + 1.0, proj.position.z);
+      if (proj.spec.caliberMm <= 85) {
+        this.effects.spawnMortarBlast(impactPt);
+      } else {
+        this.effects.spawnHitExplosion(
+          impactPt,
+          proj.spec.caliberMm >= 300 ? 'citadel' : 'penetration',
+          proj.spec.caliberMm
+        );
+      }
+
+      const blastR = proj.spec.caliberMm >= 300 ? 74 : proj.spec.caliberMm >= 150 ? 48 : 34;
+      const dmgPower = Math.max(0.24, proj.spec.damage);
+
+      for (const cb of this.batteries) {
+        if (cb.destroyed || cb.fleet === proj.ownerFleet) continue;
+        const d = impactPt.distanceTo(cb.position);
+        if (d <= blastR) {
+          const factor = 1 - (d / blastR) * 0.65;
+          cb.integrity = Math.max(0, cb.integrity - 0.34 * dmgPower * factor);
+          if (cb.integrity <= 0.05) {
+            cb.destroyed = true;
+            cb.integrity = 0;
+            this.effects.spawnHitExplosion(cb.position, 'detonation', 380);
+            onLog({
+              time: battleTime,
+              fleet: proj.ownerFleet,
+              severity: 'citadel',
+              text: `💥 炮火摧毁了 ${cb.label}！`,
+            });
+          }
+        }
+      }
+
+      for (const af of this.airfields) {
+        if (af.destroyed || af.fleet === proj.ownerFleet) continue;
+        const d = impactPt.distanceTo(af.position);
+        if (d <= blastR + 52) {
+          af.integrity = Math.max(0, af.integrity - 0.22 * dmgPower);
+          if (af.integrity <= 0.05) {
+            af.destroyed = true;
+            af.integrity = 0;
+            this.effects.spawnHitExplosion(af.position, 'detonation', 406);
+            onLog({
+              time: battleTime,
+              fleet: proj.ownerFleet,
+              severity: 'citadel',
+              text: `💥 ${af.label} 跑道与机库被炸毁，停止起降！`,
+            });
+          }
+        }
+      }
+
+      for (const fort of this.fortifications) {
+        if (fort.destroyed || fort.fleet === proj.ownerFleet) continue;
+        const d = impactPt.distanceTo(fort.position);
+        if (d <= blastR + 12) {
+          const factor = 1 - (d / (blastR + 12)) * 0.6;
+          fort.hp -= 125 * dmgPower * factor;
+          if (fort.hp <= 0) {
+            fort.destroyed = true;
+            this.effects.spawnHitExplosion(fort.position, 'citadel', 203);
+            onLog({
+              time: battleTime,
+              fleet: proj.ownerFleet,
+              severity: 'hit',
+              text: `💥 炮火摧毁了 ${fort.label}！`,
+            });
+          }
+        }
+      }
+
+      for (const gu of this.groundUnits) {
+        if (!gu.alive || gu.fleet === proj.ownerFleet) continue;
+        const d = impactPt.distanceTo(gu.position);
+        if (d <= blastR) {
+          const coverMult = this.getTrenchCoverMultiplier(gu);
+          gu.hp -= 92 * dmgPower * coverMult * (1 - (d / blastR) * 0.55);
+          if (gu.hp <= 0) {
+            gu.alive = false;
+            this.root.remove(gu.mesh);
+            onLog({
+              time: battleTime,
+              fleet: proj.ownerFleet,
+              severity: 'hit',
+              text: `💥 ${gu.label} 在炮火打击下阵亡/被毁！`,
+            });
+          }
+        }
+      }
+
+      return true;
+    }
+
+    return false;
+  }
+
+  private getTrenchCoverMultiplier(gu: GroundUnitRuntime): number {
+    if (gu.type !== 'infantry') return 1.0;
+    for (const f of this.fortifications) {
+      if (f.destroyed || f.type !== 'trench' || f.fleet !== gu.fleet) continue;
+      if (gu.position.distanceTo(f.position) <= Math.max(55, f.length * 0.95)) {
+        return 0.50; // 50% damage reduction while sheltered in friendly defensive trenches!
+      }
+    }
+    return 1.0;
+  }
+
+  public update(
+    dt: number,
+    battleTime: number,
+    teamA: Battleship[],
+    teamB: Battleship[],
+    onLog: (entry: BattleLogEntry) => void,
+    findEnemyAircraft?: (
+      friendlyFleet: FleetSide,
+      fromPos: THREE.Vector3,
+      maxRange: number
+    ) => { position: THREE.Vector3; velocity: THREE.Vector3 } | null
+  ): { shoreShells: ShoreFiredShell[]; airLaunches: AirfieldLaunchEvent[]; aaFires: LandAAFireEvent[] } {
+    const shoreShells: ShoreFiredShell[] = [];
+    const airLaunches: AirfieldLaunchEvent[] = [];
+    const aaFires: LandAAFireEvent[] = [];
+
+    if (!this.mapConfig?.isAmphibious) return { shoreShells, airLaunches, aaFires };
+
+    const attackerFleet = this.mapConfig.amphibiousAttacker ?? 'teamA';
+    const defenderFleet: FleetSide = attackerFleet === 'teamA' ? 'teamB' : 'teamA';
+    const attackerShips = (attackerFleet === 'teamA' ? teamA : teamB).filter((s) => s.statusState === 'combat');
+    const summaryNow = this.getSummary();
+
+    // 1. Dispatch Amphibious Landing Craft Waves (tanks, artillery & multi-weapon Marine squads!)
+    const currentAttackerGround = this.groundUnits.filter((g) => g.alive && g.fleet === attackerFleet).length;
+    if (attackerShips.length > 0 && !summaryNow.islandConquered && currentAttackerGround < 18 && this.landingCraft.length < 8) {
+      this.waveTimer -= dt;
+      if (this.waveTimer <= 0) {
+        this.waveTimer = Math.max(6, this.battleConfig.amphibious.landingWaveIntervalSec);
+        this.wavesDispatched++;
+        const targetIslands = this.mapConfig.islands.filter(
+          (isl) => isl.owner !== attackerFleet && isl.beaches.length > 0
+        );
+        if (targetIslands.length > 0) {
+          const isl = targetIslands[this.wavesDispatched % targetIslands.length];
+          const cargoOrder: GroundUnitType[] = ['infantry', 'tank', 'infantry', 'infantry', 'artillery'];
+          isl.beaches.forEach((beach, idx) => {
+            const outX = beach.x - beach.inwardX;
+            const outZ = beach.z - beach.inwardZ;
+            const outLen = Math.hypot(outX, outZ) || 1;
+            const spawnX = beach.x + (outX / outLen) * 320 + (Math.random() - 0.5) * 55;
+            const spawnZ = beach.z + (outZ / outLen) * 320 + (Math.random() - 0.5) * 55;
+            const cargo = cargoOrder[(this.wavesDispatched + idx) % cargoOrder.length];
+            const weapon =
+              cargo === 'infantry'
+                ? INFANTRY_WEAPON_ROTATION[(this.wavesDispatched * 2 + idx) % INFANTRY_WEAPON_ROTATION.length]
+                : undefined;
+            this.spawnLandingCraft(attackerFleet, spawnX, spawnZ, beach, cargo, weapon);
+          });
+          onLog({
+            time: battleTime,
+            fleet: attackerFleet,
+            severity: 'info',
+            text: `🚤 第 ${this.wavesDispatched} 波两栖登陆艇（携谢尔曼坦克、喷火工兵、迫击炮/手榴弹/机枪班）向 ${isl.name} 抢滩！`,
+          });
+        }
+      }
+    }
+
+    // 1b. Defender Reserve Counter-Attacks from remaining held Capture Points!
+    const heldDefenderCPs = this.capturePoints.filter((cp) => cp.owner === defenderFleet);
+    const currentDefenderGround = this.groundUnits.filter((g) => g.alive && g.fleet === defenderFleet).length;
+    if (heldDefenderCPs.length > 0 && this.defenderReservesLeft > 0 && currentDefenderGround < 16 && !summaryNow.islandConquered) {
+      this.defenderReinforceTimer -= dt;
+      if (this.defenderReinforceTimer <= 0) {
+        this.defenderReinforceTimer = 17.5;
+        this.defenderReinforceCount++;
+        const spawnCP = heldDefenderCPs[this.defenderReinforceCount % heldDefenderCPs.length];
+        const batch = Math.min(2, this.defenderReservesLeft);
+        this.defenderReservesLeft -= batch;
+        for (let k = 0; k < batch; k++) {
+          const isTank = k === 0 && this.defenderReinforceCount % 3 === 0;
+          const ang = Math.random() * Math.PI * 2;
+          const sx = spawnCP.position.x + Math.cos(ang) * 42;
+          const sz = spawnCP.position.z + Math.sin(ang) * 42;
+          if (isTank) {
+            this.spawnGroundUnit('tank', defenderFleet, sx, sz, `守岛反击九七式坦克`);
+          } else {
+            const w = INFANTRY_WEAPON_ROTATION[(this.defenderReinforceCount + k) % INFANTRY_WEAPON_ROTATION.length];
+            const wName =
+              w === 'flamethrower' ? '喷火反击班' : w === 'mortar' ? '迫击炮支援班' : w === 'grenade' ? '手榴弹敢死班' : '重机枪增援班';
+            this.spawnGroundUnit('infantry', defenderFleet, sx, sz, `守岛坑道${wName}`, w);
+          }
+        }
+        onLog({
+          time: battleTime,
+          fleet: defenderFleet,
+          severity: 'info',
+          text: `🪖 守军从据点 [${spawnCP.code}] ${spawnCP.name} 地下坑道派出 ${batch} 支预备队反扑（剩余预备队 ${this.defenderReservesLeft}）！`,
+        });
+      }
+    }
+
+    // 2. Step Landing Craft -> Beach Landing & Unloading
+    for (let i = this.landingCraft.length - 1; i >= 0; i--) {
+      const lc = this.landingCraft[i];
+      if (!lc.alive) {
+        this.landingCraft.splice(i, 1);
+        continue;
+      }
+
+      const dx = lc.targetBeach.x - lc.position.x;
+      const dz = lc.targetBeach.z - lc.position.z;
+      const dist = Math.hypot(dx, dz);
+      const heading = Math.atan2(dx, dz);
+
+      lc.position.x += Math.sin(heading) * lc.speed * dt;
+      lc.position.z += Math.cos(heading) * lc.speed * dt;
+      lc.mesh.position.copy(lc.position);
+      lc.mesh.rotation.y = heading;
+
+      lc.wakeAccum += dt;
+      if (lc.wakeAccum >= 0.25) {
+        lc.wakeAccum = 0;
+        this.effects.spawnWake(lc.position, 6);
+      }
+
+      const groundH = this.terrain.getTerrainHeight(lc.position.x, lc.position.z);
+      if (dist < 26 || groundH >= 0.5) {
+        const unloadX = THREE.MathUtils.lerp(lc.position.x, lc.targetBeach.inwardX, 0.38);
+        const unloadZ = THREE.MathUtils.lerp(lc.position.z, lc.targetBeach.inwardZ, 0.38);
+        let unitLabel = '海军陆战队步兵班';
+        if (lc.cargo === 'tank') {
+          unitLabel = 'M4 谢尔曼登陆坦克';
+        } else if (lc.cargo === 'artillery') {
+          unitLabel = '105mm 登陆野战炮';
+        } else {
+          unitLabel =
+            lc.infantryWeapon === 'flamethrower'
+              ? '陆战队 M2 喷火工兵班'
+              : lc.infantryWeapon === 'mortar'
+              ? '陆战队 60mm 迫击炮班'
+              : lc.infantryWeapon === 'grenade'
+              ? '陆战队手榴弹突击班'
+              : '陆战队重机枪火力班';
+        }
+        this.spawnGroundUnit(lc.cargo, lc.fleet, unloadX, unloadZ, unitLabel, lc.infantryWeapon);
+        this.root.remove(lc.mesh);
+        this.landingCraft.splice(i, 1);
+      }
+    }
+
+    // 3. Battlefield V–Style Multi-Point Capture Logic!
+    const capSpeed = Math.max(0.25, this.battleConfig.amphibious.captureSpeed);
+    for (const cp of this.capturePoints) {
+      let redWeight = 0;
+      let blueWeight = 0;
+      for (const gu of this.groundUnits) {
+        if (!gu.alive || gu.type === 'artillery') continue;
+        const d = Math.hypot(gu.position.x - cp.position.x, gu.position.z - cp.position.z);
+        if (d <= cp.radius) {
+          const w = gu.type === 'tank' ? 1.5 : 1.0;
+          if (gu.fleet === 'teamA') redWeight += w;
+          else blueWeight += w;
+        }
+      }
+
+      cp.contested = redWeight > 0 && blueWeight > 0;
+      const prevOwner = cp.owner;
+
+      if (!cp.contested && redWeight !== blueWeight) {
+        const net = THREE.MathUtils.clamp(redWeight - blueWeight, -4, 4);
+        cp.progress = THREE.MathUtils.clamp(cp.progress + net * 0.048 * capSpeed * dt, -1, 1);
+
+        if (cp.progress >= 0.99 && cp.owner !== 'teamA') {
+          cp.owner = 'teamA';
+          onLog({
+            time: battleTime,
+            fleet: 'teamA',
+            severity: 'sink',
+            text: `🚩 红方陆军成功攻占战略据点 [${cp.code}] ${cp.name}！`,
+          });
+        } else if (cp.progress <= -0.99 && cp.owner !== 'teamB') {
+          cp.owner = 'teamB';
+          onLog({
+            time: battleTime,
+            fleet: 'teamB',
+            severity: 'sink',
+            text: `🚩 蓝方守军成功夺回战略据点 [${cp.code}] ${cp.name}！`,
+          });
+        } else if (Math.abs(cp.progress) < 0.08 && prevOwner !== 'neutral') {
+          cp.owner = 'neutral';
+          onLog({
+            time: battleTime,
+            fleet: net > 0 ? 'teamA' : 'teamB',
+            severity: 'info',
+            text: `⚡ 据点 [${cp.code}] ${cp.name} 已被清空，进入中立争夺！`,
+          });
+        }
+      }
+
+      // Sync 3D flagpole height & ring glow color live!
+      const strength = Math.abs(cp.progress);
+      cp.flagMesh.position.y = THREE.MathUtils.lerp(12, cp.poleHeight - 10, strength);
+      const colHex = cp.contested
+        ? 0xfacc15
+        : cp.progress > 0.12
+        ? 0xff5a3d
+        : cp.progress < -0.12
+        ? 0x38bdf8
+        : 0xe2e8f0;
+      (cp.flagMesh.material as THREE.MeshBasicMaterial).color.setHex(colHex);
+      (cp.ringLine.material as THREE.LineBasicMaterial).color.setHex(colHex);
+    }
+
+    // 4. Coastal Defense Batteries Fire at Enemy Warships & Landing Craft
+    for (const cb of this.batteries) {
+      if (cb.destroyed) continue;
+      if (cb.reloadTimer > 0) cb.reloadTimer -= dt;
+
+      const enemyShips = (cb.fleet === 'teamA' ? teamB : teamA).filter((s) => !s.isSinking());
+      let targetPos: THREE.Vector3 | null = null;
+      let targetVel = new THREE.Vector3();
+      let bestDist = cb.range;
+
+      for (const s of enemyShips) {
+        const d = cb.position.distanceTo(s.position);
+        if (d < bestDist) {
+          bestDist = d;
+          targetPos = s.position.clone().add(new THREE.Vector3(0, s.config.freeboard * 0.5, 0));
+          targetVel = s.velocity.clone();
+        }
+      }
+      for (const lc of this.landingCraft) {
+        if (!lc.alive || lc.fleet === cb.fleet) continue;
+        const d = cb.position.distanceTo(lc.position);
+        if (d < bestDist * 0.72) {
+          bestDist = d;
+          targetPos = lc.position.clone();
+          targetVel.set(0, 0, 0);
+        }
+      }
+
+      if (!targetPos) continue;
+
+      const shellSpec: TurretSpec = {
+        id: cb.id,
+        label: cb.label,
+        category: 'main',
+        caliberMm: cb.caliberMm,
+        barrels: 2,
+        shellType: cb.caliberMm >= 200 ? 'AP' : 'HE',
+        position: [0, 0, 0],
+        restYaw: 0,
+        arcHalfWidth: Math.PI,
+        minRange: 100,
+        maxRange: cb.range,
+        reloadTime: cb.reloadTime,
+        muzzleVelocity: 580,
+        dragCoeff: 0.00013,
+        damage: cb.caliberMm >= 300 ? 0.95 : cb.caliberMm >= 200 ? 0.62 : 0.36,
+        penetrationMm: cb.caliberMm >= 300 ? 460 : cb.caliberMm >= 200 ? 280 : 105,
+        fireChance: 0.18,
+        floodChance: 0.25,
+        // Fixed concrete foundations + surveyed elevation rangefinders -> much tighter accuracy than rolling ships!
+        dispersionRad: 0.0085,
+        traverseSpeed: 0.5,
+        elevationSpeed: 0.5,
+        maxElevation: 0.62,
+        barrelLength: 13,
+        turretScale: 1,
+      };
+
+      const sol = solveBallisticSolution(cb.position, targetPos, targetVel, shellSpec);
+      if (!sol.valid) continue;
+
+      cb.turretGroup.rotation.y = sol.worldYaw;
+      cb.barrelGroup.rotation.x = -sol.pitch;
+
+      if (cb.reloadTimer <= 0) {
+        cb.reloadTimer = cb.reloadTime * (0.9 + Math.random() * 0.2);
+        for (let b = 0; b < 2; b++) {
+          const yaw = sol.worldYaw + (Math.random() - 0.5) * shellSpec.dispersionRad;
+          const pitch = Math.max(0.02, sol.pitch + (Math.random() - 0.5) * shellSpec.dispersionRad * 0.38);
+          const hv = Math.cos(pitch) * shellSpec.muzzleVelocity;
+          const vel = new THREE.Vector3(Math.sin(yaw) * hv, Math.sin(pitch) * shellSpec.muzzleVelocity, Math.cos(yaw) * hv);
+          const muzzle = cb.position.clone().addScaledVector(vel.clone().normalize(), 13);
+          this.effects.spawnMuzzleFlash(muzzle, vel.clone().normalize(), cb.caliberMm);
+          shoreShells.push({ fleet: cb.fleet, label: cb.label, muzzlePos: muzzle, velocity: vel, spec: shellSpec });
+        }
+      }
+    }
+
+    // 5. Island Airfields Launch Land-Based Fighters & Bombers (and flip ownership if airfield CP is captured!)
+    for (const af of this.airfields) {
+      if (af.destroyed) {
+        af.smokeAccum += dt;
+        if (af.smokeAccum >= 0.35) {
+          af.smokeAccum = 0;
+          this.effects.spawnFirePlume(af.position);
+        }
+        continue;
+      }
+
+      // Sync airfield ownership with nearest capture point if co-located!
+      const nearCP = this.capturePoints.find(
+        (cp) => cp.position.distanceTo(af.position) < cp.radius + 30
+      );
+      if (nearCP && nearCP.owner !== 'neutral' && nearCP.owner !== af.fleet) {
+        af.fleet = nearCP.owner;
+        af.capturedBy = nearCP.owner;
+        (af.flagMesh.material as THREE.MeshBasicMaterial).color.setHex(
+          af.fleet === 'teamA' ? 0xff6b4a : 0x38bdf8
+        );
+        onLog({
+          time: battleTime,
+          fleet: af.fleet,
+          severity: 'sink',
+          text: `✈ 随着据点 [${nearCP.code}] 易手，${af.label} 已被接管！`,
+        });
+      }
+
+      const enemyShips = (af.fleet === 'teamA' ? teamB : teamA).filter((s) => !s.isSinking());
+      if (enemyShips.length === 0) continue;
+
+      af.fighterTimer -= dt;
+      if (af.fighterTimer <= 0 && af.fighterReserve > 0) {
+        const cnt = Math.min(2, af.fighterReserve);
+        af.fighterReserve -= cnt;
+        af.fighterTimer = 26;
+        airLaunches.push({
+          fleet: af.fleet,
+          label: af.label,
+          position: af.position.clone(),
+          heading: af.heading,
+          role: 'fighter',
+          count: cnt,
+          target: null,
+        });
+      }
+
+      af.launchTimer -= dt;
+      const totalStrike = af.diveBomberReserve + af.torpBomberReserve;
+      if (af.launchTimer <= 0 && totalStrike > 0) {
+        let role: 'dive_bomber' | 'torp_bomber' = af.nextStrikeRole;
+        if (role === 'dive_bomber' && af.diveBomberReserve <= 0) role = 'torp_bomber';
+        if (role === 'torp_bomber' && af.torpBomberReserve <= 0) role = 'dive_bomber';
+
+        const cnt = role === 'dive_bomber' ? Math.min(3, af.diveBomberReserve) : Math.min(3, af.torpBomberReserve);
+        if (cnt > 0) {
+          if (role === 'dive_bomber') af.diveBomberReserve -= cnt;
+          else af.torpBomberReserve -= cnt;
+          af.nextStrikeRole = role === 'dive_bomber' ? 'torp_bomber' : 'dive_bomber';
+          af.launchTimer = 24;
+          const target = enemyShips[Math.floor(Math.random() * enemyShips.length)];
+          airLaunches.push({
+            fleet: af.fleet,
+            label: af.label,
+            position: af.position.clone(),
+            heading: af.heading,
+            role,
+            count: cnt,
+            target,
+          });
+        }
+      }
+    }
+
+    // 5b. Land Fortifications & Trenches Combat (Pillboxes, AT Bunkers, AA Flak Forts, Trenches!)
+    for (const fort of this.fortifications) {
+      if (fort.destroyed) {
+        if (Math.random() < dt * 1.4) this.effects.spawnFirePlume(fort.position);
+        continue;
+      }
+      if (fort.reloadTimer > 0) fort.reloadTimer -= dt;
+
+      if (fort.type === 'aa_fort') {
+        // AA Flak Fort engages hostile aircraft overhead with real 3D timed-fuze AA shells!
+        if (findEnemyAircraft) {
+          const plane = findEnemyAircraft(fort.fleet, fort.position, fort.range);
+          if (plane) {
+            if (fort.turretGroup) {
+              fort.turretGroup.rotation.y =
+                Math.atan2(plane.position.x - fort.position.x, plane.position.z - fort.position.z) - fort.heading;
+            }
+            if (fort.reloadTimer <= 0) {
+              fort.reloadTimer = fort.reloadTime * (0.85 + Math.random() * 0.3);
+              aaFires.push({
+                fleet: fort.fleet,
+                label: fort.label,
+                origin: fort.position.clone().add(new THREE.Vector3(0, 3.5, 0)),
+                targetPos: plane.position,
+                targetVel: plane.velocity,
+              });
+            }
+          }
+        }
+        continue;
+      }
+
+      // Pillboxes, AT Bunkers & Trenches engage approaching enemy ground units & landing craft!
+      let bestU: GroundUnitRuntime | null = null;
+      let bestLC: LandingCraftRuntime | null = null;
+      let bestD = fort.range;
+
+      for (const gu of this.groundUnits) {
+        if (!gu.alive || gu.fleet === fort.fleet) continue;
+        const d = fort.position.distanceTo(gu.position);
+        // AT Bunkers strongly prioritize tanks!
+        const weight = fort.type === 'at_bunker' && gu.type === 'tank' ? 0.55 : 1.0;
+        if (d * weight < bestD) {
+          bestD = d;
+          bestU = gu;
+          bestLC = null;
+        }
+      }
+      if (fort.type === 'at_bunker' || fort.type === 'pillbox') {
+        for (const lc of this.landingCraft) {
+          if (!lc.alive || lc.fleet === fort.fleet) continue;
+          const d = fort.position.distanceTo(lc.position);
+          if (d < bestD) {
+            bestD = d;
+            bestU = null;
+            bestLC = lc;
+          }
+        }
+      }
+
+      const tgtPos = bestU?.position ?? bestLC?.position ?? null;
+      if (!tgtPos) continue;
+
+      if (fort.turretGroup) {
+        fort.turretGroup.rotation.y =
+          Math.atan2(tgtPos.x - fort.position.x, tgtPos.z - fort.position.z) - fort.heading;
+      }
+
+      if (fort.reloadTimer <= 0) {
+        fort.reloadTimer = fort.reloadTime * (0.85 + Math.random() * 0.3);
+        const origin = fort.position.clone().add(new THREE.Vector3(0, 2.2, 0));
+        const dir = tgtPos.clone().sub(origin).normalize();
+        this.effects.spawnAirTracer(origin, dir, fort.fleet);
+        if (fort.type === 'at_bunker') {
+          this.effects.spawnMuzzleFlash(origin, dir, 75);
+        }
+
+        const dmg = fort.type === 'at_bunker' ? 62 : fort.type === 'pillbox' ? 22 : 14;
+        if (bestU) {
+          const armorMult =
+            fort.type === 'at_bunker'
+              ? bestU.type === 'tank'
+                ? 1.5
+                : 0.75
+              : bestU.type === 'tank'
+              ? 0.2
+              : 1.0;
+          const coverMult = this.getTrenchCoverMultiplier(bestU);
+          bestU.hp -= dmg * armorMult * coverMult * (0.8 + Math.random() * 0.4);
+          if (bestU.hp <= 0) {
+            bestU.alive = false;
+            this.root.remove(bestU.mesh);
+            this.effects.spawnHitExplosion(bestU.position, 'penetration', fort.type === 'at_bunker' ? 75 : 30);
+          }
+        } else if (bestLC) {
+          bestLC.hp -= dmg * 1.1;
+          if (bestLC.hp <= 0) {
+            bestLC.alive = false;
+            this.root.remove(bestLC.mesh);
+            this.effects.spawnHitExplosion(bestLC.position, 'penetration', 75);
+          }
+        }
+      }
+    }
+
+    // 6. Multi-Weapon Ground Combat & Capture Point Push AI!
+    this.groundSmokeAccum += dt;
+    const emitDestroyedSmoke = this.groundSmokeAccum >= 0.35;
+    if (emitDestroyedSmoke) this.groundSmokeAccum = 0;
+
+    if (emitDestroyedSmoke) {
+      for (const cb of this.batteries) {
+        if (cb.destroyed) this.effects.spawnFirePlume(cb.position);
+      }
+    }
+
+    for (let i = this.groundUnits.length - 1; i >= 0; i--) {
+      const gu = this.groundUnits[i];
+      if (!gu.alive) {
+        this.groundUnits.splice(i, 1);
+        continue;
+      }
+
+      if (gu.reloadTimer > 0) gu.reloadTimer -= dt;
+
+      // A. Find nearest hostile ground unit / coastal battery / fortification / landing craft within engagement scan
+      let targetPos: THREE.Vector3 | null = null;
+      let targetUnit: GroundUnitRuntime | null = null;
+      let targetBattery: CoastalBatteryRuntime | null = null;
+      let targetFort: FortificationRuntime | null = null;
+      let targetLC: LandingCraftRuntime | null = null;
+      let combatDist = Infinity;
+
+      for (const other of this.groundUnits) {
+        if (!other.alive || other.fleet === gu.fleet) continue;
+        const d = gu.position.distanceTo(other.position);
+        if (d < combatDist) {
+          combatDist = d;
+          targetPos = other.position;
+          targetUnit = other;
+          targetBattery = null;
+          targetFort = null;
+          targetLC = null;
+        }
+      }
+      for (const cb of this.batteries) {
+        if (cb.destroyed || cb.fleet === gu.fleet) continue;
+        const d = gu.position.distanceTo(cb.position);
+        // Flamethrowers & tanks eagerly assault bunkers!
+        const prioBonus = gu.weapon === 'flamethrower' ? 0.65 : 1.0;
+        if (d * prioBonus < combatDist) {
+          combatDist = d;
+          targetPos = cb.position;
+          targetUnit = null;
+          targetBattery = cb;
+          targetFort = null;
+          targetLC = null;
+        }
+      }
+      for (const fort of this.fortifications) {
+        if (fort.destroyed || fort.fleet === gu.fleet) continue;
+        const d = gu.position.distanceTo(fort.position);
+        const prioBonus = gu.weapon === 'flamethrower' ? 0.6 : gu.type === 'tank' ? 0.85 : 1.05;
+        if (d * prioBonus < combatDist) {
+          combatDist = d;
+          targetPos = fort.position;
+          targetUnit = null;
+          targetBattery = null;
+          targetFort = fort;
+          targetLC = null;
+        }
+      }
+      if (gu.type !== 'infantry' || gu.weapon === 'mg') {
+        for (const lc of this.landingCraft) {
+          if (!lc.alive || lc.fleet === gu.fleet) continue;
+          const d = gu.position.distanceTo(lc.position);
+          if (d < combatDist && d < gu.range) {
+            combatDist = d;
+            targetPos = lc.position;
+            targetUnit = null;
+            targetBattery = null;
+            targetLC = lc;
+          }
+        }
+      }
+
+      // B. Choose Strategic Movement Goal (BFV Sector-by-Sector Push & Garrison Defense!)
+      let moveTarget: THREE.Vector3 | null = null;
+      if (gu.speed > 0 && this.capturePoints.length > 0) {
+        // Priority 1: nearest Capture Point NOT securely owned by my fleet (or contested!)
+        let bestCP: CapturePointRuntime | null = null;
+        let bestCPDist = Infinity;
+        for (const cp of this.capturePoints) {
+          const needsAction = cp.owner !== gu.fleet || cp.contested;
+          if (!needsAction) continue;
+          const d = gu.position.distanceTo(cp.position);
+          if (d < bestCPDist) {
+            bestCPDist = d;
+            bestCP = cp;
+          }
+        }
+        if (bestCP) {
+          moveTarget = bestCP.position;
+        }
+      }
+
+      // Defenders hold their assigned sector until attackers enter their sector (< 620m) or a capture point is contested/lost!
+      const isSectorDefender = gu.fleet === defenderFleet && moveTarget === null;
+      const engageClose =
+        targetPos !== null &&
+        combatDist <= (isSectorDefender ? 580 : Math.max(gu.range * 0.95, 240));
+      const navTarget = engageClose ? targetPos : moveTarget;
+
+      if (navTarget && gu.speed > 0) {
+        const navDist = gu.position.distanceTo(navTarget);
+        const stopDist = engageClose
+          ? gu.weapon === 'flamethrower'
+            ? 85
+            : gu.weapon === 'grenade'
+            ? 125
+            : gu.type === 'tank'
+            ? 175
+            : 165
+          : 55;
+        if (navDist > stopDist) {
+          const moveYaw = Math.atan2(navTarget.x - gu.position.x, navTarget.z - gu.position.z);
+          const nextX = gu.position.x + Math.sin(moveYaw) * gu.speed * dt;
+          const nextZ = gu.position.z + Math.cos(moveYaw) * gu.speed * dt;
+          const nextH = this.terrain.getTerrainHeight(nextX, nextZ);
+          if (nextH >= 0.4) {
+            gu.heading = moveYaw;
+            gu.position.set(nextX, nextH, nextZ);
+            gu.mesh.position.copy(gu.position);
+            gu.mesh.rotation.y = gu.heading;
+          }
+        }
+      }
+
+      if (!targetPos) continue;
+
+      const aimYaw = Math.atan2(targetPos.x - gu.position.x, targetPos.z - gu.position.z);
+      if (gu.turretGroup) {
+        gu.turretGroup.rotation.y = aimYaw - gu.heading;
+      }
+
+      // C. Weapon-Specific Firing & VFX!
+      if (combatDist <= gu.range && gu.reloadTimer <= 0) {
+        gu.reloadTimer = gu.reloadTime * (0.85 + Math.random() * 0.3);
+        const fireOrigin = gu.position.clone().add(new THREE.Vector3(0, 3.4, 0));
+        const dir = targetPos.clone().sub(fireOrigin).normalize();
+
+        if (gu.type === 'artillery' || gu.weapon === 'mortar') {
+          // Real parabolic artillery or 60mm/81mm mortar shells!
+          const isMortar = gu.weapon === 'mortar';
+          const shellSpec: TurretSpec = {
+            id: `land-${gu.id}`,
+            label: gu.label,
+            category: 'secondary',
+            caliberMm: isMortar ? 81 : 120,
+            barrels: 1,
+            shellType: 'HE',
+            position: [0, 0, 0],
+            restYaw: 0,
+            arcHalfWidth: Math.PI,
+            minRange: 65,
+            maxRange: gu.range,
+            reloadTime: gu.reloadTime,
+            muzzleVelocity: isMortar ? 235 : 390,
+            dragCoeff: 0.00028,
+            damage: isMortar ? 0.32 : 0.40,
+            penetrationMm: isMortar ? 25 : 65,
+            fireChance: 0.14,
+            floodChance: 0.02,
+            dispersionRad: isMortar ? 0.045 : 0.032,
+            traverseSpeed: 0.8,
+            elevationSpeed: 0.8,
+            maxElevation: 0.78,
+            barrelLength: 5,
+            turretScale: 1,
+          };
+          const sol = solveBallisticSolution(fireOrigin, targetPos, new THREE.Vector3(), shellSpec);
+          if (sol.valid) {
+            const yaw = sol.worldYaw + (Math.random() - 0.5) * shellSpec.dispersionRad;
+            const pitch = Math.max(0.12, sol.pitch + (Math.random() - 0.5) * 0.035);
+            const hv = Math.cos(pitch) * shellSpec.muzzleVelocity;
+            const vel = new THREE.Vector3(
+              Math.sin(yaw) * hv,
+              Math.sin(pitch) * shellSpec.muzzleVelocity,
+              Math.cos(yaw) * hv
+            );
+            this.effects.spawnMuzzleFlash(fireOrigin, dir, shellSpec.caliberMm);
+            shoreShells.push({ fleet: gu.fleet, label: gu.label, muzzlePos: fireOrigin, velocity: vel, spec: shellSpec });
+          }
+        } else if (gu.weapon === 'flamethrower') {
+          // Continuous liquid napalm stream — devastating vs bunkers & entrenched infantry!
+          this.effects.spawnFlamethrowerJet(fireOrigin, dir);
+          if (targetUnit) {
+            targetUnit.hp -= (targetUnit.type === 'infantry' ? 32 : 14) * (0.85 + Math.random() * 0.35);
+            if (targetUnit.hp <= 0) {
+              targetUnit.alive = false;
+              this.root.remove(targetUnit.mesh);
+              this.effects.spawnFirePlume(targetUnit.position);
+            }
+          } else if (targetBattery) {
+            targetBattery.integrity = Math.max(0, targetBattery.integrity - 0.24);
+            this.effects.spawnFirePlume(targetBattery.position);
+            if (targetBattery.integrity <= 0.05) {
+              targetBattery.destroyed = true;
+              this.effects.spawnHitExplosion(targetBattery.position, 'citadel', 150);
+              onLog({
+                time: battleTime,
+                fleet: gu.fleet,
+                severity: 'citadel',
+                text: `🔥 ${gu.label} 使用喷火器肃清并拔除了 ${targetBattery.label}！`,
+              });
+            }
+          } else if (targetFort) {
+            targetFort.hp -= 52; // Flamethrowers melt pillboxes & trenches!
+            this.effects.spawnFirePlume(targetFort.position);
+            if (targetFort.hp <= 0) {
+              targetFort.destroyed = true;
+              this.effects.spawnHitExplosion(targetFort.position, 'penetration', 120);
+              onLog({
+                time: battleTime,
+                fleet: gu.fleet,
+                severity: 'hit',
+                text: `🔥 ${gu.label} 烧毁并拔除了 ${targetFort.label}！`,
+              });
+            }
+          }
+        } else if (gu.weapon === 'grenade') {
+          // Short-range lobbed hand grenade with AoE fragmentation splash!
+          this.effects.spawnGrenadeBurst(targetPos);
+          for (const other of this.groundUnits) {
+            if (!other.alive || other.fleet === gu.fleet) continue;
+            const splashD = other.position.distanceTo(targetPos);
+            if (splashD <= 45) {
+              const mult = other.type === 'tank' ? 0.35 : 1.0;
+              other.hp -= 36 * mult * (1 - splashD / 65);
+              if (other.hp <= 0) {
+                other.alive = false;
+                this.root.remove(other.mesh);
+              }
+            }
+          }
+          if (targetBattery) {
+            targetBattery.integrity = Math.max(0, targetBattery.integrity - 0.14);
+            if (targetBattery.integrity <= 0.05) {
+              targetBattery.destroyed = true;
+              this.effects.spawnHitExplosion(targetBattery.position, 'citadel', 150);
+              onLog({
+                time: battleTime,
+                fleet: gu.fleet,
+                severity: 'citadel',
+                text: `💣 ${gu.label} 投掷手榴弹炸毁了 ${targetBattery.label}！`,
+              });
+            }
+          }
+        } else {
+          // Tank 75mm cannon OR Heavy Machine Gun rapid burst!
+          this.effects.spawnAirTracer(fireOrigin, dir, gu.fleet);
+          if (gu.type === 'tank') {
+            this.effects.spawnMuzzleFlash(fireOrigin, dir, 75);
+          } else {
+            // MG fires twin tracer burst
+            this.effects.spawnAirTracer(
+              fireOrigin.clone().add(new THREE.Vector3(0, 0.4, 0)),
+              dir.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.05, 0, (Math.random() - 0.5) * 0.05)).normalize(),
+              gu.fleet
+            );
+          }
+
+          const dmg = gu.type === 'tank' ? 46 : 19;
+          if (targetUnit) {
+            const armorMult = gu.type === 'infantry' && targetUnit.type === 'tank' ? 0.25 : 1.0;
+            targetUnit.hp -= dmg * armorMult * (0.78 + Math.random() * 0.45);
+            if (targetUnit.hp <= 0) {
+              targetUnit.alive = false;
+              this.root.remove(targetUnit.mesh);
+              this.effects.spawnHitExplosion(targetUnit.position, 'penetration', gu.type === 'tank' ? 75 : 35);
+            }
+          } else if (targetBattery) {
+            targetBattery.integrity = Math.max(0, targetBattery.integrity - (gu.type === 'tank' ? 0.19 : 0.05));
+            if (targetBattery.integrity <= 0.05) {
+              targetBattery.destroyed = true;
+              this.effects.spawnHitExplosion(targetBattery.position, 'citadel', 150);
+              onLog({
+                time: battleTime,
+                fleet: gu.fleet,
+                severity: 'citadel',
+                text: `🚩 ${gu.label} 击毁了 ${targetBattery.label}！`,
+              });
+            }
+          } else if (targetFort) {
+            targetFort.hp -= gu.type === 'tank' ? 58 : 14;
+            if (targetFort.hp <= 0) {
+              targetFort.destroyed = true;
+              this.effects.spawnHitExplosion(targetFort.position, 'penetration', 100);
+              onLog({
+                time: battleTime,
+                fleet: gu.fleet,
+                severity: 'hit',
+                text: `💥 ${gu.label} 摧毁了 ${targetFort.label}！`,
+              });
+            }
+          } else if (targetLC) {
+            targetLC.hp -= dmg;
+            if (targetLC.hp <= 0) {
+              targetLC.alive = false;
+              this.root.remove(targetLC.mesh);
+              this.effects.spawnHitExplosion(targetLC.position, 'penetration', 75);
+            }
+          }
+        }
+      }
+    }
+
+    return { shoreShells, airLaunches, aaFires };
+  }
+
+  /**
+   * Returns ALL live land/amphibious units so the user can select ANY of them as camera view!
+   */
+  public getSelectableUnits(): SelectableUnitInfo[] {
+    const list: SelectableUnitInfo[] = [];
+
+    for (const lc of this.landingCraft) {
+      if (!lc.alive) continue;
+      list.push({
+        id: `lc-${lc.id}`,
+        kind: 'landing_craft',
+        label: `两栖登陆艇 #${lc.id}`,
+        sublabel: `搭载 ${lc.cargo === 'tank' ? '坦克' : lc.cargo === 'artillery' ? '野战炮' : '陆战队'}`,
+        fleet: lc.fleet,
+        position: lc.position.clone(),
+        heading: lc.mesh.rotation.y,
+        followDist: 65,
+        followHeight: 24,
+      });
+    }
+
+    for (const gu of this.groundUnits) {
+      if (!gu.alive) continue;
+      list.push({
+        id: `gu-${gu.id}`,
+        kind: 'ground',
+        label: gu.label,
+        sublabel: `HP ${Math.round((gu.hp / gu.maxHp) * 100)}%`,
+        fleet: gu.fleet,
+        position: gu.position.clone(),
+        heading: gu.heading,
+        followDist: gu.type === 'tank' ? 62 : 52,
+        followHeight: 26,
+      });
+    }
+
+    for (const cb of this.batteries) {
+      if (cb.destroyed) continue;
+      list.push({
+        id: `cb-${cb.id}`,
+        kind: 'battery',
+        label: cb.label,
+        sublabel: `完好 ${Math.round(cb.integrity * 100)}% · 射程 ${Math.round(cb.range)}m`,
+        fleet: cb.fleet,
+        position: cb.position.clone(),
+        heading: cb.turretGroup.rotation.y,
+        followDist: 95,
+        followHeight: 42,
+      });
+    }
+
+    for (const af of this.airfields) {
+      if (af.destroyed) continue;
+      list.push({
+        id: `af-${af.id}`,
+        kind: 'airfield',
+        label: af.label,
+        sublabel: `战${af.fighterReserve} 轰${af.diveBomberReserve} 雷${af.torpBomberReserve}`,
+        fleet: af.fleet,
+        position: af.position.clone(),
+        heading: af.heading,
+        followDist: 210,
+        followHeight: 95,
+      });
+    }
+
+    for (const fort of this.fortifications) {
+      if (fort.destroyed) continue;
+      list.push({
+        id: `fort-${fort.id}`,
+        kind: 'fortification',
+        label: fort.label,
+        sublabel: `耐久 ${Math.round((fort.hp / fort.maxHp) * 100)}%`,
+        fleet: fort.fleet,
+        position: fort.position.clone(),
+        heading: fort.heading,
+        followDist: 85,
+        followHeight: 38,
+      });
+    }
+
+    for (const cp of this.capturePoints) {
+      list.push({
+        id: `cp-${cp.id}`,
+        kind: 'capture_point',
+        label: `据点 [${cp.code}] ${cp.name}`,
+        sublabel: cp.contested ? '激烈争夺中' : `${Math.round(Math.abs(cp.progress) * 100)}%`,
+        fleet: cp.owner,
+        position: cp.position.clone(),
+        heading: 0,
+        followDist: 240,
+        followHeight: 110,
+      });
+    }
+
+    return list;
+  }
+
+  public getSummary(): AmphibiousSummary {
+    if (!this.mapConfig?.isAmphibious) {
+      return {
+        enabled: false,
+        batteriesAlive: 0,
+        batteriesTotal: 0,
+        airfieldsOperational: 0,
+        airfieldsTotal: 0,
+        redGroundCount: 0,
+        blueGroundCount: 0,
+        defenderReservesLeft: 0,
+        landingCraftActive: 0,
+        capturePoints: [],
+        islandConquered: false,
+      };
+    }
+
+    const attacker = this.mapConfig.amphibiousAttacker ?? 'teamA';
+    const defender: FleetSide = attacker === 'teamA' ? 'teamB' : 'teamA';
+
+    // BFV Conquest Victory Rule:
+    // If map has Capture Points, attacker MUST capture EVERY SINGLE objective (destroying coastal bunkers alone NEVER wins!)
+    let islandConquered = false;
+    if (this.capturePoints.length > 0) {
+      islandConquered = this.capturePoints.every((cp) => cp.owner === attacker);
+    } else {
+      const defBatteriesAlive = this.batteries.filter((b) => !b.destroyed && b.fleet === defender).length;
+      const defAirfieldsAlive = this.airfields.filter((a) => !a.destroyed && a.fleet === defender).length;
+      const defGroundAlive = this.groundUnits.filter((g) => g.alive && g.fleet === defender).length;
+      islandConquered = defBatteriesAlive === 0 && defAirfieldsAlive === 0 && defGroundAlive === 0;
+    }
+
+    return {
+      enabled: true,
+      batteriesAlive: this.batteries.filter((b) => !b.destroyed).length,
+      batteriesTotal: this.batteries.length,
+      airfieldsOperational: this.airfields.filter((a) => !a.destroyed).length,
+      airfieldsTotal: this.airfields.length,
+      redGroundCount: this.groundUnits.filter((g) => g.alive && g.fleet === 'teamA').length,
+      blueGroundCount: this.groundUnits.filter((g) => g.alive && g.fleet === 'teamB').length,
+      defenderReservesLeft: this.defenderReservesLeft,
+      landingCraftActive: this.landingCraft.filter((l) => l.alive).length,
+      capturePoints: this.capturePoints.map((cp) => ({
+        id: cp.id,
+        code: cp.code,
+        name: cp.name,
+        owner: cp.owner,
+        progress: cp.progress,
+        contested: cp.contested,
+      })),
+      islandConquered,
+    };
+  }
+}

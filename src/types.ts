@@ -15,7 +15,14 @@ export type ShipClassId =
   | 'emden'
   | 'v25'
   | 'enterprise'
-  | 'akagi';
+  | 'akagi'
+  | 'vittorio_veneto'
+  | 'richelieu'
+  | 'kongo'
+  | 'helena'
+  | 'shimakaze'
+  | 'illustrious'
+  | 'iron_duke';
 
 export type ShipCategory = 'BB' | 'BC' | 'CA' | 'CL' | 'DD' | 'TB' | 'CV';
 
@@ -269,9 +276,77 @@ export interface FleetRosterConfig {
   teamB: ShipClassId[];
 }
 
-export type MapId = 'open_ocean' | 'archipelago' | 'strait_fortress' | 'iwo_jima';
+export type MapId = 'open_ocean' | 'archipelago' | 'strait_fortress' | 'iwo_jima' | 'sandbox';
 
 export type GroundUnitType = 'tank' | 'artillery' | 'infantry';
+
+export type InfantryWeaponType = 'mg' | 'mortar' | 'grenade' | 'flamethrower';
+
+export type FortificationType = 'pillbox' | 'at_bunker' | 'aa_fort' | 'trench';
+
+export interface FortificationSpec {
+  id: string;
+  label: string;
+  type: FortificationType;
+  x: number;
+  z: number;
+  heading?: number;
+  fleet?: FleetSide;
+  length?: number;
+}
+
+export interface AirfieldSpec {
+  id: string;
+  label: string;
+  x: number;
+  z: number;
+  heading: number;
+  length: number;
+  /** Dive bomber reserve count (aircraftReserve kept for backward compatibility) */
+  aircraftReserve: number;
+  /** Optional dedicated torpedo bomber reserve count */
+  torpBomberReserve?: number;
+  fighterReserve: number;
+  fleet?: FleetSide;
+}
+
+export interface FleetSpawnSpec {
+  x: number;
+  z: number;
+  heading: number;
+}
+
+export type SelectableUnitKind =
+  | 'ship'
+  | 'aircraft'
+  | 'landing_craft'
+  | 'ground'
+  | 'battery'
+  | 'airfield'
+  | 'fortification'
+  | 'capture_point';
+
+export interface SelectableUnitInfo {
+  id: string;
+  kind: SelectableUnitKind;
+  label: string;
+  sublabel: string;
+  fleet: FleetSide | 'neutral';
+  position: THREE.Vector3;
+  heading: number;
+  followDist: number;
+  followHeight: number;
+}
+
+export interface CapturePointSpec {
+  id: string;
+  code: string; // 'A', 'B', 'C', 'D'
+  name: string;
+  x: number;
+  z: number;
+  radius: number;
+  initialOwner?: FleetSide | 'neutral';
+}
 
 export interface IslandPeakSpec {
   /** Local offset relative to island center */
@@ -304,25 +379,25 @@ export interface IslandSpec {
     caliberMm: number;
     range: number;
     reloadTime: number;
+    fleet?: FleetSide;
   }>;
-  /** Optional island airfield */
-  airfield?: {
-    id: string;
-    label: string;
-    x: number;
-    z: number;
-    heading: number;
-    length: number;
-    aircraftReserve: number;
-    fighterReserve: number;
-  };
+  /** Optional island airfield (legacy single-airfield shorthand) */
+  airfield?: AirfieldSpec;
+  /** Optional additional airfields (for multi-airfield or Sandbox custom maps) */
+  airfields?: AirfieldSpec[];
+  /** Land fortifications: concrete pillboxes, anti-tank bunkers, AA flak forts, and defensive trenches */
+  fortifications?: FortificationSpec[];
   /** Initial defending ground units */
   initialGarrison: Array<{
     type: GroundUnitType;
+    weapon?: InfantryWeaponType;
     x: number;
     z: number;
     label: string;
+    fleet?: FleetSide;
   }>;
+  /** Battlefield-style multi-sector capture objectives on this island */
+  capturePoints: CapturePointSpec[];
 }
 
 export interface MapConfig {
@@ -333,6 +408,11 @@ export interface MapConfig {
   /** If true, Team A is the amphibious attacker storming Team B's islands */
   amphibiousAttacker?: FleetSide;
   islands: IslandSpec[];
+  /** Optional custom fleet spawn anchors (used by Sandbox Map Designer!) */
+  fleetSpawns?: {
+    teamA?: FleetSpawnSpec;
+    teamB?: FleetSpawnSpec;
+  };
   recommendedRoster?: FleetRosterConfig;
 }
 

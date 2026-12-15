@@ -3,7 +3,13 @@ import {
   CameraMode,
   FleetRosterConfig,
   FleetSide,
+  FortificationType,
+  GroundUnitType,
+  InfantryWeaponType,
+  IslandSpec,
   MapId,
+  SelectableUnitInfo,
+  SelectableUnitKind,
   ShipClassId,
   WeaponCategory,
 } from '../types';
@@ -11,16 +17,26 @@ import { Battleship } from '../simulation/Battleship';
 import { SHIP_CATALOG } from '../config/ships';
 import { getMapConfig, MAP_CATALOG } from '../config/maps';
 import { AmphibiousSummary } from '../simulation/AmphibiousSystem';
+import { BattleConfig } from '../config/battleConfig';
+import { SandboxBrushOptions, SandboxTool } from '../sandbox/SandboxEditor';
 import { XRayPanel } from './XRayPanel';
 
 export interface HUDCallbacks {
   onCameraModeChange: (mode: CameraMode) => void;
   onSelectFollowShip: (shipId: string) => void;
+  onSelectFollowUnit: (unitId: string) => void;
+  onClearFollowUnit: () => void;
   onSpeedChange: (speed: number) => void;
   onTogglePause: () => void;
   onToggleRangeRings: () => void;
   onToggleXRay: () => void;
   onOpenFleetSetup: () => void;
+  onOpenConfigModal: () => void;
+  onOpenSandboxEditor: () => void;
+  onSandboxBrushChanged: () => void;
+  onSandboxTemplate: (tpl: 'blank' | 'default' | 'iwo_jima') => void;
+  onSandboxPlay: (openFleetSetup: boolean) => void;
+  onSandboxCancel: () => void;
   onStartWithRoster: (roster: FleetRosterConfig, mapId: MapId) => void;
   onContinueUntilSunk: () => void;
   onRestart: () => void;
@@ -45,9 +61,18 @@ export class BattleHUD {
   private hudChromeEl!: HTMLElement;
   private hudToggleFab!: HTMLButtonElement;
   private rangeTooltipEl!: HTMLElement;
+  private focusedBannerEl!: HTMLElement;
+  private unitPickerEl!: HTMLElement;
+  private sandboxPanelEl!: HTMLElement;
+  private unitPickerBtn!: HTMLButtonElement;
   public readonly xrayPanel: XRayPanel;
 
   private uiHidden = false;
+  private unitPickerOpen = false;
+  private unitPickerFilter: 'all' | SelectableUnitKind = 'all';
+  private lastUnitPickerRenderMs = 0;
+  private latestSelectableUnits: SelectableUnitInfo[] = [];
+  private latestFocusedId: string | null = null;
   private camButtons: Map<CameraMode, HTMLButtonElement> = new Map();
   private speedButtons: Map<number, HTMLButtonElement> = new Map();
   private pauseBtn!: HTMLButtonElement;
@@ -100,6 +125,9 @@ export class BattleHUD {
 
       <button class="hud-toggle-fab" id="hud-toggle-fab" title="隐藏或展开全部UI (快捷键 H)">👁 隐藏UI</button>
 
+      <div class="focused-unit-banner" id="focused-unit-banner" style="display:none"></div>
+      <div class="hud-panel unit-picker-panel" id="unit-picker-panel" style="display:none"></div>
+      <div class="sandbox-panel" id="sandbox-panel" style="display:none"></div>
       <div class="range-tooltip" id="range-tooltip" style="display:none"></div>
       <div id="xray-panel-host" style="display:none"></div>
       <div id="battle-modal-host"></div>
@@ -108,7 +136,39 @@ export class BattleHUD {
     this.hudChromeEl = this.root.querySelector('#hud-chrome')!;
     this.hudToggleFab = this.root.querySelector('#hud-toggle-fab')!;
     this.rangeTooltipEl = this.root.querySelector('#range-tooltip')!;
+    this.focusedBannerEl = this.root.querySelector('#focused-unit-banner')!;
+    this.unitPickerEl = this.root.querySelector('#unit-picker-panel')!;
+    this.sandboxPanelEl = this.root.querySelector('#sandbox-panel')!;
     this.hudToggleFab.onclick = () => this.toggleUIHidden();
+
+    this.unitPickerEl.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      const tab = (e.target as HTMLElement).closest('[data-unit-filter]') as HTMLElement | null;
+      if (tab?.dataset.unitFilter) {
+        this.unitPickerFilter = tab.dataset.unitFilter as 'all' | SelectableUnitKind;
+        this.renderUnitPicker(true);
+        return;
+      }
+      const item = (e.target as HTMLElement).closest('[data-pick-unit]') as HTMLElement | null;
+      if (item?.dataset.pickUnit) {
+        this.callbacks.onSelectFollowUnit(item.dataset.pickUnit);
+        return;
+      }
+      const closeBtn = (e.target as HTMLElement).closest('#unit-picker-close');
+      if (closeBtn) {
+        this.unitPickerOpen = false;
+        this.unitPickerEl.style.display = 'none';
+        this.unitPickerBtn.classList.remove('active');
+      }
+    });
+    this.focusedBannerEl.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      if ((e.target as HTMLElement).closest('#clear-follow-btn')) {
+        this.callbacks.onClearFollowUnit();
+      }
+    });
+    this.sandboxPanelEl.addEventListener('pointerdown', (e) => e.stopPropagation());
+    this.sandboxPanelEl.addEventListener('wheel', (e) => e.stopPropagation());
 
     this.fleetACol = this.root.querySelector('#fleet-col-a')!;
     this.fleetBCol = this.root.querySelector('#fleet-col-b')!;
@@ -137,7 +197,7 @@ export class BattleHUD {
     const camDefs: Array<[CameraMode, string]> = [
       ['overview', '舰队全景'],
       ['cinematic', '电影追踪'],
-      ['follow', '跟随舰船'],
+      ['follow', '跟随单位'],
       ['free', '自由视角'],
     ];
     for (const [mode, label] of camDefs) {
@@ -148,6 +208,18 @@ export class BattleHUD {
       camGroup.appendChild(btn);
       this.camButtons.set(mode, btn);
     }
+
+    this.unitPickerBtn = document.createElement('button');
+    this.unitPickerBtn.className = 'ctrl-btn';
+    this.unitPickerBtn.textContent = '🎥 全部单位';
+    this.unitPickerBtn.title = '选择任意舰船、飞机、坦克、步兵、登陆艇或堡垒作为视角（也可直接在3D画面左键点击！）';
+    this.unitPickerBtn.onclick = () => {
+      this.unitPickerOpen = !this.unitPickerOpen;
+      this.unitPickerBtn.classList.toggle('active', this.unitPickerOpen);
+      this.unitPickerEl.style.display = this.unitPickerOpen ? 'block' : 'none';
+      if (this.unitPickerOpen) this.renderUnitPicker(true);
+    };
+    camGroup.appendChild(this.unitPickerBtn);
 
     const speedGroup = this.root.querySelector('#speed-group')!;
     for (const spd of [1, 2, 4]) {
@@ -180,9 +252,21 @@ export class BattleHUD {
 
     const setupBtn = document.createElement('button');
     setupBtn.className = 'ctrl-btn';
-    setupBtn.textContent = '⚙ 编队配置';
+    setupBtn.textContent = '⚓ 编队/地图';
     setupBtn.onclick = () => this.callbacks.onOpenFleetSetup();
     actionGroup.appendChild(setupBtn);
+
+    const cfgBtn = document.createElement('button');
+    cfgBtn.className = 'ctrl-btn';
+    cfgBtn.textContent = '⚙ 参数配置';
+    cfgBtn.onclick = () => this.callbacks.onOpenConfigModal();
+    actionGroup.appendChild(cfgBtn);
+
+    const sandboxBtn = document.createElement('button');
+    sandboxBtn.className = 'ctrl-btn';
+    sandboxBtn.textContent = '🛠 沙盒模式';
+    sandboxBtn.onclick = () => this.callbacks.onOpenSandboxEditor();
+    actionGroup.appendChild(sandboxBtn);
 
     const restartBtn = document.createElement('button');
     restartBtn.className = 'ctrl-btn restart-btn';
@@ -251,6 +335,278 @@ export class BattleHUD {
     this.xrayPanel.setVisible(active);
   }
 
+  public setFocusedUnitBanner(unit: SelectableUnitInfo | null): void {
+    if (!unit) {
+      this.focusedBannerEl.style.display = 'none';
+      return;
+    }
+    const fleetTag = unit.fleet === 'teamA' ? '红方' : unit.fleet === 'teamB' ? '蓝方' : '中立';
+    const col = unit.fleet === 'teamA' ? '#ff8b70' : unit.fleet === 'teamB' ? '#7dd3fc' : '#e2e8f0';
+    this.focusedBannerEl.style.display = 'flex';
+    this.focusedBannerEl.innerHTML = `
+      <span>🎥 跟随视角：<strong style="color:${col}">[${fleetTag}] ${unit.label}</strong> <small>${unit.sublabel}</small></span>
+      <button class="ctrl-btn" id="clear-follow-btn" style="padding:2px 8px;font-size:11px">✕ 退出</button>
+    `;
+  }
+
+  private renderUnitPicker(force = false): void {
+    if (!this.unitPickerOpen) return;
+    const now = performance.now();
+    if (!force && now - this.lastUnitPickerRenderMs < 550) return;
+    this.lastUnitPickerRenderMs = now;
+
+    const tabs: Array<['all' | SelectableUnitKind, string]> = [
+      ['all', `全部(${this.latestSelectableUnits.length})`],
+      ['ship', '⚓舰船'],
+      ['aircraft', '✈飞机'],
+      ['landing_craft', '🚤登陆艇'],
+      ['ground', '🪖陆军'],
+      ['battery', '🎯岸炮'],
+      ['fortification', '🧱堡垒战壕'],
+      ['airfield', '🛫机场'],
+      ['capture_point', '🚩据点'],
+    ];
+
+    const filtered =
+      this.unitPickerFilter === 'all'
+        ? this.latestSelectableUnits
+        : this.latestSelectableUnits.filter((u) => u.kind === this.unitPickerFilter);
+
+    const iconFor = (k: SelectableUnitKind) =>
+      k === 'ship'
+        ? '⚓'
+        : k === 'aircraft'
+        ? '✈'
+        : k === 'landing_craft'
+        ? '🚤'
+        : k === 'ground'
+        ? '🪖'
+        : k === 'battery'
+        ? '🎯'
+        : k === 'fortification'
+        ? '🧱'
+        : k === 'airfield'
+        ? '🛫'
+        : '🚩';
+
+    this.unitPickerEl.innerHTML = `
+      <div class="up-header">
+        <span>🎥 选中任意单位作为视角（也可直接左键点击3D场景单位）</span>
+        <button class="rm-btn" id="unit-picker-close">×</button>
+      </div>
+      <div class="up-tabs">
+        ${tabs
+          .map(
+            ([k, lbl]) =>
+              `<button class="up-tab ${this.unitPickerFilter === k ? 'active' : ''}" data-unit-filter="${k}">${lbl}</button>`
+          )
+          .join('')}
+      </div>
+      <div class="up-list">
+        ${
+          filtered.length === 0
+            ? '<div class="fleet-empty">当前分类暂无存活单位</div>'
+            : filtered
+                .slice(0, 60)
+                .map((u) => {
+                  const col = u.fleet === 'teamA' ? '#ff8b70' : u.fleet === 'teamB' ? '#7dd3fc' : '#e2e8f0';
+                  const active = u.id === this.latestFocusedId ? 'active' : '';
+                  return `
+                    <button class="up-item ${active}" data-pick-unit="${u.id}">
+                      <span class="up-name" style="color:${col}">${iconFor(u.kind)} ${u.label}</span>
+                      <span class="up-sub">${u.sublabel}</span>
+                    </button>`;
+                })
+                .join('')
+        }
+      </div>
+    `;
+  }
+
+  public showSandboxPanel(brush: SandboxBrushOptions, statsSummary: string, statusMsg?: string): void {
+    this.hudChromeEl.classList.add('hud-hidden');
+    this.sandboxPanelEl.style.display = 'block';
+
+    const tools: Array<[SandboxTool, string]> = [
+      ['island', '🏝 岛屿/山峰'],
+      ['battery', '🎯 岸防炮'],
+      ['airfield', '✈ 岛屿机场'],
+      ['capture_point', '🚩 夺旗据点'],
+      ['fortification', '🧱 堡垒/战壕'],
+      ['garrison', '🪖 陆军部队'],
+      ['beach', '🏖 登陆滩头'],
+      ['spawn_red', '⚓ 红方出生点'],
+      ['spawn_blue', '⚓ 蓝方出生点'],
+      ['erase', '🗑 删除元素'],
+    ];
+
+    let detailHtml = '';
+    if (brush.tool === 'island') {
+      detailHtml = `
+        <div class="sb-field"><span>地形风格</span>
+          <select id="sb-biome">
+            <option value="volcanic_black" ${brush.biome === 'volcanic_black' ? 'selected' : ''}>火山黑沙(硫磺岛)</option>
+            <option value="tropical" ${brush.biome === 'tropical' ? 'selected' : ''}>热带火山岛</option>
+            <option value="rocky" ${brush.biome === 'rocky' ? 'selected' : ''}>岩石悬崖要塞</option>
+          </select>
+        </div>
+        <div class="sb-field"><span>岛屿半径 (m)</span><input type="number" id="sb-isl-r" min="300" max="1500" step="50" value="${brush.islandRadius}" /></div>
+        <div class="sb-field"><span>山峰高度 (m)</span><input type="number" id="sb-isl-h" min="30" max="260" step="10" value="${brush.islandHeight}" /></div>
+      `;
+    } else if (brush.tool === 'battery') {
+      detailHtml = `
+        <div class="sb-field"><span>岸炮口径</span>
+          <select id="sb-bat-cal">
+            <option value="150" ${brush.batteryCaliberMm === 150 ? 'selected' : ''}>150mm 海岸快炮</option>
+            <option value="203" ${brush.batteryCaliberMm === 203 ? 'selected' : ''}>203mm 要塞重炮</option>
+            <option value="305" ${brush.batteryCaliberMm === 305 ? 'selected' : ''}>305mm 巨型岸防炮</option>
+          </select>
+        </div>
+      `;
+    } else if (brush.tool === 'airfield') {
+      detailHtml = `
+        <div class="sb-field"><span>战斗机数量</span><input type="number" id="sb-af-f" min="0" max="80" value="${brush.airfieldFighters}" /></div>
+        <div class="sb-field"><span>俯冲轰炸机数</span><input type="number" id="sb-af-db" min="0" max="80" value="${brush.airfieldDiveBombers}" /></div>
+        <div class="sb-field"><span>鱼雷攻击机数</span><input type="number" id="sb-af-tb" min="0" max="80" value="${brush.airfieldTorpBombers}" /></div>
+      `;
+    } else if (brush.tool === 'capture_point') {
+      detailHtml = `
+        <div class="sb-field"><span>据点半径 (m)</span><input type="number" id="sb-cp-r" min="100" max="300" step="10" value="${brush.captureRadius}" /></div>
+        <div class="sb-field"><span>初始归属</span>
+          <select id="sb-cp-own">
+            <option value="teamB" ${brush.captureOwner === 'teamB' ? 'selected' : ''}>蓝方守军</option>
+            <option value="neutral" ${brush.captureOwner === 'neutral' ? 'selected' : ''}>中立争夺</option>
+            <option value="teamA" ${brush.captureOwner === 'teamA' ? 'selected' : ''}>红方阵营</option>
+          </select>
+        </div>
+      `;
+    } else if (brush.tool === 'fortification') {
+      detailHtml = `
+        <div class="sb-field"><span>工事类型</span>
+          <select id="sb-fort-t">
+            <option value="pillbox" ${brush.fortType === 'pillbox' ? 'selected' : ''}>混凝土机枪碉堡</option>
+            <option value="at_bunker" ${brush.fortType === 'at_bunker' ? 'selected' : ''}>75mm 反坦克碉堡</option>
+            <option value="aa_fort" ${brush.fortType === 'aa_fort' ? 'selected' : ''}>88mm 防空高炮阵地</option>
+            <option value="trench" ${brush.fortType === 'trench' ? 'selected' : ''}>野战防御战壕(50%减伤)</option>
+          </select>
+        </div>
+      `;
+    } else if (brush.tool === 'garrison') {
+      detailHtml = `
+        <div class="sb-field"><span>陆军兵种</span>
+          <select id="sb-gu-t">
+            <option value="tank" ${brush.groundType === 'tank' ? 'selected' : ''}>主战坦克</option>
+            <option value="artillery" ${brush.groundType === 'artillery' ? 'selected' : ''}>野战榴弹炮</option>
+            <option value="infantry" ${brush.groundType === 'infantry' ? 'selected' : ''}>步兵作战班</option>
+          </select>
+        </div>
+        ${
+          brush.groundType === 'infantry'
+            ? `<div class="sb-field"><span>步兵武器</span>
+                <select id="sb-inf-w">
+                  <option value="mg" ${brush.infantryWeapon === 'mg' ? 'selected' : ''}>重机枪班</option>
+                  <option value="flamethrower" ${brush.infantryWeapon === 'flamethrower' ? 'selected' : ''}>M2 喷火工兵班</option>
+                  <option value="mortar" ${brush.infantryWeapon === 'mortar' ? 'selected' : ''}>迫击炮支援班</option>
+                  <option value="grenade" ${brush.infantryWeapon === 'grenade' ? 'selected' : ''}>手榴弹突击班</option>
+                </select>
+              </div>`
+            : ''
+        }
+      `;
+    }
+
+    const showFleetPicker = ['island', 'battery', 'airfield', 'fortification', 'garrison'].includes(brush.tool);
+
+    this.sandboxPanelEl.innerHTML = `
+      <div class="sb-title">🛠 沙盒地图编辑器</div>
+      <div class="sb-stats">${statsSummary}</div>
+      ${statusMsg ? `<div class="sb-toast">${statusMsg}</div>` : ''}
+      <div class="sb-tip">左键点击海面/岛屿放置 · 拖拽旋转/滚轮缩放视角</div>
+
+      <div class="sb-tools-grid">
+        ${tools
+          .map(
+            ([t, lbl]) =>
+              `<button class="sb-tool-btn ${brush.tool === t ? 'active' : ''}" data-sb-tool="${t}">${lbl}</button>`
+          )
+          .join('')}
+      </div>
+
+      <div class="sb-inspector">
+        ${
+          showFleetPicker
+            ? `<div class="sb-field"><span>归属阵营</span>
+                <select id="sb-fleet">
+                  <option value="teamB" ${brush.fleet === 'teamB' ? 'selected' : ''}>蓝方 (守岛方)</option>
+                  <option value="teamA" ${brush.fleet === 'teamA' ? 'selected' : ''}>红方 (进攻方)</option>
+                </select>
+              </div>`
+            : ''
+        }
+        ${detailHtml}
+      </div>
+
+      <div class="sb-templates">
+        <button class="ctrl-btn" id="sb-tpl-blank">🌊 空白海域</button>
+        <button class="ctrl-btn" id="sb-tpl-def">🏝 默认沙盒</button>
+        <button class="ctrl-btn" id="sb-tpl-iwo">🌋 硫磺岛底图</button>
+      </div>
+
+      <div class="sb-actions">
+        <button class="primary-restart" style="padding:8px 12px;font-size:12.5px" id="sb-play-direct">⚔ 保存并立即开战</button>
+        <button class="ctrl-btn" id="sb-play-setup">⚓ 配置舰队后开战</button>
+        <button class="ctrl-btn" id="sb-exit-btn">返回</button>
+      </div>
+    `;
+
+    this.sandboxPanelEl.querySelectorAll('[data-sb-tool]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        brush.tool = (btn as HTMLElement).dataset.sbTool as SandboxTool;
+        this.callbacks.onSandboxBrushChanged();
+        this.showSandboxPanel(brush, statsSummary);
+      });
+    });
+
+    const bind = (id: string, fn: (val: string) => void, rerender = false) => {
+      const el = this.sandboxPanelEl.querySelector(`#${id}`) as HTMLInputElement | HTMLSelectElement | null;
+      if (el) {
+        el.addEventListener('change', () => {
+          fn(el.value);
+          this.callbacks.onSandboxBrushChanged();
+          if (rerender) this.showSandboxPanel(brush, statsSummary);
+        });
+      }
+    };
+
+    bind('sb-fleet', (v) => (brush.fleet = v as FleetSide));
+    bind('sb-biome', (v) => (brush.biome = v as IslandSpec['biome']));
+    bind('sb-isl-r', (v) => (brush.islandRadius = Math.max(300, Math.min(1500, Number(v) || 640))));
+    bind('sb-isl-h', (v) => (brush.islandHeight = Math.max(30, Math.min(260, Number(v) || 115))));
+    bind('sb-bat-cal', (v) => (brush.batteryCaliberMm = (Number(v) as 150 | 203 | 305) || 203));
+    bind('sb-af-f', (v) => (brush.airfieldFighters = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
+    bind('sb-af-db', (v) => (brush.airfieldDiveBombers = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
+    bind('sb-af-tb', (v) => (brush.airfieldTorpBombers = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
+    bind('sb-cp-r', (v) => (brush.captureRadius = Math.max(100, Math.min(300, Number(v) || 175))));
+    bind('sb-cp-own', (v) => (brush.captureOwner = v as FleetSide | 'neutral'));
+    bind('sb-fort-t', (v) => (brush.fortType = v as FortificationType));
+    bind('sb-gu-t', (v) => (brush.groundType = v as GroundUnitType), true);
+    bind('sb-inf-w', (v) => (brush.infantryWeapon = v as InfantryWeaponType));
+
+    this.sandboxPanelEl.querySelector('#sb-tpl-blank')?.addEventListener('click', () => this.callbacks.onSandboxTemplate('blank'));
+    this.sandboxPanelEl.querySelector('#sb-tpl-def')?.addEventListener('click', () => this.callbacks.onSandboxTemplate('default'));
+    this.sandboxPanelEl.querySelector('#sb-tpl-iwo')?.addEventListener('click', () => this.callbacks.onSandboxTemplate('iwo_jima'));
+    this.sandboxPanelEl.querySelector('#sb-play-direct')?.addEventListener('click', () => this.callbacks.onSandboxPlay(false));
+    this.sandboxPanelEl.querySelector('#sb-play-setup')?.addEventListener('click', () => this.callbacks.onSandboxPlay(true));
+    this.sandboxPanelEl.querySelector('#sb-exit-btn')?.addEventListener('click', () => this.callbacks.onSandboxCancel());
+  }
+
+  public hideSandboxPanel(): void {
+    this.sandboxPanelEl.style.display = 'none';
+    if (!this.uiHidden) {
+      this.hudChromeEl.classList.remove('hud-hidden');
+    }
+  }
+
   public update(
     teamA: Battleship[],
     teamB: Battleship[],
@@ -260,8 +616,12 @@ export class BattleHUD {
     continueUntilSunkMode: boolean,
     tacticTextA = '',
     tacticTextB = '',
-    amphibSummary?: AmphibiousSummary
+    amphibSummary?: AmphibiousSummary,
+    selectableUnits: SelectableUnitInfo[] = []
   ): void {
+    this.latestSelectableUnits = selectableUnits;
+    this.latestFocusedId = focusedShipId;
+    if (this.unitPickerOpen) this.renderUnitPicker();
     // Compute nearest active distance between fleets
     let minDist = Infinity;
     for (const a of teamA) {
@@ -281,9 +641,26 @@ export class BattleHUD {
       ? '两栖登陆作战'
       : '交战结束';
     const tacticLine = tacticTextA && tacticTextB ? ` · 红:${tacticTextA} | 蓝:${tacticTextB}` : '';
-    const amphibLine = amphibSummary?.enabled
-      ? `<div class="amphib-telemetry">🏝 岸炮 ${amphibSummary.batteriesAlive}/${amphibSummary.batteriesTotal} · 机场 ${amphibSummary.airfieldsOperational}/${amphibSummary.airfieldsTotal} · 登陆艇 ${amphibSummary.landingCraftActive} · 地面 红${amphibSummary.redGroundCount} vs 蓝${amphibSummary.blueGroundCount}</div>`
-      : '';
+    let amphibLine = '';
+    if (amphibSummary?.enabled) {
+      const cpHtml =
+        amphibSummary.capturePoints.length > 0
+          ? `<div class="amphib-objectives-row">${amphibSummary.capturePoints
+              .map((cp) => {
+                const cls = cp.contested
+                  ? 'cp-contested'
+                  : cp.owner === 'teamA'
+                  ? 'cp-red'
+                  : cp.owner === 'teamB'
+                  ? 'cp-blue'
+                  : 'cp-neutral';
+                const pct = Math.round(Math.abs(cp.progress) * 100);
+                return `<span class="cp-pill ${cls}" title="${cp.name} (${cp.contested ? '争夺中' : pct + '%'})"><strong>${cp.code}</strong> <small>${cp.contested ? '⚡' : pct + '%'}</small></span>`;
+              })
+              .join('')}</div>`
+          : '';
+      amphibLine = `${cpHtml}<div class="amphib-telemetry">🏝 岸炮 ${amphibSummary.batteriesAlive}/${amphibSummary.batteriesTotal} · 机场 ${amphibSummary.airfieldsOperational}/${amphibSummary.airfieldsTotal} · 登陆艇 ${amphibSummary.landingCraftActive} · 陆军 红${amphibSummary.redGroundCount} vs 蓝${amphibSummary.blueGroundCount} (预备${amphibSummary.defenderReservesLeft})</div>`;
+    }
     this.clockEl.innerHTML = `时长 ${formatClock(battleTime)} · 红方 ${afloatA}/${teamA.length} vs 蓝方 ${afloatB}/${teamB.length}${continueUntilSunkMode ? ' · 追击击沉' : ''}${tacticLine}${amphibLine}`;
 
     const compact = teamA.length > 1 || teamB.length > 1;
@@ -443,12 +820,12 @@ export class BattleHUD {
     let selectedMapId: MapId = initialMapId;
 
     const presets: Array<{ label: string; mapId: MapId; teamA: ShipClassId[]; teamB: ShipClassId[] }> = [
-      { label: '🏝 硫磺岛战役(1945)', mapId: 'iwo_jima', teamA: ['iowa', 'enterprise', 'fletcher', 'fletcher'], teamB: ['fletcher', 's100'] },
-      { label: '中途岛航母决战', mapId: 'open_ocean', teamA: ['akagi', 'yamato', 'fletcher', 'fletcher'], teamB: ['enterprise', 'iowa', 'fletcher', 'fletcher'] },
-      { label: '太平洋群岛争夺', mapId: 'archipelago', teamA: ['enterprise', 'bismarck', 'prinz_eugen', 'fletcher'], teamB: ['akagi', 'yamato', 'fletcher'] },
-      { label: '海峡要塞突围', mapId: 'strait_fortress', teamA: ['bismarck', 'scharnhorst', 'prinz_eugen', 'fletcher'], teamB: ['hood', 'warspite', 'fletcher'] },
-      { label: '日德兰海战(一战)', mapId: 'open_ocean', teamA: ['derfflinger', 'derfflinger', 'emden', 'v25', 'v25'], teamB: ['warspite', 'warspite', 'dreadnought', 'dreadnought'] },
-      { label: '航母特混大舰队(7v7)', mapId: 'open_ocean', teamA: ['akagi', 'akagi', 'yamato', 'bismarck', 'prinz_eugen', 'fletcher', 's100'], teamB: ['enterprise', 'enterprise', 'iowa', 'hood', 'warspite', 'fletcher', 'fletcher'] },
+      { label: '🏝 硫磺岛战役(1945)', mapId: 'iwo_jima', teamA: ['iowa', 'enterprise', 'helena', 'fletcher', 'fletcher'], teamB: [] },
+      { label: '地中海主力决战', mapId: 'open_ocean', teamA: ['vittorio_veneto', 'richelieu', 'prinz_eugen', 'shimakaze'], teamB: ['illustrious', 'warspite', 'helena', 'fletcher'] },
+      { label: '所罗门高速夜战', mapId: 'open_ocean', teamA: ['kongo', 'shimakaze', 'shimakaze', 'akagi'], teamB: ['iowa', 'helena', 'fletcher', 'enterprise'] },
+      { label: '太平洋群岛争夺', mapId: 'archipelago', teamA: ['enterprise', 'bismarck', 'helena', 'fletcher'], teamB: ['akagi', 'yamato', 'kongo', 'shimakaze'] },
+      { label: '海峡要塞突围', mapId: 'strait_fortress', teamA: ['richelieu', 'vittorio_veneto', 'prinz_eugen', 'fletcher'], teamB: ['hood', 'warspite', 'helena'] },
+      { label: '日德兰海战(一战)', mapId: 'open_ocean', teamA: ['derfflinger', 'derfflinger', 'emden', 'v25', 'v25'], teamB: ['iron_duke', 'warspite', 'dreadnought', 'dreadnought'] },
     ];
 
     const getName = (cid: ShipClassId) =>
@@ -546,6 +923,8 @@ export class BattleHUD {
             </div>
 
             <div class="modal-actions">
+              <button class="ctrl-btn" style="padding:10px 16px;font-size:13.5px" id="open-sandbox-from-setup-btn">🛠 沙盒地图编辑器</button>
+              <button class="ctrl-btn" style="padding:10px 16px;font-size:13.5px" id="open-config-from-setup-btn">⚙ 参数与飞机数量配置</button>
               <button class="primary-restart" id="start-fleet-battle-btn" ${canStart ? '' : 'disabled'}>
                 ${curMap.isAmphibious ? '🚤 开始两栖登陆战役' : '⚔ 开始舰队对轰'}
               </button>
@@ -598,6 +977,14 @@ export class BattleHUD {
         });
       });
 
+      this.modalEl.querySelector('#open-sandbox-from-setup-btn')?.addEventListener('click', () => {
+        this.callbacks.onOpenSandboxEditor();
+      });
+
+      this.modalEl.querySelector('#open-config-from-setup-btn')?.addEventListener('click', () => {
+        this.callbacks.onOpenConfigModal();
+      });
+
       this.modalEl.querySelector('#start-fleet-battle-btn')?.addEventListener('click', () => {
         if (canStart) {
           this.hideModal();
@@ -610,6 +997,118 @@ export class BattleHUD {
     };
 
     render();
+  }
+
+  /**
+   * Visual Parameter Configuration Modal (carriers/airfield plane counts, amphibious settings, theater & damage tuning)
+   */
+  public showConfigModal(
+    cfg: BattleConfig,
+    onSave: (updated: BattleConfig) => void,
+    onResetDefaults: () => void,
+    onCancel: () => void
+  ): void {
+    this.modalEl.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-card config-modal-card">
+          <div class="modal-title" style="color:#f8fafc">⚙ 战场参数与航空兵力配置</div>
+          <div class="modal-subtitle">可视化调整航母与岛屿机场飞机数量、两栖占点节奏、火炮射程与物理毁伤系数</div>
+
+          <div class="config-sections-grid">
+            <div class="config-group">
+              <div class="config-group-title">✈ 航母与岛屿飞机数量</div>
+              <label class="config-field"><span>企业号 攻击机数</span><input type="number" id="cfg-ent-b" min="0" max="120" step="1" value="${cfg.airOps.enterpriseBombers}" /></label>
+              <label class="config-field"><span>企业号 战斗机数</span><input type="number" id="cfg-ent-f" min="0" max="80" step="1" value="${cfg.airOps.enterpriseFighters}" /></label>
+              <label class="config-field"><span>赤城号 攻击机数</span><input type="number" id="cfg-aka-b" min="0" max="120" step="1" value="${cfg.airOps.akagiBombers}" /></label>
+              <label class="config-field"><span>赤城号 战斗机数</span><input type="number" id="cfg-aka-f" min="0" max="80" step="1" value="${cfg.airOps.akagiFighters}" /></label>
+              <label class="config-field"><span>岛屿机场 攻击机数</span><input type="number" id="cfg-af-b" min="0" max="100" step="1" value="${cfg.airOps.airfieldBombers}" /></label>
+              <label class="config-field"><span>岛屿机场 战斗机数</span><input type="number" id="cfg-af-f" min="0" max="80" step="1" value="${cfg.airOps.airfieldFighters}" /></label>
+            </div>
+
+            <div class="config-group">
+              <div class="config-group-title">🏝 两栖夺岛与陆战</div>
+              <label class="config-field"><span>登陆艇波次间隔 (秒)</span><input type="number" id="cfg-wave-sec" min="5" max="60" step="1" value="${cfg.amphibious.landingWaveIntervalSec}" /></label>
+              <label class="config-field"><span>据点占领速度倍率</span><input type="number" id="cfg-cap-spd" min="0.2" max="4.0" step="0.1" value="${cfg.amphibious.captureSpeed}" /></label>
+              <label class="config-field"><span>守岛增援预备队数</span><input type="number" id="cfg-def-res" min="0" max="60" step="1" value="${cfg.amphibious.defenderReserveUnits}" /></label>
+              <div class="config-group-title" style="margin-top:10px">🛡 物理毁伤与船员</div>
+              <label class="config-field"><span>船员伤亡倍率</span><input type="number" id="cfg-crew-sc" min="0.1" max="3.0" step="0.05" value="${cfg.damageRules.crewCasualtyScale}" /></label>
+              <label class="config-field"><span>破口进水速率 (m³/s·m²)</span><input type="number" id="cfg-flood-sc" min="10" max="120" step="2" value="${cfg.damageRules.floodRatePerM2}" /></label>
+              <label class="config-field"><span>直接殉爆概率</span><input type="number" id="cfg-det-ch" min="0" max="0.5" step="0.01" value="${cfg.damageRules.directMagazineDetonationChance}" /></label>
+            </div>
+
+            <div class="config-group">
+              <div class="config-group-title">⚔ 战区规模与火炮射程</div>
+              <label class="config-field"><span>单方最大舰船数</span><input type="number" id="cfg-max-ships" min="1" max="15" step="1" value="${cfg.simulation.maxShipsPerFleet}" /></label>
+              <label class="config-field"><span>全域射程倍率</span><input type="number" id="cfg-range-sc" min="0.5" max="2.5" step="0.05" value="${cfg.simulation.weaponRangeScale}" /></label>
+              <label class="config-field"><span>防空炮拦截半径 (m)</span><input type="number" id="cfg-aa-range" min="300" max="2500" step="50" value="${cfg.simulation.aaRange}" /></label>
+              <label class="config-field"><span>海域战区半径 (m)</span><input type="number" id="cfg-arena-r" min="1500" max="12000" step="100" value="${cfg.ai.arenaRadius}" /></label>
+              <label class="config-field"><span>初始开火距离下限 (m)</span><input type="number" id="cfg-start-min" min="800" max="6000" step="100" value="${cfg.simulation.startDistanceMin}" /></label>
+              <label class="config-field"><span>初始开火距离上限 (m)</span><input type="number" id="cfg-start-max" min="1000" max="8000" step="100" value="${cfg.simulation.startDistanceMax}" /></label>
+            </div>
+          </div>
+
+          <div class="modal-actions">
+            <button class="primary-restart" id="cfg-save-btn">💾 保存并应用</button>
+            <button class="ctrl-btn" style="padding:10px 16px;font-size:13px" id="cfg-reset-btn">↺ 恢复默认</button>
+            <button class="ctrl-btn" style="padding:10px 16px;font-size:13px" id="cfg-cancel-btn">取消</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const num = (id: string, fallback: number, min: number, max: number) => {
+      const el = this.modalEl.querySelector(`#${id}`) as HTMLInputElement | null;
+      const v = el ? Number(el.value) : fallback;
+      return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+    };
+
+    this.modalEl.querySelector('#cfg-save-btn')?.addEventListener('click', () => {
+      const updated: BattleConfig = {
+        simulation: {
+          ...cfg.simulation,
+          maxShipsPerFleet: Math.round(num('cfg-max-ships', cfg.simulation.maxShipsPerFleet, 1, 15)),
+          weaponRangeScale: num('cfg-range-sc', cfg.simulation.weaponRangeScale, 0.5, 2.5),
+          aaRange: num('cfg-aa-range', cfg.simulation.aaRange, 300, 2500),
+          startDistanceMin: num('cfg-start-min', cfg.simulation.startDistanceMin, 800, 6000),
+          startDistanceMax: num('cfg-start-max', cfg.simulation.startDistanceMax, 1000, 8000),
+        },
+        ai: {
+          ...cfg.ai,
+          arenaRadius: num('cfg-arena-r', cfg.ai.arenaRadius, 1500, 12000),
+        },
+        damageRules: {
+          ...cfg.damageRules,
+          crewCasualtyScale: num('cfg-crew-sc', cfg.damageRules.crewCasualtyScale, 0.1, 3.0),
+          floodRatePerM2: num('cfg-flood-sc', cfg.damageRules.floodRatePerM2, 10, 120),
+          directMagazineDetonationChance: num('cfg-det-ch', cfg.damageRules.directMagazineDetonationChance, 0, 0.5),
+        },
+        airOps: {
+          enterpriseBombers: Math.round(num('cfg-ent-b', cfg.airOps.enterpriseBombers, 0, 120)),
+          enterpriseFighters: Math.round(num('cfg-ent-f', cfg.airOps.enterpriseFighters, 0, 80)),
+          akagiBombers: Math.round(num('cfg-aka-b', cfg.airOps.akagiBombers, 0, 120)),
+          akagiFighters: Math.round(num('cfg-aka-f', cfg.airOps.akagiFighters, 0, 80)),
+          airfieldBombers: Math.round(num('cfg-af-b', cfg.airOps.airfieldBombers, 0, 100)),
+          airfieldFighters: Math.round(num('cfg-af-f', cfg.airOps.airfieldFighters, 0, 80)),
+        },
+        amphibious: {
+          landingWaveIntervalSec: num('cfg-wave-sec', cfg.amphibious.landingWaveIntervalSec, 5, 60),
+          captureSpeed: num('cfg-cap-spd', cfg.amphibious.captureSpeed, 0.2, 4.0),
+          defenderReserveUnits: Math.round(num('cfg-def-res', cfg.amphibious.defenderReserveUnits, 0, 60)),
+        },
+        ships: { ...cfg.ships },
+      };
+      this.hideModal();
+      onSave(updated);
+    });
+
+    this.modalEl.querySelector('#cfg-reset-btn')?.addEventListener('click', () => {
+      onResetDefaults();
+    });
+
+    this.modalEl.querySelector('#cfg-cancel-btn')?.addEventListener('click', () => {
+      this.hideModal();
+      onCancel();
+    });
   }
 
   /**

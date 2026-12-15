@@ -654,6 +654,116 @@ export class EffectsManager {
     });
   }
 
+  /**
+   * M2 Flamethrower continuous liquid napalm jet (deadly against bunkers & entrenched defenders!)
+   */
+  public spawnFlamethrowerJet(fromPos: THREE.Vector3, dir: THREE.Vector3): void {
+    for (let i = 0; i < 4; i++) {
+      const spd = 48 + i * 16 + Math.random() * 12;
+      const spread = new THREE.Vector3(
+        (Math.random() - 0.5) * 8,
+        1.5 + Math.random() * 3.5,
+        (Math.random() - 0.5) * 8
+      );
+      this.addParticle({
+        geo: this.sphereGeo,
+        color: i === 0 ? 0xfef08a : i <= 2 ? 0xff7b1a : 0xdc2626,
+        pos: fromPos.clone().addScaledVector(dir, 3 + i * 5),
+        vel: dir.clone().multiplyScalar(spd).add(spread),
+        gravity: 6.5,
+        drag: 1.4,
+        maxAge: 0.55 + Math.random() * 0.28,
+        startScale: 2.2 + i * 0.4,
+        endScale: 6.8 + i * 1.1,
+        startOpacity: 0.94,
+        kind: 'fire',
+      });
+    }
+    this.addParticle({
+      geo: this.sphereGeo,
+      color: 0x1e2024,
+      pos: fromPos.clone().addScaledVector(dir, 22),
+      vel: dir.clone().multiplyScalar(22).add(new THREE.Vector3(0, 12, 0)),
+      gravity: -2.0,
+      drag: 0.8,
+      maxAge: 1.9,
+      startScale: 3.5,
+      endScale: 11.0,
+      startOpacity: 0.62,
+      kind: 'smoke',
+    });
+  }
+
+  /**
+   * Close-range hand grenade fragmentation blast (bright orange pop + soil & spark spray)
+   */
+  public spawnGrenadeBurst(worldPos: THREE.Vector3): void {
+    this.addParticle({
+      geo: this.sphereGeo,
+      color: 0xffc857,
+      pos: worldPos.clone().add(new THREE.Vector3(0, 1.5, 0)),
+      vel: new THREE.Vector3(0, 8, 0),
+      gravity: 0,
+      drag: 2.2,
+      maxAge: 0.35,
+      startScale: 3.0,
+      endScale: 8.5,
+      startOpacity: 0.96,
+      kind: 'flash',
+    });
+    for (let i = 0; i < 4; i++) {
+      this.addParticle({
+        geo: this.sphereGeo,
+        color: i % 2 === 0 ? 0xff5a1f : 0x574c41,
+        pos: worldPos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 4, 1.2, (Math.random() - 0.5) * 4)),
+        vel: new THREE.Vector3((Math.random() - 0.5) * 26, 12 + Math.random() * 14, (Math.random() - 0.5) * 26),
+        gravity: 34,
+        drag: 0.6,
+        maxAge: 0.95 + Math.random() * 0.4,
+        startScale: 2.4,
+        endScale: 6.5,
+        startOpacity: 0.82,
+        kind: i % 2 === 0 ? 'fire' : 'smoke',
+      });
+    }
+  }
+
+  /**
+   * 60mm / 81mm Infantry Mortar high-explosive dirt plume & fragmentation burst
+   */
+  public spawnMortarBlast(worldPos: THREE.Vector3): void {
+    for (let i = 0; i < 3; i++) {
+      this.addParticle({
+        geo: this.sphereGeo,
+        color: i === 0 ? 0xff9f1c : 0xff4d1a,
+        pos: worldPos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 4, 2, (Math.random() - 0.5) * 4)),
+        vel: new THREE.Vector3((Math.random() - 0.5) * 14, 16 + Math.random() * 14, (Math.random() - 0.5) * 14),
+        gravity: -2,
+        drag: 1.1,
+        maxAge: 0.72,
+        startScale: 3.8,
+        endScale: 10.5,
+        startOpacity: 0.94,
+        kind: 'fire',
+      });
+    }
+    for (let i = 0; i < 4; i++) {
+      this.addParticle({
+        geo: this.sphereGeo,
+        color: i < 2 ? 0x4b4238 : 0x26292e,
+        pos: worldPos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 5, 2.5, (Math.random() - 0.5) * 5)),
+        vel: new THREE.Vector3((Math.random() - 0.5) * 10, 22 + Math.random() * 14, (Math.random() - 0.5) * 10),
+        gravity: 8,
+        drag: 0.55,
+        maxAge: 2.1 + Math.random() * 0.8,
+        startScale: 4.2,
+        endScale: 14.5,
+        startOpacity: 0.76,
+        kind: 'smoke',
+      });
+    }
+  }
+
   private addParticle(opts: {
     geo: THREE.BufferGeometry;
     color: number;

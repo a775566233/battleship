@@ -15,7 +15,7 @@ import { normalizeAngle, Projectile, solveBallisticSolution } from './Ballistics
 import { NeighborShipObstacle, ShipNavigationAI } from './ShipAI';
 import { FleetFormationOrder } from './FleetCommander';
 import { IslandObstacle } from '../scene/IslandTerrain';
-import { GroundTargetInfo } from './AmphibiousSystem';
+import { CoastalThreatInfo, GroundTargetInfo } from './AmphibiousSystem';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { ShipDamageModel } from './DamageModel';
 
@@ -360,6 +360,20 @@ export class Battleship {
     return { total, operational, inRange, firingReady, maxRange, ammoLostCount };
   }
 
+  public getMainGunCapability(): { maxRange: number; maxCaliberMm: number } {
+    let maxRange = 0;
+    let maxCaliberMm = 0;
+    for (const t of this.model.turrets) {
+      if (t.destroyed || t.ammoLost || t.spec.shellType === 'TORP') continue;
+      if (t.spec.maxRange > maxRange) maxRange = t.spec.maxRange;
+      if (t.spec.caliberMm > maxCaliberMm) maxCaliberMm = t.spec.caliberMm;
+    }
+    if (maxRange === 0 && this.config.airWing) {
+      maxRange = this.config.airWing.strikeRange;
+    }
+    return { maxRange, maxCaliberMm };
+  }
+
   public recoverAircraft(isFighter = false): void {
     if (!this.config.airWing || this.isSinking()) return;
     if (isFighter) {
@@ -447,7 +461,8 @@ export class Battleship {
     onLog: (entry: BattleLogEntry) => void,
     activeAirborne = 0,
     islands: IslandObstacle[] = [],
-    groundTarget: GroundTargetInfo | null = null
+    groundTarget: GroundTargetInfo | null = null,
+    coastalThreat?: CoastalThreatInfo
   ): ShipUpdateEvents {
     const events: ShipUpdateEvents = {
       firedShells: [],
@@ -517,10 +532,23 @@ export class Battleship {
 
     // 2. Navigation AI & Kinematics driven by Subsystem Dependency Graph
     const buoyancyRatio = this.damage.stability.reserveBuoyancyRatio;
-    const navTargetPos = enemy ? enemy.position : groundTarget ? groundTarget.position : null;
+    const navTargetPos = enemy
+      ? enemy.position
+      : groundTarget
+      ? groundTarget.position
+      : coastalThreat?.islandCenter ?? null;
     const navTargetVel = enemy ? enemy.velocity : new THREE.Vector3();
 
     if (this.statusState === 'combat' && navTargetPos) {
+      const gunCap = this.getMainGunCapability();
+      const shoreAssaultContext =
+        !enemy && coastalThreat?.hasEnemyIsland
+          ? {
+              coastalThreat,
+              mainGunMaxRange: gunCap.maxRange || 1800,
+              mainGunCaliberMm: gunCap.maxCaliberMm,
+            }
+          : undefined;
       const helm = this.ai.update(
         dt,
         battleTime,
@@ -533,12 +561,13 @@ export class Battleship {
         navTargetVel,
         buoyancyRatio,
         allShips,
-        fleetOrder,
-        islands
+        shoreAssaultContext ? undefined : fleetOrder,
+        islands,
+        shoreAssaultContext
       );
       this.targetRudder = helm.targetRudder;
       this.targetThrottle = helm.targetThrottle;
-      this.tacticalState = !enemy && groundTarget ? '对岸舰炮火力支援' : helm.tacticalState;
+      this.tacticalState = helm.tacticalState;
     } else {
       // Mission-killed ship loses helm control and drifts to a gradual halt via water drag
       this.targetRudder = 0;

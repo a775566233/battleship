@@ -9,10 +9,18 @@ import { Battleship } from './simulation/Battleship';
 import { FleetCommander } from './simulation/FleetCommander';
 import { AirWingManager } from './simulation/AirWing';
 import { AmphibiousManager } from './simulation/AmphibiousSystem';
+import { SandboxEditor } from './sandbox/SandboxEditor';
 import { Projectile, setBallisticGravity, stepProjectile } from './simulation/Ballistics';
 import { EffectsManager } from './effects/EffectsManager';
 import { BattleHUD } from './ui/BattleHUD';
-import { BattleLogEntry, CameraMode, FleetRosterConfig, FleetSide, MapId } from './types';
+import {
+  BattleLogEntry,
+  CameraMode,
+  FleetRosterConfig,
+  FleetSide,
+  MapId,
+  SelectableUnitInfo,
+} from './types';
 
 class NavalBattleSimulation {
   private renderer: THREE.WebGLRenderer;
@@ -24,9 +32,12 @@ class NavalBattleSimulation {
   private effects: EffectsManager;
   private airWing: AirWingManager;
   private amphibious: AmphibiousManager;
+  private sandbox: SandboxEditor;
   private hud: BattleHUD;
 
   private battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG;
+  private defaultLoadedConfig: BattleConfig = DEFAULT_BATTLE_CONFIG;
+  private userConfigOverride: BattleConfig | null = null;
   private currentMapId: MapId = 'open_ocean';
   private currentRoster: FleetRosterConfig = {
     teamA: ['bismarck', 'prinz_eugen'],
@@ -38,6 +49,9 @@ class NavalBattleSimulation {
   private allShips: Battleship[] = [];
   private shipById: Map<string, Battleship> = new Map();
   private focusedShipId: string | null = null;
+  private focusedUnitId: string | null = null;
+  private lastFocusedPos = new THREE.Vector3();
+  private pointerDownClient = { x: 0, y: 0, button: -1 };
   private commanderA = new FleetCommander('teamA');
   private commanderB = new FleetCommander('teamB');
   private tacticTextA = '战列线机动';
@@ -89,15 +103,15 @@ class NavalBattleSimulation {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 3, 38000);
-    this.camera.position.set(0, 620, 2200);
+    this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 3, 48000);
+    this.camera.position.set(0, 680, 2400);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.06;
     this.controls.maxPolarAngle = Math.PI * 0.485;
     this.controls.minDistance = 60;
-    this.controls.maxDistance = 11000;
+    this.controls.maxDistance = 16000;
 
     this.controls.addEventListener('start', () => {
       if (this.cameraMode !== 'free') {
@@ -111,16 +125,52 @@ class NavalBattleSimulation {
     this.effects = new EffectsManager(this.scene);
     this.airWing = new AirWingManager(this.scene, this.effects);
     this.amphibious = new AmphibiousManager(this.scene, this.terrain, this.effects);
+    this.sandbox = new SandboxEditor(this.scene, this.terrain);
 
     this.hud = new BattleHUD(hudRoot, {
       onCameraModeChange: (mode) => {
         this.cameraMode = mode;
         this.hud.setActiveCamera(mode);
+        if (mode !== 'follow') {
+          this.hud.setFocusedUnitBanner(null);
+        }
       },
       onSelectFollowShip: (shipId) => {
         this.focusedShipId = shipId;
+        this.focusedUnitId = shipId;
         this.cameraMode = 'follow';
         this.hud.setActiveCamera('follow');
+      },
+      onSelectFollowUnit: (unitId) => {
+        this.focusedUnitId = unitId;
+        if (this.shipById.has(unitId)) this.focusedShipId = unitId;
+        this.cameraMode = 'follow';
+        this.hud.setActiveCamera('follow');
+      },
+      onClearFollowUnit: () => {
+        this.focusedUnitId = null;
+        this.cameraMode = 'overview';
+        this.hud.setActiveCamera('overview');
+        this.hud.setFocusedUnitBanner(null);
+      },
+      onOpenSandboxEditor: () => {
+        this.enterSandboxMode();
+      },
+      onSandboxBrushChanged: () => {
+        // Live cursor adapts on next pointer move
+      },
+      onSandboxTemplate: (tpl) => {
+        this.sandbox.loadTemplate(tpl);
+        this.refreshSandboxScene();
+      },
+      onSandboxPlay: (openFleetSetup) => {
+        this.exitSandboxMode(openFleetSetup);
+      },
+      onSandboxCancel: () => {
+        this.sandbox.setActive(false);
+        this.hud.hideSandboxPanel();
+        this.inSetupScreen = false;
+        this.startNewBattle(true);
       },
       onSpeedChange: (spd) => {
         this.timeScale = spd;
@@ -151,6 +201,80 @@ class NavalBattleSimulation {
           this.currentMapId
         );
       },
+      onOpenConfigModal: () => {
+        const wasSetup = this.inSetupScreen;
+        this.inSetupScreen = true;
+        this.paused = true;
+        this.hud.setPaused(true);
+        this.hud.showConfigModal(
+          this.battleConfig,
+          (updatedCfg) => {
+            this.userConfigOverride = updatedCfg;
+            this.battleConfig = updatedCfg;
+            if (wasSetup) {
+              this.hud.showFleetSetupModal(
+                this.currentRoster,
+                this.battleConfig.simulation.maxShipsPerFleet,
+                this.currentMapId
+              );
+            } else {
+              this.inSetupScreen = false;
+              this.startNewBattle();
+            }
+          },
+          () => {
+            this.userConfigOverride = null;
+            this.battleConfig = this.defaultLoadedConfig;
+            this.hud.showConfigModal(
+              this.battleConfig,
+              (updatedCfg) => {
+                this.userConfigOverride = updatedCfg;
+                this.battleConfig = updatedCfg;
+                if (wasSetup) {
+                  this.hud.showFleetSetupModal(
+                    this.currentRoster,
+                    this.battleConfig.simulation.maxShipsPerFleet,
+                    this.currentMapId
+                  );
+                } else {
+                  this.inSetupScreen = false;
+                  this.startNewBattle();
+                }
+              },
+              () => {
+                this.userConfigOverride = null;
+                this.battleConfig = this.defaultLoadedConfig;
+              },
+              () => {
+                if (wasSetup) {
+                  this.hud.showFleetSetupModal(
+                    this.currentRoster,
+                    this.battleConfig.simulation.maxShipsPerFleet,
+                    this.currentMapId
+                  );
+                } else {
+                  this.inSetupScreen = false;
+                  this.paused = false;
+                  this.hud.setPaused(false);
+                }
+              }
+            );
+          },
+          () => {
+            if (wasSetup) {
+              this.hud.showFleetSetupModal(
+                this.currentRoster,
+                this.battleConfig.simulation.maxShipsPerFleet,
+                this.currentMapId
+              );
+            } else {
+              this.inSetupScreen = false;
+              this.paused = false;
+              this.hud.setPaused(false);
+            }
+          }
+        );
+      },
       onStartWithRoster: (roster, mapId) => {
         this.currentRoster = roster;
         this.currentMapId = mapId;
@@ -174,12 +298,37 @@ class NavalBattleSimulation {
     });
 
     window.addEventListener('resize', () => this.onResize());
+    this.renderer.domElement.addEventListener('pointerdown', (e) => {
+      this.pointerDownClient = { x: e.clientX, y: e.clientY, button: e.button };
+    });
+    this.renderer.domElement.addEventListener('pointerup', (e) => {
+      if (this.pointerDownClient.button !== 0 || e.button !== 0) return;
+      const moveDist = Math.hypot(e.clientX - this.pointerDownClient.x, e.clientY - this.pointerDownClient.y);
+      if (moveDist > 6) return; // User was orbiting/dragging camera, not clicking!
+
+      if (this.sandbox.active) {
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+        if (hit) {
+          const msg = this.sandbox.applyClick(hit);
+          this.refreshSandboxScene(msg);
+        }
+        return;
+      }
+
+      if (!this.inSetupScreen) {
+        this.pick3DUnitAtScreen(e.clientX, e.clientY);
+      }
+    });
     this.renderer.domElement.addEventListener('pointermove', (e) => {
       this.pointerScreen.x = e.clientX;
       this.pointerScreen.y = e.clientY;
       this.pointerScreen.inside = true;
       this.pointerNdc.x = (e.clientX / window.innerWidth) * 2 - 1;
       this.pointerNdc.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      if (this.sandbox.active) {
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+        this.sandbox.updateCursor(hit);
+      }
     });
     this.renderer.domElement.addEventListener('pointerleave', () => {
       this.pointerScreen.inside = false;
@@ -220,7 +369,8 @@ class NavalBattleSimulation {
   };
 
   public async startNewBattle(openSetupOverlay = false): Promise<void> {
-    this.battleConfig = await loadBattleConfig();
+    this.defaultLoadedConfig = await loadBattleConfig();
+    this.battleConfig = this.userConfigOverride ?? this.defaultLoadedConfig;
     setBallisticGravity(this.battleConfig.simulation.gravity);
 
     // Cleanup old ships & projectiles
@@ -237,9 +387,11 @@ class NavalBattleSimulation {
     this.logs.length = 0;
     this.hud.hideModal();
 
-    const mapCfg = getMapConfig(this.currentMapId);
+    const mapCfg = this.currentMapId === 'sandbox' ? this.sandbox.map : getMapConfig(this.currentMapId);
+    this.sandbox.setActive(false);
+    this.hud.hideSandboxPanel();
     this.terrain.loadMap(mapCfg);
-    this.amphibious.loadMap(mapCfg);
+    this.amphibious.loadMap(mapCfg, this.battleConfig);
 
     this.battleTime = 0;
     this.continueUntilSunkMode = false;
@@ -255,7 +407,7 @@ class NavalBattleSimulation {
     // Randomized battle axis on Open Ocean; structured offshore amphibious approach on Island Maps!
     const minD = this.battleConfig.simulation.startDistanceMin;
     const maxD = Math.max(minD + 50, this.battleConfig.simulation.startDistanceMax);
-    const startDist = mapCfg.isAmphibious ? 2200 : minD + Math.random() * (maxD - minD);
+    const startDist = mapCfg.isAmphibious ? 3700 : minD + Math.random() * (maxD - minD);
     const axisAngle = mapCfg.isAmphibious ? 0 : Math.random() * Math.PI * 2;
     const dirX = Math.cos(axisAngle);
     const dirZ = Math.sin(axisAngle);
@@ -301,7 +453,10 @@ class NavalBattleSimulation {
         return rank(a) - rank(b);
       });
 
-      const lineHeading = Math.atan2(perpX * sideSign, perpZ * sideSign) + sign * 0.14;
+      const customSpawn = mapCfg.fleetSpawns?.[fleet];
+      const lineHeading = customSpawn
+        ? customSpawn.heading
+        : Math.atan2(perpX * sideSign, perpZ * sideSign) + sign * 0.14;
       const lineFwdX = Math.sin(lineHeading);
       const lineFwdZ = Math.cos(lineHeading);
       const lineRightX = lineFwdZ;
@@ -320,23 +475,25 @@ class NavalBattleSimulation {
 
         let x: number;
         let z: number;
-        if (isCarrier && sorted.some((c) => c !== 'enterprise' && c !== 'akagi')) {
-          // Carriers deploy slightly behind the battle line in standoff air-ops position
-          const rearDir = sign; // Away from enemy
+        const anchorX = customSpawn ? customSpawn.x : sign * dirX * halfD;
+        const anchorZ = customSpawn ? customSpawn.z : sign * dirZ * halfD;
+
+        if (isCarrier && sorted.some((c) => c !== 'enterprise' && c !== 'akagi' && c !== 'illustrious')) {
+          const rearDir = sign;
           const asternDist = carrierIdx * 360 + 120;
-          x = sign * dirX * (halfD + 260) + lineRightX * rearDir * 120 - lineFwdX * asternDist;
-          z = sign * dirZ * (halfD + 260) + lineRightZ * rearDir * 120 - lineFwdZ * asternDist;
+          x = anchorX + (customSpawn ? -lineRightX * 260 : sign * dirX * 260 + lineRightX * rearDir * 120) - lineFwdX * asternDist;
+          z = anchorZ + (customSpawn ? -lineRightZ * 260 : sign * dirZ * 260 + lineRightZ * rearDir * 120) - lineFwdZ * asternDist;
           carrierIdx++;
-        } else if (!isEscort || sorted.every((c) => c === 'fletcher' || c === 's100' || c === 'v25')) {
+        } else if (!isEscort || sorted.every((c) => c === 'fletcher' || c === 's100' || c === 'v25' || c === 'shimakaze')) {
           const asternDist = lineIdx * columnSpacing;
-          x = sign * dirX * halfD - lineFwdX * asternDist;
-          z = sign * dirZ * halfD - lineFwdZ * asternDist;
+          x = anchorX - lineFwdX * asternDist;
+          z = anchorZ - lineFwdZ * asternDist;
           lineIdx++;
         } else {
           const flankDir = -sign;
           const asternDist = (escortIdx - 0.5) * 260;
-          x = sign * dirX * halfD + lineRightX * flankDir * 240 - lineFwdX * asternDist;
-          z = sign * dirZ * halfD + lineRightZ * flankDir * 240 - lineFwdZ * asternDist;
+          x = anchorX + lineRightX * flankDir * 240 - lineFwdX * asternDist;
+          z = anchorZ + lineRightZ * flankDir * 240 - lineFwdZ * asternDist;
           escortIdx++;
         }
 
@@ -355,6 +512,8 @@ class NavalBattleSimulation {
     this.teamA = spawnFleet('teamA', this.currentRoster.teamA, -1);
     this.teamB = spawnFleet('teamB', this.currentRoster.teamB, 1);
     this.focusedShipId = this.teamA[0]?.config.id ?? this.teamB[0]?.config.id ?? null;
+    this.focusedUnitId = this.focusedShipId;
+    this.hud.setFocusedUnitBanner(null);
 
     this.addLog({
       time: 0,
@@ -443,10 +602,18 @@ class NavalBattleSimulation {
       }));
 
     const islandObstacles = this.terrain.getIslandObstacles();
+    const coastalThreatA = this.amphibious.getCoastalThreatInfo('teamA');
+    const coastalThreatB = this.amphibious.getCoastalThreatInfo('teamB');
 
     for (const ship of this.allShips) {
       const target = this.pickTargetFor(ship);
-      const groundTarget = this.amphibious.getNearestEnemyGroundTarget(ship.config.fleet, ship.position);
+      const gunCap = ship.getMainGunCapability();
+      const groundTarget = this.amphibious.getNearestEnemyGroundTarget(
+        ship.config.fleet,
+        ship.position,
+        gunCap.maxRange > 0 ? gunCap.maxRange : undefined
+      );
+      const coastalThreat = ship.config.fleet === 'teamA' ? coastalThreatA : coastalThreatB;
       const fleetOrder =
         ship.config.fleet === 'teamA'
           ? stateA.orders.get(ship.config.id)
@@ -463,7 +630,8 @@ class NavalBattleSimulation {
         this.addLog,
         activeAirborne,
         islandObstacles,
-        groundTarget
+        groundTarget,
+        coastalThreat
       );
 
       // Carrier Strike & Fighter CAP Launches (strikes enemy ships OR island bunkers/airfields!)
@@ -585,10 +753,20 @@ class NavalBattleSimulation {
       }
     }
 
-    // Step Amphibious Land-Sea System (Landing Craft, Tanks, Field Artillery, Infantry, Coastal Bunkers, Airfields!)
-    const amphibEvents = this.amphibious.update(dt, this.battleTime, this.teamA, this.teamB, this.addLog);
+    // Step Amphibious Land-Sea System (Landing Craft, Tanks, Field Artillery, Infantry, Fortifications, Coastal Bunkers, Airfields!)
+    const amphibEvents = this.amphibious.update(
+      dt,
+      this.battleTime,
+      this.teamA,
+      this.teamB,
+      this.addLog,
+      (fleet, fromPos, maxR) => this.airWing.getNearestEnemyAircraft(fleet, fromPos, maxR)
+    );
     for (const sh of amphibEvents.shoreShells) {
       this.spawnRawProjectile('shore', sh.fleet, sh.muzzlePos, sh.velocity, sh.spec);
+    }
+    for (const aa of amphibEvents.aaFires) {
+      this.airWing.fireLandAAShell(aa.fleet, aa.label, aa.origin, aa.targetPos, aa.targetVel);
     }
     for (const launch of amphibEvents.airLaunches) {
       this.airWing.launchFromAirfield(
@@ -701,7 +879,7 @@ class NavalBattleSimulation {
           time: this.battleTime,
           fleet: 'teamA',
           severity: 'sink',
-          text: '🚩 两栖登陆大捷！岛屿岸防要塞、机场与守军已全部肃清，夺岛成功！',
+          text: '🚩 两栖夺岛大捷！岛上全部战略据点已成功占领，战役胜利！',
         });
       }
       this.finalModalDelay = this.battleConfig.simulation.endModalDelaySec;
@@ -863,28 +1041,63 @@ class NavalBattleSimulation {
       this.camera.position.lerp(desiredPos, lerpRate * 0.65);
       this.camera.lookAt(this.controls.target);
     } else if (this.cameraMode === 'follow') {
-      const focusShip =
-        (this.focusedShipId ? this.shipById.get(this.focusedShipId) : undefined) ?? this.allShips[0];
-      if (!focusShip) return;
-      const target = this.pickTargetFor(focusShip);
-      const toEnemy = target
-        ? new THREE.Vector3().subVectors(target.position, focusShip.position).normalize()
-        : new THREE.Vector3(Math.sin(focusShip.heading), 0, Math.cos(focusShip.heading));
+      const targetId = this.focusedUnitId ?? this.focusedShipId;
+      const focusShip = targetId ? this.shipById.get(targetId) : undefined;
+      if (focusShip) {
+        const target = this.pickTargetFor(focusShip);
+        const toEnemy = target
+          ? new THREE.Vector3().subVectors(target.position, focusShip.position).normalize()
+          : new THREE.Vector3(Math.sin(focusShip.heading), 0, Math.cos(focusShip.heading));
 
-      const backDist = Math.max(110, focusShip.config.length * 1.05);
-      const height = Math.max(42, focusShip.config.length * 0.34);
-      const desiredPos = focusShip.position
-        .clone()
-        .addScaledVector(toEnemy, -backDist)
-        .add(new THREE.Vector3(0, height, 0));
-      const lookAtPt = target
-        ? focusShip.position.clone().lerp(target.position, 0.25)
-        : focusShip.position.clone();
-      lookAtPt.y = focusShip.config.freeboard * 1.2;
+        const backDist = Math.max(110, focusShip.config.length * 1.05);
+        const height = Math.max(42, focusShip.config.length * 0.34);
+        const desiredPos = focusShip.position
+          .clone()
+          .addScaledVector(toEnemy, -backDist)
+          .add(new THREE.Vector3(0, height, 0));
+        const lookAtPt = target
+          ? focusShip.position.clone().lerp(target.position, 0.25)
+          : focusShip.position.clone();
+        lookAtPt.y = focusShip.config.freeboard * 1.2;
 
-      this.controls.target.lerp(lookAtPt, lerpRate * 1.4);
-      this.camera.position.lerp(desiredPos, lerpRate * 1.2);
-      this.camera.lookAt(this.controls.target);
+        this.lastFocusedPos.copy(focusShip.position);
+        this.controls.target.lerp(lookAtPt, lerpRate * 1.4);
+        this.camera.position.lerp(desiredPos, lerpRate * 1.2);
+        this.camera.lookAt(this.controls.target);
+        this.hud.setFocusedUnitBanner({
+          id: focusShip.config.id,
+          kind: 'ship',
+          label: `${focusShip.config.nameCn} (${focusShip.config.categoryCn})`,
+          sublabel: `${focusShip.getSpeedKnots().toFixed(1)} kt · ${focusShip.tacticalState}`,
+          fleet: focusShip.config.fleet,
+          position: focusShip.position,
+          heading: focusShip.heading,
+          followDist: backDist,
+          followHeight: height,
+        });
+      } else {
+        // Universal Unit Camera: follow ANY Aircraft, Tank, Infantry, Artillery, Landing Craft, Bunker, Airfield, or Flag!
+        const allUnits = this.getAllSelectableUnits();
+        const found = targetId ? allUnits.find((u) => u.id === targetId) : undefined;
+        if (found) {
+          this.lastFocusedPos.copy(found.position);
+          const fwd = new THREE.Vector3(Math.sin(found.heading), 0, Math.cos(found.heading));
+          const desiredPos = found.position
+            .clone()
+            .addScaledVector(fwd, -found.followDist)
+            .add(new THREE.Vector3(0, found.followHeight, 0));
+          const lookAtPt = found.position.clone().add(new THREE.Vector3(0, found.kind === 'aircraft' ? 0 : 4, 0));
+
+          this.controls.target.lerp(lookAtPt, lerpRate * 2.2);
+          this.camera.position.lerp(desiredPos, lerpRate * 1.8);
+          this.camera.lookAt(this.controls.target);
+          this.hud.setFocusedUnitBanner(found);
+        } else {
+          this.controls.target.lerp(this.lastFocusedPos, lerpRate);
+          this.camera.lookAt(this.controls.target);
+          this.hud.setFocusedUnitBanner(null);
+        }
+      }
     }
   }
 
@@ -917,16 +1130,122 @@ class NavalBattleSimulation {
       this.hud.update(
         this.teamA,
         this.teamB,
-        this.focusedShipId,
+        this.focusedUnitId ?? this.focusedShipId,
         this.battleTime,
         this.logs,
         this.continueUntilSunkMode,
         this.tacticTextA,
         this.tacticTextB,
-        this.amphibious.getSummary()
+        this.amphibious.getSummary(),
+        this.getAllSelectableUnits()
       );
     }
   };
+
+  private getAllSelectableUnits(): SelectableUnitInfo[] {
+    const units: SelectableUnitInfo[] = [];
+    for (const s of this.allShips) {
+      if (s.isSinking()) continue;
+      units.push({
+        id: s.config.id,
+        kind: 'ship',
+        label: `${s.config.nameCn} (${s.config.categoryCn})`,
+        sublabel: `${s.getSpeedKnots().toFixed(1)} kt · 浮力 ${Math.round(s.damage.stability.reserveBuoyancyRatio * 100)}%`,
+        fleet: s.config.fleet,
+        position: s.position.clone(),
+        heading: s.heading,
+        followDist: Math.max(110, s.config.length * 1.05),
+        followHeight: Math.max(42, s.config.length * 0.34),
+      });
+    }
+    units.push(...this.airWing.getSelectableUnits());
+    units.push(...this.amphibious.getSelectableUnits());
+    return units;
+  }
+
+  private raycastSeaOrTerrain(clientX: number, clientY: number): THREE.Vector3 | null {
+    const ndc = new THREE.Vector2(
+      (clientX / window.innerWidth) * 2 - 1,
+      -(clientY / window.innerHeight) * 2 + 1
+    );
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const hitPt = new THREE.Vector3();
+    if (!this.raycaster.ray.intersectPlane(this.seaPlane, hitPt)) return null;
+    // Refine elevation against analytical terrain height!
+    const h = this.terrain.getTerrainHeight(hitPt.x, hitPt.z);
+    if (h > 0) hitPt.y = h;
+    return hitPt;
+  }
+
+  private pick3DUnitAtScreen(clientX: number, clientY: number): void {
+    const units = this.getAllSelectableUnits();
+    let best: SelectableUnitInfo | null = null;
+    let bestPx = 40; // Generous 40px click radius so fast planes & infantry are super easy to click!
+    const proj = new THREE.Vector3();
+
+    for (const u of units) {
+      proj.copy(u.position).project(this.camera);
+      if (proj.z < -1 || proj.z > 1) continue;
+      const sx = (proj.x * 0.5 + 0.5) * window.innerWidth;
+      const sy = (-proj.y * 0.5 + 0.5) * window.innerHeight;
+      const px = Math.hypot(sx - clientX, sy - clientY);
+      if (px < bestPx) {
+        bestPx = px;
+        best = u;
+      }
+    }
+
+    if (best) {
+      this.focusedUnitId = best.id;
+      if (best.kind === 'ship') this.focusedShipId = best.id;
+      this.cameraMode = 'follow';
+      this.hud.setActiveCamera('follow');
+      this.hud.setFocusedUnitBanner(best);
+    }
+  }
+
+  private enterSandboxMode(): void {
+    this.hud.hideModal();
+    this.inSetupScreen = true;
+    this.paused = true;
+    this.hud.setPaused(true);
+
+    // Clear active ships/projectiles so user has a clean 3D map canvas to sculpt!
+    for (const s of this.allShips) this.scene.remove(s.model.root);
+    for (const p of this.projectiles) this.scene.remove(p.mesh);
+    this.teamA = [];
+    this.teamB = [];
+    this.allShips = [];
+    this.shipById.clear();
+    this.projectiles.length = 0;
+    this.effects.clear();
+    this.airWing.clear();
+
+    this.sandbox.setActive(true);
+    this.refreshSandboxScene('🛠 沙盒地图编辑器已就绪：左键点击海面/岛屿放置，右键或拖拽旋转视角');
+
+    this.cameraMode = 'free';
+    this.hud.setActiveCamera('free');
+    this.controls.target.set(450, 0, 0);
+    this.camera.position.set(-1400, 2200, 2600);
+    this.controls.update();
+  }
+
+  private refreshSandboxScene(statusMsg?: string): void {
+    this.terrain.loadMap(this.sandbox.map);
+    this.amphibious.loadMap(this.sandbox.map, this.battleConfig);
+    this.sandbox.rebuildSpawnMarkers();
+    this.hud.showSandboxPanel(this.sandbox.brush, this.sandbox.getStatsSummary(), statusMsg);
+  }
+
+  private exitSandboxMode(openFleetSetup: boolean): void {
+    this.sandbox.saveMap();
+    this.sandbox.setActive(false);
+    this.hud.hideSandboxPanel();
+    this.currentMapId = 'sandbox';
+    this.inSetupScreen = openFleetSetup;
+    this.startNewBattle(openFleetSetup);
+  }
 
   /**
    * Detects when mouse cursor approaches any visible weapon range ring edge,
