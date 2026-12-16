@@ -102,7 +102,7 @@ export class ServerClient {
     return data as T;
   }
 
-  public async checkHealth(): Promise<{ ok: boolean; dbDriver: string; rooms: number }> {
+  public async checkHealth(): Promise<{ ok: boolean; dbDriver: string; rooms: number; emailEnabled?: boolean }> {
     return this.request('/api/health');
   }
 
@@ -119,10 +119,24 @@ export class ServerClient {
     }
   }
 
-  public async register(username: string, password: string): Promise<ServerUser> {
+  public async sendRegisterCode(email: string): Promise<{
+    ok: boolean;
+    message: string;
+    expiresInSec: number;
+    cooldownSec: number;
+    devMode?: boolean;
+    devCode?: string;
+  }> {
+    return this.request('/api/auth/register/send-code', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
+  }
+
+  public async register(username: string, email: string, code: string, password: string): Promise<ServerUser> {
     const data = await this.request<{ token: string; user: ServerUser }>('/api/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, email, code, password }),
     });
     this.token = data.token;
     this.user = data.user;
@@ -139,6 +153,27 @@ export class ServerClient {
     this.user = data.user;
     localStorage.setItem(KEY_AUTH_TOKEN, this.token);
     return data.user;
+  }
+
+  public async sendPasswordResetCode(email: string): Promise<{
+    ok: boolean;
+    message: string;
+    expiresInSec: number;
+    cooldownSec: number;
+    devMode?: boolean;
+    devCode?: string;
+  }> {
+    return this.request('/api/auth/password/send-code', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
+  }
+
+  public async resetPassword(email: string, code: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
+    return this.request('/api/auth/password/reset', {
+      method: 'POST',
+      body: JSON.stringify({ email, code, newPassword }),
+    });
   }
 
   // ===== Server Cloud Save Slots (Logged-in Users Only) =====

@@ -668,6 +668,8 @@ export interface LocalSaveSlot {
 export interface ServerUser {
   id: number;
   username: string;
+  email?: string;
+  emailVerified?: boolean;
   role: 'user' | 'admin';
   maxSlots: number | null;
   effectiveMaxSlots: number;

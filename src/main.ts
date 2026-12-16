@@ -94,7 +94,9 @@ class NavalBattleSimulation {
   private logs: BattleLogEntry[] = [];
 
   private initialized = false;
+  private inMainMenu = true;
   private inSetupScreen = true;
+  private menuAnimTime = 0;
   private battleTime = 0;
   private timeScale = 1;
   private paused = false;
@@ -194,30 +196,24 @@ class NavalBattleSimulation {
         this.hud.setActiveCamera('overview');
         this.hud.setFocusedUnitBanner(null);
       },
-      onOpenSandboxEditor: () => {
-        this.setGameMode('sandbox');
-        this.enterSandboxMode();
-      },
-      onOpenModeHub: () => {
-        this.inSetupScreen = true;
-        this.paused = true;
-        this.hud.setPaused(true);
-        this.hud.hideModal();
-        this.onlinePanels.openModeHubModal(this.currentGameMode);
-      },
       onOpenSavesModal: () => {
+        const wasSetup = this.inSetupScreen;
         this.inSetupScreen = true;
         this.paused = true;
         this.hud.setPaused(true);
         this.hud.hideModal();
-        this.onlinePanels.openSavesModal('local');
+        this.onlinePanels.openSavesModal('local', () => {
+          if (this.inMainMenu) {
+            this.onlinePanels.openMainMenu();
+          } else if (!wasSetup) {
+            this.inSetupScreen = false;
+            this.paused = false;
+            this.hud.setPaused(false);
+          }
+        });
       },
-      onOpenAccountModal: () => {
-        this.inSetupScreen = true;
-        this.paused = true;
-        this.hud.setPaused(true);
-        this.hud.hideModal();
-        this.onlinePanels.openAccountModal();
+      onReturnToMainMenu: () => {
+        this.enterMainMenu();
       },
       onSandboxBrushChanged: () => {
         // Live cursor adapts on next pointer move
@@ -232,8 +228,7 @@ class NavalBattleSimulation {
       onSandboxCancel: () => {
         this.sandbox.setActive(false);
         this.hud.hideSandboxPanel();
-        this.inSetupScreen = false;
-        this.startNewBattle(true);
+        this.enterMainMenu();
       },
       onSpeedChange: (spd) => {
         this.timeScale = spd;
@@ -261,62 +256,7 @@ class NavalBattleSimulation {
         this.openFleetSetupModal();
       },
       onOpenConfigModal: () => {
-        const wasSetup = this.inSetupScreen;
-        this.inSetupScreen = true;
-        this.paused = true;
-        this.hud.setPaused(true);
-        this.hud.showConfigModal(
-          this.battleConfig,
-          (updatedCfg) => {
-            this.userConfigOverride = updatedCfg;
-            this.battleConfig = updatedCfg;
-            if (wasSetup) {
-              this.openFleetSetupModal();
-            } else {
-              this.inSetupScreen = false;
-              this.startNewBattle();
-            }
-          },
-          () => {
-            this.userConfigOverride = null;
-            this.battleConfig = this.defaultLoadedConfig;
-            this.hud.showConfigModal(
-              this.battleConfig,
-              (updatedCfg) => {
-                this.userConfigOverride = updatedCfg;
-                this.battleConfig = updatedCfg;
-                if (wasSetup) {
-                  this.openFleetSetupModal();
-                } else {
-                  this.inSetupScreen = false;
-                  this.startNewBattle();
-                }
-              },
-              () => {
-                this.userConfigOverride = null;
-                this.battleConfig = this.defaultLoadedConfig;
-              },
-              () => {
-                if (wasSetup) {
-                  this.openFleetSetupModal();
-                } else {
-                  this.inSetupScreen = false;
-                  this.paused = false;
-                  this.hud.setPaused(false);
-                }
-              }
-            );
-          },
-          () => {
-            if (wasSetup) {
-              this.openFleetSetupModal();
-            } else {
-              this.inSetupScreen = false;
-              this.paused = false;
-              this.hud.setPaused(false);
-            }
-          }
-        );
+        this.openGlobalConfigModal(this.inSetupScreen ? 'setup' : 'battle');
       },
       onStartWithRoster: (roster, mapId, startDistanceRange, shipOverrides, airfieldOverrides) => {
         this.currentRoster = roster;
@@ -397,6 +337,9 @@ class NavalBattleSimulation {
       },
       onJoinOnlineRoom: (roomSummary, myFleet) => {
         this.enterOnlineRoom(roomSummary, myFleet);
+      },
+      onOpenConfigFromMenu: () => {
+        this.openGlobalConfigModal('menu');
       },
     });
 
@@ -518,10 +461,80 @@ class NavalBattleSimulation {
       }
     });
 
-    // Spawn default fleet in background & open Fleet Setup so user can assign factions right away
-    this.startNewBattle(true).then(() => {
+    // Spawn showcase fleet in 3D background & immediately display the《舰队对决》Main Menu
+    this.startNewBattle(false, true).then(() => {
       this.animate();
     });
+  }
+
+  private enterMainMenu(): void {
+    this.leaveOnlineRoom();
+    if (this.rts.deploymentActive) {
+      this.rts.exitDeployment();
+      this.onlinePanels.hideDeploymentPanel();
+    }
+    if (this.sandbox.active) {
+      this.sandbox.setActive(false);
+      this.hud.hideSandboxPanel();
+    }
+    if (this.xrayMode) {
+      this.toggleXRay();
+    }
+    this.hud.hideModal();
+    this.inMainMenu = true;
+    this.inSetupScreen = true;
+    this.paused = true;
+    this.hud.setPaused(true);
+    this.hud.setMainMenuMode(true);
+    this.cameraMode = 'cinematic';
+    this.hud.setActiveCamera('cinematic');
+    this.refreshRTSBar();
+    this.onlinePanels.openMainMenu();
+  }
+
+  private openGlobalConfigModal(returnTo: 'menu' | 'setup' | 'battle'): void {
+    this.inSetupScreen = true;
+    this.paused = true;
+    this.hud.setPaused(true);
+
+    const finish = (applyRestart: boolean) => {
+      if (returnTo === 'menu') {
+        this.onlinePanels.openMainMenu();
+      } else if (returnTo === 'setup') {
+        this.openFleetSetupModal();
+      } else if (applyRestart) {
+        this.inSetupScreen = false;
+        this.startNewBattle();
+      } else {
+        this.inSetupScreen = false;
+        this.paused = false;
+        this.hud.setPaused(false);
+      }
+    };
+
+    const show = () => {
+      this.hud.showConfigModal(
+        this.battleConfig,
+        (updatedCfg) => {
+          this.userConfigOverride = updatedCfg;
+          this.battleConfig = updatedCfg;
+          if (returnTo === 'menu') {
+            this.onlinePanels.showToast('✅ 全局战场参数已保存');
+          }
+          finish(true);
+        },
+        () => {
+          this.userConfigOverride = null;
+          this.battleConfig = this.defaultLoadedConfig;
+          show();
+        },
+        () => {
+          finish(false);
+        }
+      );
+    };
+
+    show();
   }
 
   private openFleetSetupModal(): void {
@@ -554,7 +567,7 @@ class NavalBattleSimulation {
     }
   };
 
-  public async startNewBattle(openSetupOverlay = false): Promise<void> {
+  public async startNewBattle(openSetupOverlay = false, showMainMenu = false): Promise<void> {
     this.defaultLoadedConfig = await loadBattleConfig();
     this.battleConfig = this.userConfigOverride ?? this.defaultLoadedConfig;
     setBallisticGravity(this.battleConfig.simulation.gravity);
@@ -572,6 +585,9 @@ class NavalBattleSimulation {
     this.airWing.clear();
     this.logs.length = 0;
     this.hud.hideModal();
+    if (!showMainMenu) {
+      this.onlinePanels.closeModal();
+    }
 
     const mapCfg = this.currentMapId === 'sandbox' ? this.sandbox.map : getMapConfig(this.currentMapId);
     const activePVPLimits =
@@ -590,9 +606,11 @@ class NavalBattleSimulation {
     this.finalModalDelay = 0;
     this.finalModalShown = false;
     this.winnerFleet = null;
-    this.inSetupScreen = openSetupOverlay;
-    this.paused = openSetupOverlay;
+    this.inMainMenu = showMainMenu;
+    this.inSetupScreen = openSetupOverlay || showMainMenu;
+    this.paused = openSetupOverlay || showMainMenu;
     this.hud.setPaused(this.paused);
+    this.hud.setMainMenuMode(showMainMenu);
 
     // User-configurable initial engagement distance (exact when min === max, randomized inside [min, max] otherwise!)
     const minD = Math.max(800, this.battleConfig.simulation.startDistanceMin);
@@ -810,8 +828,8 @@ class NavalBattleSimulation {
       .copy(mid)
       .add(new THREE.Vector3(perpX * overviewOffset.dist, overviewOffset.height, perpZ * overviewOffset.dist));
     this.camera.lookAt(mid);
-    this.cameraMode = 'overview';
-    this.hud.setActiveCamera('overview');
+    this.cameraMode = showMainMenu ? 'cinematic' : 'overview';
+    this.hud.setActiveCamera(this.cameraMode);
     this.hud.update(
       this.teamA,
       this.teamB,
@@ -825,7 +843,9 @@ class NavalBattleSimulation {
     );
     this.initialized = true;
 
-    if (openSetupOverlay) {
+    if (showMainMenu) {
+      this.onlinePanels.openMainMenu();
+    } else if (openSetupOverlay) {
       this.openFleetSetupModal();
     }
   }
@@ -1441,6 +1461,9 @@ class NavalBattleSimulation {
         this.stepSimulation(step);
         remaining -= step;
       }
+    } else if (this.inMainMenu) {
+      this.menuAnimTime += realDt;
+      this.ocean.update(this.menuAnimTime);
     }
 
     this.updateCamera(realDt);
@@ -1558,9 +1581,12 @@ class NavalBattleSimulation {
 
   private enterSandboxMode(): void {
     this.hud.hideModal();
+    this.onlinePanels.closeModal();
+    this.inMainMenu = false;
     this.inSetupScreen = true;
     this.paused = true;
     this.hud.setPaused(true);
+    this.hud.setMainMenuMode(true);
 
     // Clear active ships/projectiles so user has a clean 3D map canvas to sculpt!
     for (const s of this.allShips) this.scene.remove(s.model.root);
@@ -1655,7 +1681,6 @@ class NavalBattleSimulation {
 
   private setGameMode(mode: GameMode): void {
     this.currentGameMode = mode;
-    this.hud.setModeHubLabel(mode);
     if (mode !== 'pvp' && this.onlineWS) {
       this.leaveOnlineRoom();
     }
@@ -1665,11 +1690,9 @@ class NavalBattleSimulation {
   }
 
   private syncAccountBadge(): void {
-    const u = this.serverClient.getUser();
-    if (u) {
-      this.hud.setAccountStatus(`👤 ${u.username} (${u.usedSlots}/${u.effectiveMaxSlots})`, true);
-    } else {
-      this.hud.setAccountStatus('👤 游客模式', false);
+    // If the Main Menu title screen is currently open, re-render it so the top-bar account pill refreshes!
+    if (this.inMainMenu && document.getElementById('title-screen-overlay')) {
+      this.onlinePanels.openMainMenu();
     }
   }
 
@@ -1790,9 +1813,11 @@ class NavalBattleSimulation {
   ): void {
     this.hud.hideModal();
     this.onlinePanels.closeModal();
+    this.inMainMenu = false;
     this.inSetupScreen = true;
     this.paused = true;
     this.hud.setPaused(true);
+    this.hud.setMainMenuMode(true);
 
     // Clear active ships so deployment ghosts are crisp and unambiguous
     for (const s of this.allShips) this.scene.remove(s.model.root);
@@ -1892,8 +1917,7 @@ class NavalBattleSimulation {
         if (isOnlinePVP) {
           this.leaveOnlineRoom();
         }
-        this.inSetupScreen = false;
-        this.startNewBattle(false);
+        this.enterMainMenu();
       },
     });
   }
@@ -1917,7 +1941,10 @@ class NavalBattleSimulation {
             onUpdateRoster: (r: ShipClassId[]) => this.onlineWS?.sendRoster(r),
             onToggleReady: (ready: boolean) => this.onlineWS?.sendReady(ready),
             onSendChat: (text: string) => this.onlineWS?.sendChat(text),
-            onLeave: () => this.leaveOnlineRoom(),
+            onLeave: () => {
+              this.leaveOnlineRoom();
+              this.enterMainMenu();
+            },
           });
         } else if (state.status === 'deploying') {
           this.currentRoster = {
@@ -1974,7 +2001,10 @@ class NavalBattleSimulation {
             onUpdateRoster: (r: ShipClassId[]) => this.onlineWS?.sendRoster(r),
             onToggleReady: (ready: boolean) => this.onlineWS?.sendReady(ready),
             onSendChat: (text: string) => this.onlineWS?.sendChat(text),
-            onLeave: () => this.leaveOnlineRoom(),
+            onLeave: () => {
+              this.leaveOnlineRoom();
+              this.enterMainMenu();
+            },
           });
         }
       },

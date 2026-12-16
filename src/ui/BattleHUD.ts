@@ -39,10 +39,8 @@ export interface HUDCallbacks {
   onToggleXRay: () => void;
   onOpenFleetSetup: () => void;
   onOpenConfigModal: () => void;
-  onOpenSandboxEditor: () => void;
-  onOpenModeHub: () => void;
   onOpenSavesModal: () => void;
-  onOpenAccountModal: () => void;
+  onReturnToMainMenu: () => void;
   onSandboxBrushChanged: () => void;
   onSandboxTemplate: (tpl: 'blank' | 'default' | 'iwo_jima') => void;
   onSandboxPlay: (openFleetSetup: boolean) => void;
@@ -84,6 +82,7 @@ export class BattleHUD {
   public readonly xrayPanel: XRayPanel;
 
   private uiHidden = false;
+  private mainMenuMode = false;
   private unitPickerOpen = false;
   private unitPickerFilter: 'all' | SelectableUnitKind = 'all';
   private lastUnitPickerRenderMs = 0;
@@ -102,8 +101,6 @@ export class BattleHUD {
   private pauseBtn!: HTMLButtonElement;
   private ringsBtn!: HTMLButtonElement;
   private xrayBtn!: HTMLButtonElement;
-  private accountBtn!: HTMLButtonElement;
-  private modeHubBtn!: HTMLButtonElement;
 
   // Persistent ship-card DOM refs (in-place updates so clicks NEVER get swallowed by innerHTML rebuild!)
   private cardCache = new Map<
@@ -228,10 +225,10 @@ export class BattleHUD {
 
     const camGroup = this.root.querySelector('#cam-group')!;
     const camDefs: Array<[CameraMode, string]> = [
-      ['overview', '舰队全景'],
-      ['cinematic', '电影追踪'],
-      ['follow', '跟随单位'],
-      ['free', '自由视角'],
+      ['overview', '全景'],
+      ['cinematic', '电影'],
+      ['follow', '跟随'],
+      ['free', '自由'],
     ];
     for (const [mode, label] of camDefs) {
       const btn = document.createElement('button');
@@ -244,7 +241,7 @@ export class BattleHUD {
 
     this.unitPickerBtn = document.createElement('button');
     this.unitPickerBtn.className = 'ctrl-btn';
-    this.unitPickerBtn.textContent = '🎥 全部单位';
+    this.unitPickerBtn.textContent = '🎥 单位';
     this.unitPickerBtn.title = '选择任意舰船、飞机、坦克、步兵、登陆艇或堡垒作为视角（也可直接在3D画面左键点击！）';
     this.unitPickerBtn.onclick = () => {
       this.unitPickerOpen = !this.unitPickerOpen;
@@ -279,64 +276,59 @@ export class BattleHUD {
 
     this.xrayBtn = document.createElement('button');
     this.xrayBtn.className = 'ctrl-btn xray-toggle-btn';
-    this.xrayBtn.textContent = '🔍 毁伤透视 (X)';
+    this.xrayBtn.textContent = '🔍 透视(X)';
+    this.xrayBtn.title = '开启或关闭 3D/2D 舰船与单位毁伤透视 (快捷键 X)';
     this.xrayBtn.onclick = () => this.callbacks.onToggleXRay();
     actionGroup.appendChild(this.xrayBtn);
 
-    this.modeHubBtn = document.createElement('button');
-    this.modeHubBtn.className = 'ctrl-btn active';
-    this.modeHubBtn.textContent = '🎮 演示模式';
-    this.modeHubBtn.title = '切换演示模式 / 沙盒模式(RTS) / 对战模式(人机与联机PVP)';
-    this.modeHubBtn.onclick = () => this.callbacks.onOpenModeHub();
-    actionGroup.appendChild(this.modeHubBtn);
-
     const setupBtn = document.createElement('button');
     setupBtn.className = 'ctrl-btn';
-    setupBtn.textContent = '⚓ 编队/地图';
+    setupBtn.textContent = '⚓ 编队';
+    setupBtn.title = '重新配置双方舰队、地图与舰船参数';
     setupBtn.onclick = () => this.callbacks.onOpenFleetSetup();
     actionGroup.appendChild(setupBtn);
 
     const cfgBtn = document.createElement('button');
     cfgBtn.className = 'ctrl-btn';
-    cfgBtn.textContent = '⚙ 参数配置';
+    cfgBtn.textContent = '⚙ 参数';
+    cfgBtn.title = '全局战场参数与岛屿机场配置';
     cfgBtn.onclick = () => this.callbacks.onOpenConfigModal();
     actionGroup.appendChild(cfgBtn);
 
-    const sandboxBtn = document.createElement('button');
-    sandboxBtn.className = 'ctrl-btn';
-    sandboxBtn.textContent = '🛠 沙盒模式';
-    sandboxBtn.onclick = () => this.callbacks.onOpenSandboxEditor();
-    actionGroup.appendChild(sandboxBtn);
-
     const savesBtn = document.createElement('button');
     savesBtn.className = 'ctrl-btn';
-    savesBtn.textContent = '💾 存档/导出码';
+    savesBtn.textContent = '💾 存档';
     savesBtn.title = '本地无限栏位存档、服务器云端存档与导出码导入导出';
     savesBtn.onclick = () => this.callbacks.onOpenSavesModal();
     actionGroup.appendChild(savesBtn);
 
-    this.accountBtn = document.createElement('button');
-    this.accountBtn.className = 'ctrl-btn';
-    this.accountBtn.textContent = '👤 游客模式';
-    this.accountBtn.title = '登录/注册账号、配置服务器地址与管理员后台入口';
-    this.accountBtn.onclick = () => this.callbacks.onOpenAccountModal();
-    actionGroup.appendChild(this.accountBtn);
-
     const restartBtn = document.createElement('button');
     restartBtn.className = 'ctrl-btn restart-btn';
-    restartBtn.textContent = '重新开始 (R)';
+    restartBtn.textContent = '重开(R)';
+    restartBtn.title = '使用当前编队重新开始本场战斗 (快捷键 R)';
     restartBtn.onclick = () => this.callbacks.onRestart();
     actionGroup.appendChild(restartBtn);
+
+    const menuBtn = document.createElement('button');
+    menuBtn.className = 'ctrl-btn main-menu-btn';
+    menuBtn.textContent = '🏠 主菜单';
+    menuBtn.title = '返回《舰队对决》主菜单（切换模式、沙盒、联机PVP、账号与服务器）';
+    menuBtn.onclick = () => this.callbacks.onReturnToMainMenu();
+    actionGroup.appendChild(menuBtn);
   }
 
-  public setAccountStatus(label: string, loggedIn: boolean): void {
-    this.accountBtn.textContent = label;
-    this.accountBtn.classList.toggle('active', loggedIn);
-  }
-
-  public setModeHubLabel(mode: 'demo' | 'sandbox' | 'pvp'): void {
-    this.modeHubBtn.textContent =
-      mode === 'sandbox' ? '🎮 沙盒RTS' : mode === 'pvp' ? '🎮 对战模式' : '🎮 演示模式';
+  public setMainMenuMode(inMenu: boolean): void {
+    this.mainMenuMode = inMenu;
+    this.hudChromeEl.classList.toggle('hud-hidden', inMenu || this.uiHidden);
+    this.hudToggleFab.style.display = inMenu ? 'none' : '';
+    if (inMenu) {
+      this.unitPickerOpen = false;
+      this.unitPickerBtn.classList.remove('active');
+      this.unitPickerEl.style.display = 'none';
+      this.focusedBannerEl.style.display = 'none';
+      this.rangeTooltipEl.style.display = 'none';
+      this.xrayPanel.setVisible(false);
+    }
   }
 
   public setActiveCamera(mode: CameraMode): void {
@@ -383,6 +375,7 @@ export class BattleHUD {
   }
 
   public toggleUIHidden(): void {
+    if (this.mainMenuMode) return;
     this.uiHidden = !this.uiHidden;
     this.hudChromeEl.classList.toggle('hud-hidden', this.uiHidden);
     this.hudToggleFab.textContent = this.uiHidden ? '👁 展开UI' : '👁 隐藏UI';
@@ -395,7 +388,7 @@ export class BattleHUD {
 
   public setXRayActive(active: boolean): void {
     this.xrayBtn.classList.toggle('active', active);
-    this.xrayBtn.textContent = active ? '🔍 关闭透视 (X)' : '🔍 毁伤透视 (X)';
+    this.xrayBtn.textContent = active ? '🔍 关透视(X)' : '🔍 透视(X)';
     this.xrayPanel.setVisible(active);
   }
 
@@ -1876,7 +1869,7 @@ export class BattleHUD {
             </div>
 
             <div class="modal-actions">
-              <button class="ctrl-btn" style="padding:10px 14px;font-size:13px" id="open-sandbox-from-setup-btn">🛠 沙盒编辑器</button>
+              <button class="secondary-btn" style="padding:10px 14px;font-size:13px" id="back-to-menu-from-setup-btn">← 返回主菜单</button>
               <button class="ctrl-btn" style="padding:10px 14px;font-size:13px" id="open-config-from-setup-btn">⚙ 战场全局参数</button>
               <button class="ctrl-btn tune-fleet-btn" style="padding:10px 15px;font-size:13.5px" id="open-ship-tuning-btn" ${totalSelectedShips === 0 && mapAirfieldCount === 0 ? 'disabled' : ''}>
                 🔧 配置舰船与机场机队${modCount > 0 ? ` (${modCount}项已改)` : ''}
@@ -2010,8 +2003,8 @@ export class BattleHUD {
         }
       });
 
-      this.modalEl.querySelector('#open-sandbox-from-setup-btn')?.addEventListener('click', () => {
-        this.callbacks.onOpenSandboxEditor();
+      this.modalEl.querySelector('#back-to-menu-from-setup-btn')?.addEventListener('click', () => {
+        this.callbacks.onReturnToMainMenu();
       });
 
       this.modalEl.querySelector('#open-config-from-setup-btn')?.addEventListener('click', () => {
@@ -2246,6 +2239,7 @@ export class BattleHUD {
             <button class="primary-restart" id="btn-continue-sink">🔥 继续演示直至彻底沉没</button>
             <button class="ctrl-btn" style="padding:10px 18px;font-size:14px" id="btn-mk-setup">⚙ 重新配置舰队</button>
             <button class="ctrl-btn" style="padding:10px 18px;font-size:14px" id="btn-mk-restart">🔄 重新开始</button>
+            <button class="secondary-btn" style="padding:10px 16px;font-size:14px" id="btn-mk-menu">🏠 主菜单</button>
           </div>
         </div>
       </div>
@@ -2260,6 +2254,9 @@ export class BattleHUD {
     });
     this.modalEl.querySelector('#btn-mk-restart')?.addEventListener('click', () => {
       this.callbacks.onRestart();
+    });
+    this.modalEl.querySelector('#btn-mk-menu')?.addEventListener('click', () => {
+      this.callbacks.onReturnToMainMenu();
     });
   }
 
@@ -2323,6 +2320,7 @@ export class BattleHUD {
           <div class="modal-actions">
             <button class="primary-restart" id="modal-restart-btn">🔄 同编队重新演示</button>
             <button class="ctrl-btn" style="padding:10px 20px;font-size:14px" id="modal-setup-btn">⚙ 重新配置舰队</button>
+            <button class="secondary-btn" style="padding:10px 18px;font-size:14px" id="modal-menu-btn">🏠 返回主菜单</button>
           </div>
         </div>
       </div>
@@ -2333,6 +2331,9 @@ export class BattleHUD {
     });
     this.modalEl.querySelector('#modal-setup-btn')?.addEventListener('click', () => {
       this.callbacks.onOpenFleetSetup();
+    });
+    this.modalEl.querySelector('#modal-menu-btn')?.addEventListener('click', () => {
+      this.callbacks.onReturnToMainMenu();
     });
   }
 

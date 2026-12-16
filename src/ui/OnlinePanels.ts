@@ -39,6 +39,7 @@ export interface OnlinePanelsCallbacks {
   onOpenSandboxUnitDeploy: (baseMapId: MapId) => void;
   onStartVsAIDeploy: (mapId: MapId, roster: FleetRosterConfig) => void;
   onJoinOnlineRoom: (room: PVPRoomSummary, myFleet: FleetSide) => void;
+  onOpenConfigFromMenu: () => void;
 }
 
 const ALL_CATS: Array<{ id: ShipCategory; name: string }> = [
@@ -97,26 +98,305 @@ export class OnlinePanels {
   }
 
   // =========================================================================
-  // 1. ACCOUNT / GUEST / LOGIN / REGISTER MODAL
+  // 0. GAME START SCREEN / MAIN MENU (《舰队对决》)
   // =========================================================================
-  public openAccountModal(): void {
-    let tab: 'login' | 'register' = 'login';
+  public openMainMenu(): void {
+    const user = this.client.getUser();
+    const srvUrl = this.client.getServerUrl();
+    const shortSrv = srvUrl.replace(/^https?:\/\//i, '');
+    const accountLabel = user
+      ? `👤 ${user.username} (${user.usedSlots}/${user.effectiveMaxSlots})`
+      : '👤 游客模式 · 登录/注册';
+
+    this.hostEl.innerHTML = `
+      <div class="title-screen-overlay" id="title-screen-overlay">
+        <div class="title-topbar">
+          <div class="title-brand-mini">
+            <span class="title-anchor">⚓</span>
+            <div>
+              <div class="title-brand-name">舰队对决</div>
+              <div class="title-brand-sub">FLEET SHOWDOWN · 3D 海空两栖模拟器</div>
+            </div>
+          </div>
+
+          <div class="title-topbar-actions">
+            <button class="title-pill-btn" id="menu-server-btn" title="点击修改后端服务器地址或测试连接">
+              🌐 <span class="title-srv-text">${shortSrv}</span>
+            </button>
+            <button class="title-pill-btn ${user ? 'is-logged' : ''}" id="menu-account-btn" title="账号登录、注册、服务器设置与管理后台">
+              ${accountLabel}
+            </button>
+            <button class="title-pill-btn" id="menu-saves-top-btn" title="本地无限存档、服务器云端存档与导出码">
+              💾 存档 / 导出码
+            </button>
+          </div>
+        </div>
+
+        <div class="title-center">
+          <div class="title-hero">
+            <div class="title-kicker">ZERO-HP PHYSICAL NAVAL &amp; AMPHIBIOUS SIMULATOR</div>
+            <h1 class="title-main-heading">舰 队 对 决</h1>
+            <p class="title-tagline">无血条水密舱物理海战 · 史实舰载机空战 · 两栖夺岛 · RTS 与联机 PVP</p>
+          </div>
+
+          <div class="title-mode-grid">
+            <button class="title-mode-card mode-demo" id="menu-mode-demo">
+              <div class="tmc-head">
+                <span class="tmc-icon">🎬</span>
+                <span class="tmc-badge">历史战役演习</span>
+              </div>
+              <div class="tmc-title">演示模式</div>
+              <div class="tmc-desc">选择纯海、中途岛、硫磺岛等经典地图，自由编配舰队、调校每舰属性与航母/机场机队，观赏全自动物理海战。</div>
+              <div class="tmc-cta">进入舰队与地图配置 →</div>
+            </button>
+
+            <button class="title-mode-card mode-sandbox" id="menu-mode-sandbox">
+              <div class="tmc-head">
+                <span class="tmc-icon">🛠</span>
+                <span class="tmc-badge">地形编辑 · RTS</span>
+              </div>
+              <div class="tmc-title">沙盒模式</div>
+              <div class="tmc-desc">任选基础地图，自由建造岛屿、岸炮、机场与要塞，随心摆放红蓝双方初始阵位，开战后支持双阵营 RTS 即时指挥。</div>
+              <div class="tmc-cta">进入沙盒创作与部署 →</div>
+            </button>
+
+            <button class="title-mode-card mode-pvp" id="menu-mode-pvp">
+              <div class="tmc-head">
+                <span class="tmc-icon">⚔</span>
+                <span class="tmc-badge">人机 AI · 联机 PVP</span>
+              </div>
+              <div class="tmc-title">对战模式</div>
+              <div class="tmc-desc">支持单人玩家 vs AI 人机对决，或连接服务器创建/加入联机 PVP 房间（密码/隐藏房间码），己方阵营部署 + RTS 对战。</div>
+              <div class="tmc-cta">进入人机 / 联机大厅 →</div>
+            </button>
+          </div>
+
+          <div class="title-secondary-bar">
+            <button class="title-sec-btn" id="menu-saves-btn">💾 存档与导出码</button>
+            <button class="title-sec-btn" id="menu-config-btn">⚙ 全局战场参数</button>
+            <button class="title-sec-btn" id="menu-account-sec-btn">🌐 账号与服务器设置</button>
+          </div>
+        </div>
+
+        <div class="title-footer">
+          <span>提示：进入战斗后可按 <strong>X</strong> 开启 3D 毁伤透视 · <strong>H</strong> 隐藏/展开界面 · <strong>空格</strong> 暂停 · 随时点击 <strong>🏠 主菜单</strong> 返回本页</span>
+        </div>
+      </div>
+    `;
+
+    const backToMenu = () => this.openMainMenu();
+
+    this.hostEl.querySelector('#menu-mode-demo')?.addEventListener('click', () => {
+      this.closeModal();
+      this.callbacks.onStartDemoSetup();
+    });
+    this.hostEl.querySelector('#menu-mode-sandbox')?.addEventListener('click', () => {
+      this.callbacks.onSelectMode('sandbox');
+      this.openModeHubModal('sandbox', backToMenu, '← 返回主菜单');
+    });
+    this.hostEl.querySelector('#menu-mode-pvp')?.addEventListener('click', () => {
+      this.callbacks.onSelectMode('pvp');
+      this.openModeHubModal('pvp', backToMenu, '← 返回主菜单');
+    });
+    this.hostEl.querySelector('#menu-saves-top-btn')?.addEventListener('click', () => {
+      this.openSavesModal('local', backToMenu, '← 返回主菜单');
+    });
+    this.hostEl.querySelector('#menu-saves-btn')?.addEventListener('click', () => {
+      this.openSavesModal('local', backToMenu, '← 返回主菜单');
+    });
+    this.hostEl.querySelector('#menu-config-btn')?.addEventListener('click', () => {
+      this.closeModal();
+      this.callbacks.onOpenConfigFromMenu();
+    });
+    this.hostEl.querySelector('#menu-server-btn')?.addEventListener('click', () => {
+      this.openAccountModal(backToMenu, '← 返回主菜单');
+    });
+    this.hostEl.querySelector('#menu-account-btn')?.addEventListener('click', () => {
+      this.openAccountModal(backToMenu, '← 返回主菜单');
+    });
+    this.hostEl.querySelector('#menu-account-sec-btn')?.addEventListener('click', () => {
+      this.openAccountModal(backToMenu, '← 返回主菜单');
+    });
+  }
+
+  // =========================================================================
+  // 1. ACCOUNT / GUEST / LOGIN / EMAIL-VERIFIED REGISTER / PASSWORD RESET
+  // =========================================================================
+  public openAccountModal(onClose?: () => void, closeLabel?: string): void {
+    let tab: 'login' | 'register' | 'reset' = 'login';
     let statusMsg = '';
     let statusErr = false;
+
+    // Preserve form inputs across re-renders (e.g., when clicking Send Verification Code!)
+    let loginIdent = '';
+    let loginPass = '';
+    let regUser = '';
+    let regEmail = '';
+    let regCode = '';
+    let regPass = '';
+    let rstEmail = '';
+    let rstCode = '';
+    let rstPass = '';
+    let rstPass2 = '';
+
+    let regCooldown = 0;
+    let rstCooldown = 0;
+    let cooldownTimer: number | null = null;
+
+    const stopTimer = () => {
+      if (cooldownTimer !== null) {
+        window.clearInterval(cooldownTimer);
+        cooldownTimer = null;
+      }
+    };
+
+    const ensureTimer = () => {
+      if (cooldownTimer !== null) return;
+      cooldownTimer = window.setInterval(() => {
+        if (!this.hostEl.querySelector('#acct-close-btn')) {
+          stopTimer();
+          return;
+        }
+        let changed = false;
+        if (regCooldown > 0) {
+          regCooldown--;
+          changed = true;
+        }
+        if (rstCooldown > 0) {
+          rstCooldown--;
+          changed = true;
+        }
+        if (changed) {
+          const rb = this.hostEl.querySelector('#reg-send-code-btn') as HTMLButtonElement | null;
+          if (rb) {
+            rb.disabled = regCooldown > 0;
+            rb.textContent = regCooldown > 0 ? `重发 (${regCooldown}s)` : '📨 发送验证码';
+          }
+          const pb = this.hostEl.querySelector('#rst-send-code-btn') as HTMLButtonElement | null;
+          if (pb) {
+            pb.disabled = rstCooldown > 0;
+            pb.textContent = rstCooldown > 0 ? `重发 (${rstCooldown}s)` : '📨 发送重置码';
+          }
+        }
+        if (regCooldown <= 0 && rstCooldown <= 0) {
+          stopTimer();
+        }
+      }, 1000);
+    };
+
+    const captureInputs = () => {
+      const lu = this.hostEl.querySelector('#auth-username') as HTMLInputElement | null;
+      const lp = this.hostEl.querySelector('#auth-password') as HTMLInputElement | null;
+      if (lu) loginIdent = lu.value;
+      if (lp) loginPass = lp.value;
+
+      const ru = this.hostEl.querySelector('#reg-username') as HTMLInputElement | null;
+      const re = this.hostEl.querySelector('#reg-email') as HTMLInputElement | null;
+      const rc = this.hostEl.querySelector('#reg-code') as HTMLInputElement | null;
+      const rp = this.hostEl.querySelector('#reg-password') as HTMLInputElement | null;
+      if (ru) regUser = ru.value;
+      if (re) regEmail = re.value;
+      if (rc) regCode = rc.value;
+      if (rp) regPass = rp.value;
+
+      const pe = this.hostEl.querySelector('#rst-email') as HTMLInputElement | null;
+      const pc = this.hostEl.querySelector('#rst-code') as HTMLInputElement | null;
+      const pp = this.hostEl.querySelector('#rst-password') as HTMLInputElement | null;
+      const pp2 = this.hostEl.querySelector('#rst-password2') as HTMLInputElement | null;
+      if (pe) rstEmail = pe.value;
+      if (pc) rstCode = pc.value;
+      if (pp) rstPass = pp.value;
+      if (pp2) rstPass2 = pp2.value;
+    };
+
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
     const render = () => {
       const user = this.client.getUser();
       const srvUrl = this.client.getServerUrl();
 
+      let guestFormHtml = '';
+      if (!user) {
+        if (tab === 'login') {
+          guestFormHtml = `
+            <div class="online-box">
+              <div class="online-form-row">
+                <label>用户名或绑定邮箱</label>
+                <input id="auth-username" class="online-input" value="${esc(loginIdent)}" placeholder="输入用户名或注册邮箱" />
+              </div>
+              <div class="online-form-row">
+                <label>密码</label>
+                <input id="auth-password" type="password" class="online-input" value="${esc(loginPass)}" placeholder="输入登录密码" />
+              </div>
+              <button class="primary-restart" id="auth-submit-btn" style="width:100%;margin-top:6px">🔐 登录服务器</button>
+              <div style="text-align:right;margin-top:8px">
+                <button class="ctrl-btn" id="goto-reset-link" style="font-size:11.5px;padding:3px 9px">🔑 忘记密码？邮箱验证码重置</button>
+              </div>
+            </div>`;
+        } else if (tab === 'register') {
+          guestFormHtml = `
+            <div class="online-box">
+              <div class="online-form-row">
+                <label>用户名（2～32字符，不含 @）</label>
+                <input id="reg-username" class="online-input" value="${esc(regUser)}" placeholder="输入游戏昵称/用户名" />
+              </div>
+              <div class="online-form-row">
+                <label>绑定邮箱（用于接收验证码及找回密码）</label>
+                <div style="display:flex;gap:8px;align-items:center">
+                  <input id="reg-email" type="email" class="online-input" value="${esc(regEmail)}" placeholder="如 captain@example.com" style="flex:1" />
+                  <button class="ctrl-btn" id="reg-send-code-btn" ${regCooldown > 0 ? 'disabled' : ''}>
+                    ${regCooldown > 0 ? `重发 (${regCooldown}s)` : '📨 发送验证码'}
+                  </button>
+                </div>
+              </div>
+              <div class="online-form-row">
+                <label>邮箱 6 位验证码</label>
+                <input id="reg-code" class="online-input" maxlength="6" value="${esc(regCode)}" placeholder="输入邮箱收到的 6 位数字验证码" />
+              </div>
+              <div class="online-form-row">
+                <label>设置登录密码（4～64字符）</label>
+                <input id="reg-password" type="password" class="online-input" value="${esc(regPass)}" placeholder="输入密码" />
+              </div>
+              <button class="primary-restart" id="reg-submit-btn" style="width:100%;margin-top:6px">📝 验证邮箱并注册</button>
+            </div>`;
+        } else {
+          guestFormHtml = `
+            <div class="online-box">
+              <div class="online-form-row">
+                <label>已注册的绑定邮箱</label>
+                <div style="display:flex;gap:8px;align-items:center">
+                  <input id="rst-email" type="email" class="online-input" value="${esc(rstEmail)}" placeholder="输入账号绑定的邮箱地址" style="flex:1" />
+                  <button class="ctrl-btn" id="rst-send-code-btn" ${rstCooldown > 0 ? 'disabled' : ''}>
+                    ${rstCooldown > 0 ? `重发 (${rstCooldown}s)` : '📨 发送重置码'}
+                  </button>
+                </div>
+              </div>
+              <div class="online-form-row">
+                <label>邮箱 6 位重置验证码</label>
+                <input id="rst-code" class="online-input" maxlength="6" value="${esc(rstCode)}" placeholder="输入邮箱收到的 6 位验证码" />
+              </div>
+              <div class="online-form-row">
+                <label>新密码（4～64字符）</label>
+                <input id="rst-password" type="password" class="online-input" value="${esc(rstPass)}" placeholder="输入新密码" />
+              </div>
+              <div class="online-form-row">
+                <label>确认新密码</label>
+                <input id="rst-password2" type="password" class="online-input" value="${esc(rstPass2)}" placeholder="再次输入新密码" />
+              </div>
+              <button class="primary-restart" id="rst-submit-btn" style="width:100%;margin-top:6px">🔑 验证邮箱并重置密码</button>
+            </div>`;
+        }
+      }
+
       this.hostEl.innerHTML = `
         <div class="modal-backdrop">
-          <div class="modal-card online-card" style="max-width:520px">
+          <div class="modal-card online-card" style="max-width:560px">
             <div class="modal-title" style="color:#f8fafc">👤 账号中心与服务器连接</div>
             <div class="modal-subtitle">
               ${
                 user
                   ? `已登录 <strong>${user.username}</strong>（${user.role === 'admin' ? '管理员' : '注册玩家'} · 服务器存档栏位 ${user.usedSlots}/${user.effectiveMaxSlots}）`
-                  : '当前为【游客模式】：可使用本地无限栏位和导入导出码到本地，登录/注册后可使用服务器云端存档、生成导出码及联机 PVP 对战'
+                  : '当前为【游客模式】：可使用本地无限栏位和导入导出码到本地，登录/注册（需邮箱验证）后可使用云端存档、生成导出码及联机 PVP'
               }
             </div>
 
@@ -125,7 +405,8 @@ export class OnlinePanels {
             <div class="online-box">
               <div class="online-box-title">🌐 后端服务器地址 (Go BattleshipServer)</div>
               <div style="display:flex;gap:8px;align-items:center">
-                <input id="srv-url-input" class="online-input" value="${srvUrl}" placeholder="http://localhost:8080" style="flex:1" />
+                <input id="srv-url-input" class="online-input" value="${esc(srvUrl)}" placeholder="http://localhost:8080" style="flex:1" />
+                <button class="ctrl-btn" id="srv-save-btn">💾 保存地址</button>
                 <button class="ctrl-btn" id="srv-test-btn">测试连接</button>
               </div>
             </div>
@@ -135,8 +416,9 @@ export class OnlinePanels {
                 ? `
               <div class="online-box" style="margin-top:10px">
                 <div class="online-box-title">⚓ 当前已登录账号</div>
-                <div style="font-size:13px;line-height:1.8;color:#d6e7f7">
+                <div style="font-size:13px;line-height:1.85;color:#d6e7f7">
                   <div>用户名：<strong>${user.username}</strong> ${user.role === 'admin' ? '<span class="cat-pill" style="background:rgba(245,158,11,0.3);color:#fde68a">管理员</span>' : ''}</div>
+                  <div>绑定邮箱：${user.email ? `<strong>${user.email}</strong> ${user.emailVerified ? '<span class="cat-pill" style="background:rgba(34,197,94,0.28);color:#86efac">✓ 已验证</span>' : ''}` : '<span style="color:#8aa7c2">未绑定</span>'}</div>
                   <div>服务器存档栏位：<strong>${user.usedSlots} / ${user.effectiveMaxSlots}</strong>（本地浏览器栏位无限）</div>
                 </div>
                 <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
@@ -152,36 +434,37 @@ export class OnlinePanels {
                 : `
               <div class="online-tabs" style="margin-top:12px">
                 <button class="online-tab ${tab === 'login' ? 'active' : ''}" data-atab="login">🔐 登录账号</button>
-                <button class="online-tab ${tab === 'register' ? 'active' : ''}" data-atab="register">📝 注册新账号</button>
+                <button class="online-tab ${tab === 'register' ? 'active' : ''}" data-atab="register">📝 邮箱注册</button>
+                <button class="online-tab ${tab === 'reset' ? 'active' : ''}" data-atab="reset">🔑 重置密码</button>
               </div>
-              <div class="online-box">
-                <div class="online-form-row">
-                  <label>用户名（2～32字符）</label>
-                  <input id="auth-username" class="online-input" placeholder="输入用户名" />
-                </div>
-                <div class="online-form-row">
-                  <label>密码（4～64字符）</label>
-                  <input id="auth-password" type="password" class="online-input" placeholder="输入密码" />
-                </div>
-                <button class="primary-restart" id="auth-submit-btn" style="width:100%;margin-top:6px">
-                  ${tab === 'login' ? '🔐 登录服务器' : '📝 注册并自动登录'}
-                </button>
-              </div>`
+              ${guestFormHtml}`
             }
 
             <div class="modal-actions" style="margin-top:14px">
-              <button class="secondary-btn" id="acct-close-btn">${user ? '关闭' : '以游客身份继续'}</button>
+              <button class="secondary-btn" id="acct-close-btn">${closeLabel ?? (user ? '关闭' : '以游客身份继续')}</button>
             </div>
           </div>
         </div>
       `;
 
       const urlInput = this.hostEl.querySelector('#srv-url-input') as HTMLInputElement | null;
+      this.hostEl.querySelector('#srv-save-btn')?.addEventListener('click', () => {
+        captureInputs();
+        if (urlInput) {
+          this.client.setServerUrl(urlInput.value);
+          statusMsg = `服务器地址已保存：${this.client.getServerUrl()}`;
+          statusErr = false;
+          this.showToast('服务器地址已保存');
+          render();
+        }
+      });
+
       this.hostEl.querySelector('#srv-test-btn')?.addEventListener('click', async () => {
+        captureInputs();
         if (urlInput) this.client.setServerUrl(urlInput.value);
         try {
           const h = await this.client.checkHealth();
-          statusMsg = `连接成功！数据库引擎: ${h.dbDriver.toUpperCase()} · 在线 PVP 房间: ${h.rooms}`;
+          statusMsg = `连接成功！数据库引擎: ${h.dbDriver.toUpperCase()} · 在线 PVP 房间: ${h.rooms} · 邮箱SMTP: ${h.emailEnabled ? '已启用' : '开发演示模式'}`;
           statusErr = false;
         } catch (e: any) {
           statusMsg = e.message;
@@ -192,23 +475,132 @@ export class OnlinePanels {
 
       this.hostEl.querySelectorAll('[data-atab]').forEach((b) => {
         b.addEventListener('click', () => {
-          tab = (b as HTMLElement).dataset.atab as 'login' | 'register';
+          captureInputs();
+          tab = (b as HTMLElement).dataset.atab as 'login' | 'register' | 'reset';
           statusMsg = '';
           render();
         });
       });
 
+      this.hostEl.querySelector('#goto-reset-link')?.addEventListener('click', () => {
+        captureInputs();
+        if (loginIdent.includes('@') && !rstEmail) rstEmail = loginIdent;
+        tab = 'reset';
+        statusMsg = '';
+        render();
+      });
+
+      // Login submit
       this.hostEl.querySelector('#auth-submit-btn')?.addEventListener('click', async () => {
+        captureInputs();
         if (urlInput) this.client.setServerUrl(urlInput.value);
-        const u = (this.hostEl.querySelector('#auth-username') as HTMLInputElement).value.trim();
-        const p = (this.hostEl.querySelector('#auth-password') as HTMLInputElement).value;
         try {
-          if (tab === 'login') await this.client.login(u, p);
-          else await this.client.register(u, p);
-          statusMsg = tab === 'login' ? '登录成功！' : '注册并登录成功！';
+          const loggedUser = await this.client.login(loginIdent.trim(), loginPass);
+          statusMsg = '登录成功！';
           statusErr = false;
           this.callbacks.onAuthChanged();
-          this.showToast(`欢迎回来，${u}！`);
+          this.showToast(`欢迎回来，${loggedUser.username}！`);
+          render();
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      // Register: Send email verification code
+      this.hostEl.querySelector('#reg-send-code-btn')?.addEventListener('click', async () => {
+        captureInputs();
+        if (urlInput) this.client.setServerUrl(urlInput.value);
+        if (!regEmail.trim()) {
+          statusMsg = '请先输入注册邮箱地址';
+          statusErr = true;
+          render();
+          return;
+        }
+        try {
+          const res = await this.client.sendRegisterCode(regEmail.trim());
+          regCooldown = res.cooldownSec || 60;
+          ensureTimer();
+          statusMsg = res.devCode
+            ? `${res.message} ｜ 调试验证码：${res.devCode}`
+            : res.message;
+          statusErr = false;
+          this.showToast('注册验证码已发送');
+          render();
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      // Register submit
+      this.hostEl.querySelector('#reg-submit-btn')?.addEventListener('click', async () => {
+        captureInputs();
+        if (urlInput) this.client.setServerUrl(urlInput.value);
+        try {
+          const u = await this.client.register(regUser.trim(), regEmail.trim(), regCode.trim(), regPass);
+          statusMsg = '邮箱验证通过，注册并登录成功！';
+          statusErr = false;
+          this.callbacks.onAuthChanged();
+          this.showToast(`欢迎加入《舰队对决》，${u.username}！`);
+          render();
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      // Reset password: Send code
+      this.hostEl.querySelector('#rst-send-code-btn')?.addEventListener('click', async () => {
+        captureInputs();
+        if (urlInput) this.client.setServerUrl(urlInput.value);
+        if (!rstEmail.trim()) {
+          statusMsg = '请先输入账号绑定的邮箱地址';
+          statusErr = true;
+          render();
+          return;
+        }
+        try {
+          const res = await this.client.sendPasswordResetCode(rstEmail.trim());
+          rstCooldown = res.cooldownSec || 60;
+          ensureTimer();
+          statusMsg = res.devCode
+            ? `${res.message} ｜ 调试验证码：${res.devCode}`
+            : res.message;
+          statusErr = false;
+          this.showToast('密码重置验证码已发送');
+          render();
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      // Reset password submit
+      this.hostEl.querySelector('#rst-submit-btn')?.addEventListener('click', async () => {
+        captureInputs();
+        if (urlInput) this.client.setServerUrl(urlInput.value);
+        if (rstPass !== rstPass2) {
+          statusMsg = '两次输入的新密码不一致';
+          statusErr = true;
+          render();
+          return;
+        }
+        try {
+          const res = await this.client.resetPassword(rstEmail.trim(), rstCode.trim(), rstPass);
+          loginIdent = rstEmail.trim();
+          loginPass = '';
+          rstCode = '';
+          rstPass = '';
+          rstPass2 = '';
+          tab = 'login';
+          statusMsg = res.message || '密码重置成功，请使用新密码登录';
+          statusErr = false;
+          this.showToast('密码已重置，请登录');
           render();
         } catch (e: any) {
           statusMsg = e.message;
@@ -226,10 +618,15 @@ export class OnlinePanels {
       });
 
       this.hostEl.querySelector('#acct-open-saves-btn')?.addEventListener('click', () => {
-        this.openSavesModal();
+        stopTimer();
+        this.openSavesModal('local', onClose, closeLabel);
       });
 
-      this.hostEl.querySelector('#acct-close-btn')?.addEventListener('click', () => this.closeModal());
+      this.hostEl.querySelector('#acct-close-btn')?.addEventListener('click', () => {
+        stopTimer();
+        this.closeModal();
+        onClose?.();
+      });
     };
 
     render();
@@ -238,7 +635,11 @@ export class OnlinePanels {
   // =========================================================================
   // 2. SAVES (LOCAL UNLIMITED + SERVER LIMITED) & EXPORT CODE MODAL
   // =========================================================================
-  public openSavesModal(initialTab: 'local' | 'server' | 'export' = 'local'): void {
+  public openSavesModal(
+    initialTab: 'local' | 'server' | 'export' = 'local',
+    onClose?: () => void,
+    closeLabel = '关闭'
+  ): void {
     let activeTab = initialTab;
     let statusMsg = '';
     let statusErr = false;
@@ -423,7 +824,7 @@ export class OnlinePanels {
             ${bodyHtml}
 
             <div class="modal-actions" style="margin-top:14px">
-              <button class="secondary-btn" id="saves-close-btn">关闭</button>
+              <button class="secondary-btn" id="saves-close-btn">${closeLabel}</button>
             </div>
           </div>
         </div>
@@ -485,7 +886,9 @@ export class OnlinePanels {
       });
 
       // Server save handlers
-      this.hostEl.querySelector('#srv-goto-login-btn')?.addEventListener('click', () => this.openAccountModal());
+      this.hostEl.querySelector('#srv-goto-login-btn')?.addEventListener('click', () =>
+        this.openAccountModal(() => this.openSavesModal('server', onClose, closeLabel), '← 返回存档中心')
+      );
 
       this.hostEl.querySelector('#srv-save-btn')?.addEventListener('click', async () => {
         const name = (this.hostEl.querySelector('#srv-save-name') as HTMLInputElement).value.trim() || `云端存档 ${new Date().toLocaleTimeString()}`;
@@ -646,7 +1049,10 @@ export class OnlinePanels {
         }
       });
 
-      this.hostEl.querySelector('#saves-close-btn')?.addEventListener('click', () => this.closeModal());
+      this.hostEl.querySelector('#saves-close-btn')?.addEventListener('click', () => {
+        this.closeModal();
+        onClose?.();
+      });
     };
 
     if (activeTab === 'server' && this.client.isLoggedIn()) {
@@ -659,7 +1065,11 @@ export class OnlinePanels {
   // =========================================================================
   // 3. THREE-MODE HUB: DEMO MODE / SANDBOX MODE / PVP BATTLE MODE (AI & ONLINE)
   // =========================================================================
-  public openModeHubModal(initialMode: GameMode = 'demo'): void {
+  public openModeHubModal(
+    initialMode: GameMode = 'demo',
+    onClose?: () => void,
+    closeLabel = '关闭'
+  ): void {
     let mode: GameMode = initialMode;
     let selectedMapId: MapId = 'midway';
     let sandboxBaseMap: MapId = 'iwo_jima';
@@ -937,7 +1347,7 @@ export class OnlinePanels {
             ${contentHtml}
 
             <div class="modal-actions" style="margin-top:14px">
-              <button class="secondary-btn" id="hub-close-btn">关闭</button>
+              <button class="secondary-btn" id="hub-close-btn">${closeLabel}</button>
             </div>
           </div>
         </div>
@@ -1029,7 +1439,9 @@ export class OnlinePanels {
         });
       });
 
-      this.hostEl.querySelector('#pvp-goto-login-btn')?.addEventListener('click', () => this.openAccountModal());
+      this.hostEl.querySelector('#pvp-goto-login-btn')?.addEventListener('click', () =>
+        this.openAccountModal(() => this.openModeHubModal('pvp', onClose, closeLabel), '← 返回对战大厅')
+      );
       this.hostEl.querySelector('#pvp-refresh-btn')?.addEventListener('click', () => void refreshRooms());
       this.hostEl.querySelector('#pvp-open-create-btn')?.addEventListener('click', () => {
         pvpSubView = 'create';
@@ -1135,7 +1547,10 @@ export class OnlinePanels {
         }
       });
 
-      this.hostEl.querySelector('#hub-close-btn')?.addEventListener('click', () => this.closeModal());
+      this.hostEl.querySelector('#hub-close-btn')?.addEventListener('click', () => {
+        this.closeModal();
+        onClose?.();
+      });
     };
 
     render();
