@@ -71,6 +71,9 @@ export interface AirfieldLaunchEvent {
   modelId: AircraftModelId;
   count: number;
   target: Battleship | null;
+  /** Optional coordinated escort fighters launching with this strike package */
+  escortModelId?: AircraftModelId;
+  escortCount?: number;
 }
 
 export interface LandAAFireEvent {
@@ -1738,6 +1741,19 @@ export class AmphibiousManager {
         const cnt = Math.min(6, picked.count);
         if (cnt > 0) {
           picked.count -= cnt;
+          // Scramble 2-3 escort fighters alongside strike wave if runway has fighters in stock!
+          let escortModelId: AircraftModelId | undefined;
+          let escortCount = 0;
+          const availEscortF = af.stock.filter((e) => e.count > 0 && getAircraftModel(e.modelId).role === 'fighter');
+          if (availEscortF.length > 0) {
+            const efEntry = availEscortF[af.nextFighterCursor % availEscortF.length];
+            af.nextFighterCursor++;
+            escortCount = Math.min(3, efEntry.count);
+            if (escortCount > 0) {
+              efEntry.count -= escortCount;
+              escortModelId = efEntry.modelId;
+            }
+          }
           this.syncAirfieldRoleTotals(af);
           af.launchTimer = 27;
           const enemyCVs = enemyShips.filter((s) => s.config.category === 'CV');
@@ -1752,6 +1768,8 @@ export class AmphibiousManager {
             modelId: picked.modelId,
             count: cnt,
             target,
+            escortModelId,
+            escortCount: escortCount > 0 ? escortCount : undefined,
           });
         }
       }

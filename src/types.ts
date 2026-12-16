@@ -200,6 +200,7 @@ export type AircraftModelId =
   | 'd3a'
   | 'd4y'
   | 'barracuda'
+  | 'mosquito'
   | 'tbd'
   | 'tbf'
   | 'b5n'
@@ -207,6 +208,47 @@ export type AircraftModelId =
   | 'swordfish';
 
 export type AirframeVisualStyle = 'usn_midway' | 'usn_late' | 'usn_corsair' | 'ijn_midway' | 'ijn_late' | 'rn';
+
+export type AircraftGeometryType = 'monoplane' | 'gull_wing' | 'twin_h_tail' | 'twin_single_tail' | 'biplane';
+
+export interface AircraftAirframeSpec {
+  /** Number of engines & propellers (1 = single-engine, 2 = twin-engine with independent L/R engine redundancy) */
+  engineCount: 1 | 2;
+  /** 3D airframe layout */
+  geometry: AircraftGeometryType;
+  /** Visual & wingspan scale multiplier (e.g. 0.78 fighter, 1.0 dive bomber, 1.38 B-25 medium bomber) */
+  sizeScale: number;
+  /** Structural toughness multiplier (higher = harder to snap wings/cripple modules; e.g. 0.74 A6M2 vs 1.62 B-25) */
+  structuralToughness: number;
+  /** Fuel tank fire-risk multiplier (lower = self-sealing tanks resist ignition; higher = unarmored tanks ignite easily) */
+  fuelFireRiskMult: number;
+  /** Cockpit armor & pilot protection rating (higher = harder for light splinters/7.7mm to kill pilot) */
+  pilotArmorRating: number;
+}
+
+export interface AircraftDefensiveGunSpec {
+  /** Historical defensive armament description (e.g. "后座双联7.62mm旋回机枪") */
+  label: string;
+  /** Effective defensive firing range (m) */
+  range: number;
+  /** Equivalent modular damage per burst */
+  damagePerBurst: number;
+  /** Seconds between defensive bursts */
+  cooldownSec: number;
+  /** True for rear-cockpit/dorsal-rear guns; false for multi-turret bombers like B-25 with near-all-aspect arcs */
+  rearHemisphereOnly: boolean;
+}
+
+export interface AircraftLightBombSpec {
+  /** Historical fighter-bomber light bomb label (e.g. "2×100kg轻型航弹" / "2×60kg翼下炸弹") */
+  label: string;
+  /** Smaller explosive damage compared to dedicated 500kg dive-bomber AP bombs */
+  damage: number;
+  /** Lower armor penetration (targets deck AA mounts, radar & superstructure rather than BB main citadel) */
+  penetrationMm: number;
+  /** Extra AA suppression inflicted on ship deck gunners upon impact/near-miss */
+  aaSuppressionImpact: number;
+}
 
 export interface AircraftModelSpec {
   id: AircraftModelId;
@@ -218,6 +260,14 @@ export interface AircraftModelSpec {
   bombDamage?: number;
   bombPenetrationMm?: number;
   torpDamage?: number;
+  /** Historical defensive gunner armament — ONLY present on models that actually carried defensive guns */
+  defensiveGun?: AircraftDefensiveGunSpec;
+  /** Light underwing/centerline bomb carried by fighters for deck/AA-suppression strikes under air superiority */
+  lightBomb?: AircraftLightBombSpec;
+  /** Forward cannon/MG strafing effectiveness for suppressing enemy ship AA batteries (0.5..1.5) */
+  strafeSuppressionPower?: number;
+  /** Physical airframe toughness, engine redundancy & 3D geometry spec */
+  airframe: AircraftAirframeSpec;
   style: AirframeVisualStyle;
   summary: string;
 }

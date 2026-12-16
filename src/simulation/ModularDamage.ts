@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { AircraftAirframeSpec } from '../types';
 
 export interface ModuleStatusPill {
   name: string;
@@ -9,10 +10,14 @@ export interface ModuleStatusPill {
 }
 
 // =========================================================================
-// 1. AIRCRAFT MODULAR DAMAGE MODEL (Zero-HP, War Thunder Air Style)
+// 1. AIRCRAFT MODULAR DAMAGE MODEL (Zero-HP, Per-Model Toughness & Twin-Engine Redundancy!)
 // =========================================================================
 export interface AircraftDamageState {
-  engine: number;      // 0..1 -> thrust & smoke
+  engineCount: 1 | 2;
+  /** Combined effective engine output (0..1); equals leftEngine for single-engine, avg(left,right) for twin-engine */
+  engine: number;
+  leftEngine: number;  // 0..1 (for twin-engine aircraft, independent port engine)
+  rightEngine: number; // 0..1 (for twin-engine aircraft, independent starboard engine)
   leftWing: number;    // 0..1 -> roll stability; <=0.05 snaps off!
   rightWing: number;   // 0..1 -> roll stability; <=0.05 snaps off!
   tail: number;        // 0..1 -> pitch/yaw authority
@@ -22,11 +27,18 @@ export interface AircraftDamageState {
   armament: number;    // 0..1 -> guns/ordnance release
   snappedWing: 'none' | 'left' | 'right';
   fatalReason: string | null;
+  // Historical per-model physical protection multipliers
+  structuralToughness: number;
+  fuelFireRiskMult: number;
+  pilotArmorRating: number;
 }
 
-export function createAircraftDamage(): AircraftDamageState {
+export function createAircraftDamage(airframe?: AircraftAirframeSpec): AircraftDamageState {
   return {
+    engineCount: airframe?.engineCount ?? 1,
     engine: 1,
+    leftEngine: 1,
+    rightEngine: 1,
     leftWing: 1,
     rightWing: 1,
     tail: 1,
@@ -36,6 +48,9 @@ export function createAircraftDamage(): AircraftDamageState {
     armament: 1,
     snappedWing: 'none',
     fatalReason: null,
+    structuralToughness: airframe?.structuralToughness ?? 1.0,
+    fuelFireRiskMult: airframe?.fuelFireRiskMult ?? 1.0,
+    pilotArmorRating: airframe?.pilotArmorRating ?? 1.0,
   };
 }
 
@@ -44,9 +59,10 @@ export function applyAircraftModularHit(
   dmg: number,
   isShrapnel: boolean
 ): { hitPartCn: string; fatalReason: string | null; wingSnapped: 'none' | 'left' | 'right'; ignited: boolean } {
-  // Convert blast/cannon energy into physical module structural damage (0..1):
-  // Outer flak shrapnel causes progressive skin/wing/fuel damage; close bursts or heavy cannon rounds sever wings/engines!
-  const impact = THREE.MathUtils.clamp(dmg / 84, 0.08, 1.35);
+  // Convert blast/cannon energy into physical module structural damage scaled by real historical airframe toughness!
+  // Sturdy B-25 (1.62) / TBF (1.38) / F6F (1.32) shrug off light hits; lightweight A6M2 Zero (0.74) snaps & ignites easily!
+  const toughness = Math.max(0.5, st.structuralToughness || 1.0);
+  const impact = THREE.MathUtils.clamp(dmg / (84 * toughness), 0.05, 1.35);
   const r = Math.random();
   let hitPartCn = '机身蒙皮';
   let ignited = false;
@@ -59,11 +75,36 @@ export function applyAircraftModularHit(
     const mult = h === 0 ? 1.0 : 0.45;
 
     if (roll < 0.24) {
-      st.engine = Math.max(0, st.engine - impact * 0.68 * mult);
-      hitPartCn = st.engine <= 0.05 ? '发动机报废停转' : '发动机受损';
-      if (st.engine < 0.45 && Math.random() < 0.30) {
-        st.fuelFire = true;
-        ignited = true;
+      if (st.engineCount === 2) {
+        // Twin-engine aircraft (B-25 / Mosquito): hit strikes either Port or Starboard engine nacelle independently!
+        const hitLeft =
+          st.leftEngine <= 0.05 && st.rightEngine > 0.05
+            ? false
+            : st.rightEngine <= 0.05 && st.leftEngine > 0.05
+            ? true
+            : Math.random() < 0.5;
+        if (hitLeft) {
+          st.leftEngine = Math.max(0, st.leftEngine - impact * 0.72 * mult);
+          hitPartCn = st.leftEngine <= 0.05 ? '左发动机报废停转' : '左发动机受损';
+        } else {
+          st.rightEngine = Math.max(0, st.rightEngine - impact * 0.72 * mult);
+          hitPartCn = st.rightEngine <= 0.05 ? '右发动机报废停转' : '右发动机受损';
+        }
+        st.engine = (st.leftEngine + st.rightEngine) * 0.5;
+        const struckEng = hitLeft ? st.leftEngine : st.rightEngine;
+        if (struckEng < 0.45 && Math.random() < Math.min(0.85, 0.28 * st.fuelFireRiskMult)) {
+          st.fuelFire = true;
+          ignited = true;
+        }
+      } else {
+        st.leftEngine = Math.max(0, st.leftEngine - impact * 0.68 * mult);
+        st.rightEngine = st.leftEngine;
+        st.engine = st.leftEngine;
+        hitPartCn = st.engine <= 0.05 ? '发动机报废停转' : '发动机受损';
+        if (st.engine < 0.45 && Math.random() < Math.min(0.85, 0.30 * st.fuelFireRiskMult)) {
+          st.fuelFire = true;
+          ignited = true;
+        }
       }
     } else if (roll < 0.44) {
       st.leftWing = Math.max(0, st.leftWing - impact * 0.72 * mult);
@@ -82,7 +123,8 @@ export function applyAircraftModularHit(
     } else if (roll < 0.79) {
       st.fuelTank = Math.max(0, st.fuelTank - impact * 0.72 * mult);
       hitPartCn = '机翼/机身油箱击穿';
-      if (st.fuelTank < 0.62 && Math.random() < 0.46) {
+      const fireProb = THREE.MathUtils.clamp(0.46 * st.fuelFireRiskMult, 0.14, 0.88);
+      if (st.fuelTank < 0.66 && Math.random() < fireProb) {
         st.fuelFire = true;
         ignited = true;
         hitPartCn = '油箱起火燃烧';
@@ -94,23 +136,36 @@ export function applyAircraftModularHit(
       st.armament = Math.max(0, st.armament - impact * 0.80 * mult);
       hitPartCn = '航炮/挂架受损';
     } else {
-      if (impact > 0.46) {
+      const lethalThreshold = 0.46 * st.pilotArmorRating;
+      if (impact > lethalThreshold) {
         st.pilotAlive = false;
         hitPartCn = '飞行员中弹阵亡';
       } else {
-        st.engine = Math.max(0, st.engine - impact * 0.35);
-        hitPartCn = '座舱防弹风挡受创';
+        if (st.engineCount === 2) {
+          st.leftEngine = Math.max(0, st.leftEngine - impact * 0.28);
+          st.engine = (st.leftEngine + st.rightEngine) * 0.5;
+        } else {
+          st.leftEngine = Math.max(0, st.leftEngine - impact * 0.35);
+          st.rightEngine = st.leftEngine;
+          st.engine = st.leftEngine;
+        }
+        hitPartCn = '座舱防弹风挡挡下弹片';
       }
     }
   }
 
-  // Evaluate fatal loss-of-aircraft conditions (Zero-HP!)
+  // Evaluate fatal loss-of-aircraft conditions (Zero-HP + True Twin-Engine Redundancy!)
   if (!st.fatalReason) {
     if (!st.pilotAlive) st.fatalReason = '飞行员阵亡失控';
     else if (st.snappedWing !== 'none') st.fatalReason = st.snappedWing === 'left' ? '左翼折断螺旋坠毁' : '右翼折断螺旋坠毁';
     else if (st.tail <= 0.05) st.fatalReason = '尾翼炸毁俯仰失控';
-    else if (st.engine <= 0.04) st.fatalReason = '发动机报废失速坠海';
-    else if (st.leftWing + st.rightWing < 0.55) st.fatalReason = '双翼严重破损失去升力';
+    else if (st.engineCount === 2 && st.leftEngine <= 0.04 && st.rightEngine <= 0.04) {
+      st.fatalReason = '双发全部报废失速坠海';
+    } else if (st.engineCount === 1 && st.engine <= 0.04) {
+      st.fatalReason = '发动机报废失速坠海';
+    } else if (st.leftWing + st.rightWing < 0.55) {
+      st.fatalReason = '双翼严重破损失去升力';
+    }
   }
 
   return { hitPartCn, fatalReason: st.fatalReason, wingSnapped, ignited };
@@ -119,13 +174,31 @@ export function applyAircraftModularHit(
 export function stepAircraftDamage(st: AircraftDamageState, dt: number): string | null {
   if (st.fatalReason) return st.fatalReason;
   if (st.fuelFire) {
-    st.fuelTank = Math.max(0, st.fuelTank - dt * 0.14);
-    st.engine = Math.max(0, st.engine - dt * 0.075);
-    st.leftWing = Math.max(0, st.leftWing - dt * 0.055);
-    st.rightWing = Math.max(0, st.rightWing - dt * 0.055);
+    // Self-sealing tanks & sturdy airframes burn slower and sometimes self-extinguish!
+    const burnRate = 0.72 + 0.28 * st.fuelFireRiskMult;
+    st.fuelTank = Math.max(0, st.fuelTank - dt * 0.125 * burnRate);
+    if (st.engineCount === 2) {
+      st.leftEngine = Math.max(0, st.leftEngine - dt * 0.055 * burnRate);
+      st.rightEngine = Math.max(0, st.rightEngine - dt * 0.055 * burnRate);
+      st.engine = (st.leftEngine + st.rightEngine) * 0.5;
+    } else {
+      st.leftEngine = Math.max(0, st.leftEngine - dt * 0.072 * burnRate);
+      st.rightEngine = st.leftEngine;
+      st.engine = st.leftEngine;
+    }
+    st.leftWing = Math.max(0, st.leftWing - dt * (0.052 / Math.max(0.7, st.structuralToughness)));
+    st.rightWing = Math.max(0, st.rightWing - dt * (0.052 / Math.max(0.7, st.structuralToughness)));
+
+    // Self-sealing US fuel tanks have a small chance to smother minor fuel fires mid-flight!
+    if (st.fuelFireRiskMult <= 0.55 && st.fuelTank > 0.35 && Math.random() < dt * 0.08) {
+      st.fuelFire = false;
+    }
+
     if (st.fuelTank <= 0.02) {
       st.fatalReason = '油箱殉爆空中解体';
-    } else if (st.engine <= 0.04) {
+    } else if (st.engineCount === 2 && st.leftEngine <= 0.04 && st.rightEngine <= 0.04) {
+      st.fatalReason = '机火烧毁双发坠海';
+    } else if (st.engineCount === 1 && st.engine <= 0.04) {
       st.fatalReason = '机火烧毁发动机坠海';
     } else if (st.leftWing <= 0.05 || st.rightWing <= 0.05) {
       st.snappedWing = st.leftWing <= 0.05 ? 'left' : 'right';
@@ -138,7 +211,17 @@ export function stepAircraftDamage(st: AircraftDamageState, dt: number): string 
 export function formatAircraftDamageSummary(st: AircraftDamageState): string {
   const tags: string[] = [];
   if (st.fuelFire) tags.push('油箱🔥');
-  if (st.engine < 0.85) tags.push(`发${Math.round(st.engine * 100)}%`);
+  if (st.engineCount === 2) {
+    if (st.leftEngine <= 0.05 && st.rightEngine > 0.05) {
+      tags.push(`左发停转(单发飞行)`);
+    } else if (st.rightEngine <= 0.05 && st.leftEngine > 0.05) {
+      tags.push(`右发停转(单发飞行)`);
+    } else if (st.leftEngine < 0.85 || st.rightEngine < 0.85) {
+      tags.push(`双发${Math.round(st.leftEngine * 100)}/${Math.round(st.rightEngine * 100)}%`);
+    }
+  } else if (st.engine < 0.85) {
+    tags.push(`发${Math.round(st.engine * 100)}%`);
+  }
   if (st.leftWing < 0.85 || st.rightWing < 0.85) {
     tags.push(`翼${Math.round(Math.min(st.leftWing, st.rightWing) * 100)}%`);
   }
@@ -148,8 +231,16 @@ export function formatAircraftDamageSummary(st: AircraftDamageState): string {
 }
 
 export function getAircraftModulePills(st: AircraftDamageState): ModuleStatusPill[] {
+  const enginePills: ModuleStatusPill[] =
+    st.engineCount === 2
+      ? [
+          { name: '左发', integrity: st.leftEngine, destroyed: st.leftEngine <= 0.05 },
+          { name: '右发', integrity: st.rightEngine, destroyed: st.rightEngine <= 0.05 },
+        ]
+      : [{ name: '发动机', integrity: st.engine, destroyed: st.engine <= 0.05 }];
+
   return [
-    { name: '发动机', integrity: st.engine, destroyed: st.engine <= 0.05 },
+    ...enginePills,
     { name: '左翼', integrity: st.leftWing, destroyed: st.leftWing <= 0.05 },
     { name: '右翼', integrity: st.rightWing, destroyed: st.rightWing <= 0.05 },
     { name: '尾翼', integrity: st.tail, destroyed: st.tail <= 0.05 },

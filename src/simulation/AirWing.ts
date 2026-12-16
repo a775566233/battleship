@@ -1,5 +1,14 @@
 import * as THREE from 'three';
-import { AAFuzeType, AircraftModelId, AircraftModelSpec, BattleLogEntry, FleetSide, SelectableUnitInfo, TurretSpec } from '../types';
+import {
+  AAFuzeType,
+  AircraftAirframeSpec,
+  AircraftModelId,
+  AircraftModelSpec,
+  BattleLogEntry,
+  FleetSide,
+  SelectableUnitInfo,
+  TurretSpec,
+} from '../types';
 import { getAircraftModel } from '../config/aircraft';
 import { Battleship } from './Battleship';
 import { EffectsManager } from '../effects/EffectsManager';
@@ -32,12 +41,25 @@ interface AircraftUnit {
   homePos: THREE.Vector3;
   fleet: FleetSide;
   role: AircraftRole;
+  mission: 'strike' | 'cap' | 'escort';
+  escortSquadronId: number | null;
   modelName: string;
   modelSpec?: AircraftModelSpec;
   targetShip: Battleship | null;
   targetGroundPos: THREE.Vector3 | null;
   targetPlaneId: number | null;
-  state: 'queued' | 'takeoff' | 'form_up' | 'approach' | 'attack' | 'dogfight' | 'cap' | 'rtb' | 'crashing';
+  state:
+    | 'queued'
+    | 'takeoff'
+    | 'form_up'
+    | 'approach'
+    | 'attack'
+    | 'escort'
+    | 'dogfight'
+    | 'flak_suppress'
+    | 'cap'
+    | 'rtb'
+    | 'crashing';
   launchDelay: number;
   position: THREE.Vector3;
   velocity: THREE.Vector3;
@@ -46,6 +68,8 @@ interface AircraftUnit {
   age: number;
   stateTimer: number;
   gunCooldown: number;
+  defensiveCooldown: number;
+  strafePassesDone: number;
   droppedOrdnance: boolean;
   vOffset: THREE.Vector3;
   /** Per-plane tactical angle offset (rad) for torpedo anvil/fan attacks & staggered dive entries */
@@ -61,6 +85,13 @@ interface AircraftUnit {
     rightWingGroup: THREE.Group;
     rightWingMat: THREE.MeshStandardMaterial;
     tailMat: THREE.MeshStandardMaterial;
+    leftEngineMat?: THREE.MeshStandardMaterial;
+    rightEngineMat?: THREE.MeshStandardMaterial;
+    leftProp?: THREE.Object3D;
+    rightProp?: THREE.Object3D;
+    singleProp?: THREE.Object3D;
+    leftEngineOffsetX?: number;
+    rightEngineOffsetX?: number;
   };
 }
 
@@ -132,7 +163,9 @@ export class AirWingManager {
   private buildAircraftMesh(
     fleet: FleetSide,
     role: AircraftRole,
-    style: 'usn_midway' | 'usn_late' | 'usn_corsair' | 'ijn_midway' | 'ijn_late' | 'rn'
+    style: 'usn_midway' | 'usn_late' | 'usn_corsair' | 'ijn_midway' | 'ijn_late' | 'rn',
+    hasLightBomb = false,
+    airframe?: AircraftAirframeSpec
   ): {
     mesh: THREE.Group;
     ordnanceMesh: THREE.Object3D | null;
@@ -141,15 +174,18 @@ export class AirWingManager {
     const g = new THREE.Group();
     const isFighter = role === 'fighter';
     const isIJN = style === 'ijn_midway' || style === 'ijn_late';
-    const isCorsair = style === 'usn_corsair' && isFighter;
-    const scale = isFighter ? 0.78 : role === 'torp_bomber' ? 1.06 : 0.98;
+    const geom = airframe?.geometry ?? (style === 'usn_corsair' && isFighter ? 'gull_wing' : 'monoplane');
+    const isTwin = (airframe?.engineCount ?? 1) === 2 || geom === 'twin_h_tail' || geom === 'twin_single_tail';
+    const isCorsair = geom === 'gull_wing';
+    const isBiplane = geom === 'biplane';
+    const scale = airframe?.sizeScale ?? (isFighter ? 0.78 : role === 'torp_bomber' ? 1.06 : 0.98);
 
     // Historically distinctive WWII aircraft liveries!
     let bodyColor = 0x4f759b;
     if (style === 'usn_corsair') {
       bodyColor = isFighter ? 0x1d3557 : 0x2b4c72; // Deep Glossy Sea Blue (F4U Corsair / SB2C)
     } else if (style === 'usn_late') {
-      bodyColor = isFighter ? 0x2f547a : 0x446a8f; // 1943+ USN Tri-Color Sea Blue (F6F / TBF)
+      bodyColor = isFighter ? 0x2f547a : isTwin ? 0x526554 : 0x446a8f; // Olive-drab B-25 Mitchell / Tri-Color Sea Blue F6F/TBF
     } else if (style === 'usn_midway') {
       bodyColor = isFighter ? 0x527699 : 0x6083a4; // 1942 Midway Blue-Grey (F4F / SBD-3 / TBD-1)
     } else if (style === 'ijn_midway') {
@@ -168,14 +204,38 @@ export class AirWingManager {
     const accentMat = new THREE.MeshBasicMaterial({ color: accentColor });
     const roundelMat = new THREE.MeshBasicMaterial({ color: isIJN ? 0xdc2626 : 0xf1f5f9 });
     const darkMat = new THREE.MeshBasicMaterial({ color: 0x1e242c });
+    const glassMat = new THREE.MeshStandardMaterial({ color: 0x93c5fd, roughness: 0.2, metalness: 0.65 });
+    const propMat = new THREE.MeshBasicMaterial({ color: 0xe2e8f0, transparent: true, opacity: 0.48 });
 
-    const fuseGeo = new THREE.CylinderGeometry(0.45 * scale, 0.72 * scale, 10.5 * scale, 7);
+    // Fuselage (wider twin-engine bomber fuselage with glazed nose vs sleek single-engine fuselage)
+    const fuseLen = isTwin ? 11.4 * scale : 10.5 * scale;
+    const fuseGeo = new THREE.CylinderGeometry(
+      (isTwin ? 0.68 : 0.45) * scale,
+      (isTwin ? 0.88 : 0.72) * scale,
+      fuseLen,
+      8
+    );
     fuseGeo.rotateX(Math.PI / 2);
     g.add(new THREE.Mesh(fuseGeo, fuselageMat));
+
+    if (isTwin) {
+      // Glazed bombardier nose cone
+      const noseGlass = new THREE.Mesh(new THREE.SphereGeometry(0.66 * scale, 8, 6), glassMat);
+      noseGlass.position.set(0, 0.05 * scale, fuseLen * 0.5);
+      g.add(noseGlass);
+      // B-25 iconic dorsal 12.7mm twin-gun power turret dome
+      if (geom === 'twin_h_tail') {
+        const dorsalTurret = new THREE.Mesh(new THREE.SphereGeometry(0.55 * scale, 8, 6), glassMat);
+        dorsalTurret.position.set(0, 0.86 * scale, -0.6 * scale);
+        g.add(dorsalTurret);
+      }
+    }
 
     // Separate Left & Right Wing groups so snapped wings visibly shear off in 3D!
     const leftWingGroup = new THREE.Group();
     const rightWingGroup = new THREE.Group();
+    const halfSpan = isTwin ? 8.1 * scale : 7.25 * scale;
+    const chord = isTwin ? 2.7 * scale : 2.5 * scale;
 
     if (isCorsair) {
       // Iconic F4U Corsair W-shaped Inverted Gull Wing!
@@ -196,59 +256,146 @@ export class AirWingManager {
       rwOut.position.set(4.8 * scale, 0.1 * scale, 1.0 * scale);
       rwOut.rotation.z = 0.16;
       rightWingGroup.add(rwOut);
+    } else if (isBiplane) {
+      // Classic Fairey Swordfish Biplane: upper + lower stacked wings + interplane struts!
+      const lwLow = new THREE.Mesh(new THREE.BoxGeometry(6.8 * scale, 0.24 * scale, 2.0 * scale), leftWingMat);
+      lwLow.position.set(-3.4 * scale, -0.35 * scale, 0.8 * scale);
+      leftWingGroup.add(lwLow);
+      const lwUp = new THREE.Mesh(new THREE.BoxGeometry(7.4 * scale, 0.24 * scale, 2.1 * scale), leftWingMat);
+      lwUp.position.set(-3.7 * scale, 1.45 * scale, 1.1 * scale);
+      leftWingGroup.add(lwUp);
+      for (const sx of [-2.3, -5.2]) {
+        const strut = new THREE.Mesh(new THREE.BoxGeometry(0.16 * scale, 1.8 * scale, 0.16 * scale), darkMat);
+        strut.position.set(sx * scale, 0.55 * scale, 0.95 * scale);
+        leftWingGroup.add(strut);
+      }
+
+      const rwLow = new THREE.Mesh(new THREE.BoxGeometry(6.8 * scale, 0.24 * scale, 2.0 * scale), rightWingMat);
+      rwLow.position.set(3.4 * scale, -0.35 * scale, 0.8 * scale);
+      rightWingGroup.add(rwLow);
+      const rwUp = new THREE.Mesh(new THREE.BoxGeometry(7.4 * scale, 0.24 * scale, 2.1 * scale), rightWingMat);
+      rwUp.position.set(3.7 * scale, 1.45 * scale, 1.1 * scale);
+      rightWingGroup.add(rwUp);
+      for (const sx of [2.3, 5.2]) {
+        const strut = new THREE.Mesh(new THREE.BoxGeometry(0.16 * scale, 1.8 * scale, 0.16 * scale), darkMat);
+        strut.position.set(sx * scale, 0.55 * scale, 0.95 * scale);
+        rightWingGroup.add(strut);
+      }
     } else {
-      const lwMesh = new THREE.Mesh(new THREE.BoxGeometry(7.25 * scale, 0.30 * scale, 2.5 * scale), leftWingMat);
-      lwMesh.position.set(-3.62 * scale, 0.1, 1.0 * scale);
+      const lwMesh = new THREE.Mesh(new THREE.BoxGeometry(halfSpan, 0.32 * scale, chord), leftWingMat);
+      lwMesh.position.set(-halfSpan * 0.5, 0.1 * scale, 1.0 * scale);
       leftWingGroup.add(lwMesh);
-      const rwMesh = new THREE.Mesh(new THREE.BoxGeometry(7.25 * scale, 0.30 * scale, 2.5 * scale), rightWingMat);
-      rwMesh.position.set(3.62 * scale, 0.1, 1.0 * scale);
+      const rwMesh = new THREE.Mesh(new THREE.BoxGeometry(halfSpan, 0.32 * scale, chord), rightWingMat);
+      rwMesh.position.set(halfSpan * 0.5, 0.1 * scale, 1.0 * scale);
       rightWingGroup.add(rwMesh);
     }
 
-    // National wing insignia (IJN Hinomaru Red Sun / Allied White Star Bar) + Fleet-colored wingtips
+    // National wing insignia + Fleet-colored wingtips
+    const insigY = isBiplane ? 1.52 * scale : 0.16 * scale;
+    const insigX = isTwin ? 5.6 * scale : 4.1 * scale;
     const roundelGeo = new THREE.CylinderGeometry(0.85 * scale, 0.85 * scale, 0.36 * scale, 10);
     const lRoundel = new THREE.Mesh(roundelGeo, roundelMat);
-    lRoundel.position.set(-4.1 * scale, 0.14, 1.0 * scale);
+    lRoundel.position.set(-insigX, insigY, 1.0 * scale);
     leftWingGroup.add(lRoundel);
     const rRoundel = new THREE.Mesh(roundelGeo, roundelMat);
-    rRoundel.position.set(4.1 * scale, 0.14, 1.0 * scale);
+    rRoundel.position.set(insigX, insigY, 1.0 * scale);
     rightWingGroup.add(rRoundel);
 
+    const tipX = isTwin ? halfSpan - 0.7 * scale : 6.5 * scale;
     const lwTip = new THREE.Mesh(new THREE.BoxGeometry(1.4 * scale, 0.35 * scale, 2.1 * scale), accentMat);
-    lwTip.position.set(-6.5 * scale, 0.12, 1.0 * scale);
+    lwTip.position.set(-tipX, insigY - 0.02, 1.0 * scale);
     leftWingGroup.add(lwTip);
     const rwTip = new THREE.Mesh(new THREE.BoxGeometry(1.4 * scale, 0.35 * scale, 2.1 * scale), accentMat);
-    rwTip.position.set(6.5 * scale, 0.12, 1.0 * scale);
+    rwTip.position.set(tipX, insigY - 0.02, 1.0 * scale);
     rightWingGroup.add(rwTip);
+
+    // Engines & Propellers:
+    // - Twin-engine (B-25 / Mosquito): 2 wing-mounted engine nacelles + 2 independent propeller discs!
+    // - Single-engine: 1 nose propeller disc!
+    let leftEngineMat: THREE.MeshStandardMaterial | undefined;
+    let rightEngineMat: THREE.MeshStandardMaterial | undefined;
+    let leftProp: THREE.Object3D | undefined;
+    let rightProp: THREE.Object3D | undefined;
+    let singleProp: THREE.Object3D | undefined;
+    let leftEngineOffsetX: number | undefined;
+    let rightEngineOffsetX: number | undefined;
+
+    if (isTwin) {
+      const nacX = 3.15 * scale;
+      leftEngineOffsetX = -nacX;
+      rightEngineOffsetX = nacX;
+      leftEngineMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.42, metalness: 0.45 });
+      rightEngineMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.42, metalness: 0.45 });
+
+      const nacGeo = new THREE.CylinderGeometry(0.56 * scale, 0.62 * scale, 3.8 * scale, 8);
+      nacGeo.rotateX(Math.PI / 2);
+      const lNac = new THREE.Mesh(nacGeo, leftEngineMat);
+      lNac.position.set(-nacX, -0.1 * scale, 2.0 * scale);
+      leftWingGroup.add(lNac);
+      const rNac = new THREE.Mesh(nacGeo, rightEngineMat);
+      rNac.position.set(nacX, -0.1 * scale, 2.0 * scale);
+      rightWingGroup.add(rNac);
+
+      const twinPropGeo = new THREE.CylinderGeometry(1.38 * scale, 1.38 * scale, 0.12, 10);
+      leftProp = new THREE.Mesh(twinPropGeo, propMat.clone());
+      leftProp.rotation.x = Math.PI / 2;
+      leftProp.position.set(-nacX, -0.1 * scale, 4.0 * scale);
+      leftWingGroup.add(leftProp);
+
+      rightProp = new THREE.Mesh(twinPropGeo, propMat.clone());
+      rightProp.rotation.x = Math.PI / 2;
+      rightProp.position.set(nacX, -0.1 * scale, 4.0 * scale);
+      rightWingGroup.add(rightProp);
+    } else {
+      const prop = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.45 * scale, 1.45 * scale, 0.12, 10),
+        propMat.clone()
+      );
+      prop.rotation.x = Math.PI / 2;
+      prop.position.set(0, 0, 5.4 * scale);
+      g.add(prop);
+      singleProp = prop;
+    }
 
     g.add(leftWingGroup);
     g.add(rightWingGroup);
 
-    const hTail = new THREE.Mesh(new THREE.BoxGeometry(4.8 * scale, 0.24 * scale, 1.2 * scale), tailMat);
-    hTail.position.set(0, 0.25, -4.5 * scale);
+    // Tail assembly: B-25 iconic H-Tail (twin vertical fins) vs standard single vertical fin!
+    const tailZ = isTwin ? -5.1 * scale : -4.5 * scale;
+    const hTailSpan = geom === 'twin_h_tail' ? 6.0 * scale : 4.8 * scale;
+    const hTail = new THREE.Mesh(new THREE.BoxGeometry(hTailSpan, 0.24 * scale, 1.35 * scale), tailMat);
+    hTail.position.set(0, 0.25 * scale, tailZ);
     g.add(hTail);
 
-    const vFin = new THREE.Mesh(new THREE.BoxGeometry(0.24 * scale, 2.0 * scale, 1.5 * scale), accentMat);
-    vFin.position.set(0, 1.1 * scale, -4.5 * scale);
-    g.add(vFin);
-
-    const prop = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.45 * scale, 1.45 * scale, 0.12, 10),
-      new THREE.MeshBasicMaterial({ color: 0xe2e8f0, transparent: true, opacity: 0.45 })
-    );
-    prop.rotation.x = Math.PI / 2;
-    prop.position.set(0, 0, 5.4 * scale);
-    g.add(prop);
+    if (geom === 'twin_h_tail') {
+      const finGeo = new THREE.BoxGeometry(0.24 * scale, 2.2 * scale, 1.65 * scale);
+      const lFin = new THREE.Mesh(finGeo, accentMat);
+      lFin.position.set(-hTailSpan * 0.48, 0.55 * scale, tailZ);
+      g.add(lFin);
+      const rFin = new THREE.Mesh(finGeo, accentMat);
+      rFin.position.set(hTailSpan * 0.48, 0.55 * scale, tailZ);
+      g.add(rFin);
+    } else {
+      const vFin = new THREE.Mesh(new THREE.BoxGeometry(0.24 * scale, 2.0 * scale, 1.5 * scale), accentMat);
+      vFin.position.set(0, 1.1 * scale, tailZ);
+      g.add(vFin);
+    }
 
     let ordnanceMesh: THREE.Object3D | null = null;
     if (!isFighter) {
       const ordGeo =
         role === 'torp_bomber'
           ? new THREE.CylinderGeometry(0.32, 0.32, 5.2, 6)
-          : new THREE.SphereGeometry(0.65, 6, 6);
+          : new THREE.SphereGeometry(isTwin ? 0.80 : 0.65, 6, 6);
       if (role === 'torp_bomber') ordGeo.rotateX(Math.PI / 2);
       ordnanceMesh = new THREE.Mesh(ordGeo, darkMat);
-      ordnanceMesh.position.set(0, -1.0, 0.8);
+      ordnanceMesh.position.set(0, -1.0 * Math.min(1.2, scale), 0.8);
+      g.add(ordnanceMesh);
+    } else if (hasLightBomb) {
+      // Smaller underbelly light bomb carried by fighters for AA-suppression strikes under air superiority
+      const smallBombGeo = new THREE.SphereGeometry(0.40, 6, 6);
+      ordnanceMesh = new THREE.Mesh(smallBombGeo, darkMat);
+      ordnanceMesh.position.set(0, -0.78, 0.5);
       g.add(ordnanceMesh);
     }
 
@@ -265,6 +412,13 @@ export class AirWingManager {
         rightWingGroup,
         rightWingMat,
         tailMat,
+        leftEngineMat,
+        rightEngineMat,
+        leftProp,
+        rightProp,
+        singleProp,
+        leftEngineOffsetX,
+        rightEngineOffsetX,
       },
     };
   }
@@ -275,17 +429,30 @@ export class AirWingManager {
     pv.leftWingGroup.visible = d.snappedWing !== 'left';
     pv.rightWingGroup.visible = d.snappedWing !== 'right';
 
+    // Stop/hide feathered propeller disc when an engine dies!
+    if (pv.leftProp) pv.leftProp.visible = d.leftEngine > 0.05;
+    if (pv.rightProp) pv.rightProp.visible = d.rightEngine > 0.05;
+    if (pv.singleProp) pv.singleProp.visible = d.engine > 0.05;
+
     if (this.xrayMode) {
       const engOrFuel = Math.min(d.engine, d.fuelTank);
       pv.fuselageMat.color.setHex(getModuleColorHex(engOrFuel, d.fuelFire, d.engine <= 0.05 || !d.pilotAlive));
       pv.leftWingMat.color.setHex(getModuleColorHex(d.leftWing, false, d.leftWing <= 0.05));
       pv.rightWingMat.color.setHex(getModuleColorHex(d.rightWing, false, d.rightWing <= 0.05));
       pv.tailMat.color.setHex(getModuleColorHex(d.tail, false, d.tail <= 0.05));
+      if (pv.leftEngineMat) {
+        pv.leftEngineMat.color.setHex(getModuleColorHex(d.leftEngine, false, d.leftEngine <= 0.05));
+      }
+      if (pv.rightEngineMat) {
+        pv.rightEngineMat.color.setHex(getModuleColorHex(d.rightEngine, false, d.rightEngine <= 0.05));
+      }
     } else {
       pv.fuselageMat.color.setHex(d.fuelFire ? 0x6b2c1a : pv.baseColorHex);
       pv.leftWingMat.color.setHex(pv.baseColorHex);
       pv.rightWingMat.color.setHex(pv.baseColorHex);
       pv.tailMat.color.setHex(pv.baseColorHex);
+      if (pv.leftEngineMat) pv.leftEngineMat.color.setHex(d.leftEngine <= 0.05 ? 0x26262a : pv.baseColorHex);
+      if (pv.rightEngineMat) pv.rightEngineMat.color.setHex(d.rightEngine <= 0.05 ? 0x26262a : pv.baseColorHex);
     }
   }
 
@@ -351,12 +518,16 @@ export class AirWingManager {
     count: number,
     battleTime: number,
     onLog: (entry: BattleLogEntry) => void,
-    groundTargetPos: THREE.Vector3 | null = null
-  ): void {
+    groundTargetPos: THREE.Vector3 | null = null,
+    options?: { mission?: 'strike' | 'cap' | 'escort'; escortSquadronId?: number | null }
+  ): number {
     const spec = carrier.config.airWing;
-    if (!spec) return;
+    if (!spec) return -1;
 
     const squadronId = this.nextSquadronId++;
+    const mission: 'strike' | 'cap' | 'escort' =
+      options?.mission ?? (role === 'fighter' ? 'cap' : 'strike');
+    const escortSquadronId = options?.escortSquadronId ?? null;
     const fwd = new THREE.Vector3(Math.sin(carrier.heading), 0, Math.cos(carrier.heading));
     const deckY = carrier.config.freeboard + 2.6;
     const vSlots = this.buildFormationOffsets(count, role);
@@ -383,7 +554,14 @@ export class AirWingManager {
         planeModel?.style ??
         spec.airframeStyle ??
         (carrier.config.nation === '美国' ? 'usn_late' : carrier.config.nation === '英国' ? 'rn' : 'ijn_midway');
-      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(carrier.config.fleet, role, airStyle);
+      const carriesLightBomb = role === 'fighter' && !!planeModel?.lightBomb;
+      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(
+        carrier.config.fleet,
+        role,
+        airStyle,
+        carriesLightBomb,
+        planeModel?.airframe
+      );
       mesh.position.copy(startPos);
 
       // Alternating left/right anvil fan angle for torpedo bombers, subtle spread for dive bombers
@@ -402,6 +580,8 @@ export class AirWingManager {
         homePos: carrier.position.clone(),
         fleet: carrier.config.fleet,
         role,
+        mission,
+        escortSquadronId,
         modelName: planeLabel,
         modelSpec: planeModel,
         targetShip: target,
@@ -412,10 +592,12 @@ export class AirWingManager {
         position: startPos,
         velocity: fwd.clone().multiplyScalar(carrier.speed + 52),
         speed: role === 'fighter' ? spec.fighterSpeed : spec.planeSpeed,
-        damage: createAircraftDamage(),
+        damage: createAircraftDamage(planeModel?.airframe),
         age: 0,
         stateTimer: 0,
         gunCooldown: 0,
+        defensiveCooldown: 0,
+        strafePassesDone: 0,
         droppedOrdnance: false,
         vOffset: vSlots[i].clone(),
         attackAngleOffset,
@@ -431,7 +613,9 @@ export class AirWingManager {
 
     const missionText =
       role === 'fighter'
-        ? '执行舰队防空巡逻与拦截 (CAP)'
+        ? mission === 'escort'
+          ? `护航攻击编队${target ? `奔袭 ${target.config.nameCn}` : ''}（夺权后压制防空并投轻弹）`
+          : '执行舰队防空巡逻与拦截 (CAP)'
         : target
         ? `空中编队集结后奔袭 ${target.config.nameCn}`
         : '空中编队集结后对岛屿目标实施轰炸支援';
@@ -442,6 +626,7 @@ export class AirWingManager {
       severity: 'info',
       text: `✈ ${carrier.config.nameCn} 依次放飞 ${count} 架 ${planeLabel}，${missionText}！`,
     });
+    return squadronId;
   }
 
   /**
@@ -457,8 +642,9 @@ export class AirWingManager {
     target: Battleship | null,
     battleTime: number,
     onLog: (entry: BattleLogEntry) => void,
-    modelId?: AircraftModelId
-  ): void {
+    modelId?: AircraftModelId,
+    options?: { mission?: 'strike' | 'cap' | 'escort'; escortSquadronId?: number | null }
+  ): number {
     const squadronId = this.nextSquadronId++;
     const fwd = new THREE.Vector3(Math.sin(heading), 0, Math.cos(heading));
     const vSlots = this.buildFormationOffsets(count, role);
@@ -477,12 +663,22 @@ export class AirWingManager {
         : 'd4y';
     const model = getAircraftModel(modelId ?? fallbackModelId);
     const effectiveRole: AircraftRole = model.role;
+    const mission: 'strike' | 'cap' | 'escort' =
+      options?.mission ?? (effectiveRole === 'fighter' ? 'cap' : 'strike');
+    const escortSquadronId = options?.escortSquadronId ?? null;
     const effectiveSpeed = Math.round(model.speed * 1.15);
 
     for (let i = 0; i < count; i++) {
       const startPos = runwayPos.clone().addScaledVector(fwd, -45);
       startPos.y = runwayPos.y + 3.0;
-      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(fleet, effectiveRole, model.style);
+      const carriesLightBomb = effectiveRole === 'fighter' && !!model.lightBomb;
+      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(
+        fleet,
+        effectiveRole,
+        model.style,
+        carriesLightBomb,
+        model.airframe
+      );
       mesh.position.copy(startPos);
 
       const sideSign = i % 2 === 0 ? 1 : -1;
@@ -500,6 +696,8 @@ export class AirWingManager {
         homePos: runwayPos.clone(),
         fleet,
         role: effectiveRole,
+        mission,
+        escortSquadronId,
         modelName: model.nameCn,
         modelSpec: model,
         targetShip: target,
@@ -510,10 +708,12 @@ export class AirWingManager {
         position: startPos,
         velocity: fwd.clone().multiplyScalar(68),
         speed: effectiveSpeed,
-        damage: createAircraftDamage(),
+        damage: createAircraftDamage(model.airframe),
         age: 0,
         stateTimer: 0,
         gunCooldown: 0,
+        defensiveCooldown: 0,
+        strafePassesDone: 0,
         droppedOrdnance: false,
         vOffset: vSlots[i].clone(),
         attackAngleOffset,
@@ -527,12 +727,22 @@ export class AirWingManager {
       if (i === 0) mesh.visible = true;
     }
 
+    const missionTag =
+      effectiveRole === 'fighter' && mission === 'escort'
+        ? '执行护航与防空压制任务'
+        : effectiveRole === 'fighter'
+        ? '升空巡逻拦截'
+        : target
+        ? `奔袭 ${target.config.nameCn}`
+        : '升空突击';
+
     onLog({
       time: battleTime,
       fleet,
       severity: 'info',
-      text: `🛫 ${airfieldLabel} 跑道起飞 ${count} 架 ${model.nameCn}！`,
+      text: `🛫 ${airfieldLabel} 跑道起飞 ${count} 架 ${model.nameCn}（${missionTag}）！`,
     });
+    return squadronId;
   }
 
   /**
@@ -611,6 +821,10 @@ export class AirWingManager {
       const stateCn =
         u.state === 'dogfight'
           ? '空战缠斗'
+          : u.state === 'flak_suppress'
+          ? '压制防空/投轻弹'
+          : u.state === 'escort'
+          ? '编队护航'
           : u.state === 'attack'
           ? '俯冲/投雷攻击'
           : u.state === 'rtb'
@@ -693,12 +907,15 @@ export class AirWingManager {
 
       // Mechanical timed fuze clockwork jitter (seconds):
       // Optical director (~±0.26s -> realistic wide flak clouds); Local/Blackout (~±0.62s)
+      // AA suppression from enemy strafing/light bombs degrades director tracking & fuze setting!
+      const aaSup = ship.aaSuppression;
       const timedFuzeErrorStd =
-        effectiveAAFireControl === 'radar_aa'
+        (effectiveAAFireControl === 'radar_aa'
           ? 0.18
           : effectiveAAFireControl === 'optical_aa'
           ? 0.25
-          : 0.62;
+          : 0.62) *
+        (1 + aaSup * 0.78);
       // Base angular gunnery dispersion before turret/era multiplier & target speed angular-rate penalty
       const baseAimDispersion = isWWI
         ? 0.115
@@ -715,6 +932,13 @@ export class AirWingManager {
 
         const key = `${ship.config.id}|${spec.id}`;
         if (this.turretAAReload.has(key)) continue;
+
+        const isLightAA = spec.category === 'light';
+        // Exposed light AA crews (20mm/25mm/40mm) forced to duck during heavy fighter strafing suppression!
+        if (isLightAA && aaSup > 0.52 && Math.random() < (aaSup - 0.35) * 0.68) {
+          this.turretAAReload.set(key, 0.75 + Math.random() * 0.55);
+          continue;
+        }
 
         // Gather hostile aircraft inside turret AA range, effective altitude ceiling, elevation limit & firing sector
         const muzzleWorld = new THREE.Vector3();
@@ -794,19 +1018,22 @@ export class AirWingManager {
         }
 
         // Fire physical 3D AA shell! Multi-barrel mounts fire faster (e.g. twin 127mm, quad 40mm)
+        // AA suppression sharply slows fire rate (especially exposed light AA mounts!)
         const reloadBase = (spec.aaReloadTime ?? 2.5) / (1 + Math.max(0, spec.barrels - 1) * 0.38);
         const powerReloadMult = 0.65 + 0.35 * power;
-        this.turretAAReload.set(key, (reloadBase / powerReloadMult) * (0.85 + Math.random() * 0.3));
+        const supReloadMult = 1 + aaSup * (isLightAA ? 2.35 : 0.92);
+        this.turretAAReload.set(key, (reloadBase / powerReloadMult) * supReloadMult * (0.85 + Math.random() * 0.3));
 
         // Pick one barrel tip to spawn tracer/shell cleanly (keeps performance crisp even with large squadrons!)
         const tip = turret.barrelTips[Math.floor(Math.random() * turret.barrelTips.length)];
         const spawnPos = new THREE.Vector3();
         tip.getWorldPosition(spawnPos);
 
-        // Fast-moving / diving aircraft are much harder for AA gunners to track!
+        // Fast-moving / diving aircraft are much harder for AA gunners to track; suppressed crews shoot wildly!
         const targetSpeed = bestPlane.velocity.length();
         const speedPenalty = 1.0 + Math.max(0, targetSpeed - 150) / 360;
-        const effectiveDisp = baseAimDispersion * (spec.aaDispersionMult ?? 1.0) * speedPenalty;
+        const supDispMult = 1 + aaSup * (isLightAA ? 1.45 : 0.82);
+        const effectiveDisp = baseAimDispersion * (spec.aaDispersionMult ?? 1.0) * speedPenalty * supDispMult;
 
         const jitterYaw = worldYaw + (Math.random() + Math.random() - 1) * effectiveDisp;
         const jitterPitch = Math.max(0.05, pitch + (Math.random() + Math.random() - 1) * effectiveDisp);
@@ -1013,9 +1240,16 @@ export class AirWingManager {
     onLog: (entry: BattleLogEntry) => void,
     drops: AirOrdnanceDrop[]
   ): void {
-    // Pre-compute squadron leaders for crisp V-formation flight!
+    // Pre-compute squadron leaders, strike centroids & per-fleet active fighters (for escort & air superiority!)
     const squadLeaders = new Map<number, AircraftUnit>();
     const squadHasQueued = new Set<number>();
+    const squadStrikeInfo = new Map<
+      number,
+      { posSum: THREE.Vector3; velSum: THREE.Vector3; count: number; targetShip: Battleship | null; fleet: FleetSide }
+    >();
+    const activeFightersByFleet: Record<FleetSide, AircraftUnit[]> = { teamA: [], teamB: [] };
+    const activeStrikesByFleet: Record<FleetSide, AircraftUnit[]> = { teamA: [], teamB: [] };
+
     for (const u of this.units) {
       if (u.state === 'queued' || u.state === 'takeoff') squadHasQueued.add(u.squadronId);
       if (u.state !== 'crashing' && u.state !== 'queued') {
@@ -1023,14 +1257,51 @@ export class AirWingManager {
         if (!cur || u.slotIndex < cur.slotIndex) {
           squadLeaders.set(u.squadronId, u);
         }
+        if (u.role === 'fighter') {
+          activeFightersByFleet[u.fleet].push(u);
+        } else if (u.state === 'form_up' || u.state === 'approach' || u.state === 'attack') {
+          activeStrikesByFleet[u.fleet].push(u);
+          let info = squadStrikeInfo.get(u.squadronId);
+          if (!info) {
+            info = {
+              posSum: new THREE.Vector3(),
+              velSum: new THREE.Vector3(),
+              count: 0,
+              targetShip: u.targetShip && !u.targetShip.isSinking() ? u.targetShip : null,
+              fleet: u.fleet,
+            };
+            squadStrikeInfo.set(u.squadronId, info);
+          }
+          info.posSum.add(u.position);
+          info.velSum.add(u.velocity);
+          info.count++;
+          if (!info.targetShip && u.targetShip && !u.targetShip.isSinking()) {
+            info.targetShip = u.targetShip;
+          }
+        }
       }
     }
+
+    const hasAirSuperiorityAt = (fleet: FleetSide, pos: THREE.Vector3): boolean => {
+      const enemyFleet: FleetSide = fleet === 'teamA' ? 'teamB' : 'teamA';
+      const friendlyF = activeFightersByFleet[fleet];
+      const enemyF = activeFightersByFleet[enemyFleet];
+      let localEnemyF = 0;
+      for (const ef of enemyF) {
+        if (ef.state === 'rtb') continue;
+        if (ef.position.distanceTo(pos) < 2200) localEnemyF++;
+      }
+      if (localEnemyF > 0) return false;
+      const totalEnemyCombatF = enemyF.filter((ef) => ef.state !== 'rtb').length;
+      return totalEnemyCombatF === 0 || friendlyF.length >= totalEnemyCombatF * 1.6;
+    };
 
     for (let i = this.units.length - 1; i >= 0; i--) {
       const u = this.units[i];
       u.age += dt;
       u.stateTimer += dt;
       if (u.gunCooldown > 0) u.gunCooldown = Math.max(0, u.gunCooldown - dt);
+      if (u.defensiveCooldown > 0) u.defensiveCooldown = Math.max(0, u.defensiveCooldown - dt);
 
       // 0. Staggered deck / runway queue before rolling
       if (u.state === 'queued') {
@@ -1086,12 +1357,81 @@ export class AirWingManager {
         this.effects.spawnHitExplosion(u.position, 'penetration', 127);
         continue;
       }
-      if (u.damage.fuelFire || u.damage.engine < 0.72) {
+      if (
+        u.damage.fuelFire ||
+        u.damage.engine < 0.72 ||
+        (u.damage.engineCount === 2 && (u.damage.leftEngine < 0.65 || u.damage.rightEngine < 0.65))
+      ) {
         u.smokeAccum += dt;
         if (u.smokeAccum >= 0.14) {
           u.smokeAccum = 0;
-          if (u.damage.fuelFire) this.effects.spawnFirePlume(u.position);
-          else this.effects.spawnFunnelSmoke(u.position, u.velocity);
+          if (u.damage.fuelFire) {
+            this.effects.spawnFirePlume(u.position);
+          } else if (u.damage.engineCount === 2) {
+            // Emit dark smoke specifically from whichever wing engine nacelle is damaged/dead!
+            const fwdFlat = u.velocity.clone().setY(0).normalize();
+            const rightVec = new THREE.Vector3(fwdFlat.z, 0, -fwdFlat.x);
+            if (u.damage.leftEngine < 0.65) {
+              const pL = u.position.clone().addScaledVector(rightVec, u.partVisuals.leftEngineOffsetX ?? -4.0);
+              this.effects.spawnFunnelSmoke(pL, u.velocity);
+            }
+            if (u.damage.rightEngine < 0.65) {
+              const pR = u.position.clone().addScaledVector(rightVec, u.partVisuals.rightEngineOffsetX ?? 4.0);
+              this.effects.spawnFunnelSmoke(pR, u.velocity);
+            }
+          } else {
+            this.effects.spawnFunnelSmoke(u.position, u.velocity);
+          }
+        }
+      }
+
+      // Historical Bomber / Torpedo Bomber Defensive Gunner Fire (ONLY for models that historically carried defensive guns!)
+      const defGun = u.modelSpec?.defensiveGun;
+      if (
+        defGun &&
+        u.role !== 'fighter' &&
+        u.state !== 'takeoff' &&
+        u.damage.armament > 0.25 &&
+        !(u.role === 'dive_bomber' && u.state === 'attack') &&
+        u.defensiveCooldown <= 0
+      ) {
+        const fwdDir = u.velocity.lengthSq() > 1 ? u.velocity.clone().normalize() : new THREE.Vector3(0, 0, 1);
+        let bestThreat: AircraftUnit | null = null;
+        let bestThreatScore = defGun.range;
+
+        for (const enemy of this.units) {
+          if (enemy.fleet === u.fleet || enemy.state === 'queued' || enemy.state === 'crashing') continue;
+          const dist = u.position.distanceTo(enemy.position);
+          if (dist > defGun.range) continue;
+
+          const dirToEnemy = enemy.position.clone().sub(u.position).normalize();
+          // Rear-cockpit / dorsal-rear guns cannot fire straight forward through the propeller!
+          if (defGun.rearHemisphereOnly && fwdDir.dot(dirToEnemy) > 0.32) continue;
+
+          const fighterBonus = enemy.role === 'fighter' ? -60 : 0;
+          if (dist + fighterBonus < bestThreatScore) {
+            bestThreatScore = dist + fighterBonus;
+            bestThreat = enemy;
+          }
+        }
+
+        if (bestThreat) {
+          u.defensiveCooldown = defGun.cooldownSec * (0.85 + Math.random() * 0.3);
+          const dirToThreat = bestThreat.position.clone().sub(u.position).normalize();
+          const gunPos = u.position.clone().addScaledVector(fwdDir, -3.5);
+          gunPos.y += 1.0;
+          this.effects.spawnAirTracer(gunPos, dirToThreat, u.fleet, 0xfef08a);
+          const gunnerDamage = defGun.damagePerBurst * (0.72 + Math.random() * 0.52);
+          this.damageAircraft(
+            bestThreat,
+            gunnerDamage,
+            u.carrier,
+            `${u.modelName}(${defGun.label})`,
+            battleTime,
+            onLog,
+            true,
+            u.fleet
+          );
         }
       }
 
@@ -1109,7 +1449,7 @@ export class AirWingManager {
         desiredVel.y = u.stateTimer > 0.55 ? 82 : 12;
         u.velocity.lerp(desiredVel, Math.min(1, dt * 3.4));
         if (u.stateTimer >= 3.2 || u.position.y >= cruiseAlt * 0.72) {
-          u.state = u.role === 'fighter' ? 'cap' : 'form_up';
+          u.state = u.role === 'fighter' ? (u.mission === 'escort' ? 'escort' : 'cap') : 'form_up';
           u.stateTimer = 0;
         }
       }
@@ -1165,15 +1505,27 @@ export class AirWingManager {
           }
         }
       }
-      // 3. FIGHTER CAP PATROL & INTERCEPTION / AIR-TO-AIR DOGFIGHT!
+      // 3. FIGHTER CAP / ESCORT / AIR-TO-AIR DOGFIGHT / AIR-SUPERIORITY AA SUPPRESSION & LIGHT BOMBING!
       else if (u.role === 'fighter') {
-        // Scan for hostile aircraft within 2800m (prioritize enemy bombers/torpedo planes threatening friendly ships!)
+        const escortInfo =
+          u.escortSquadronId !== null ? squadStrikeInfo.get(u.escortSquadronId) ?? null : null;
+        const escortCentroid = escortInfo
+          ? escortInfo.posSum.clone().divideScalar(Math.max(1, escortInfo.count))
+          : null;
+
+        // 3a. Scan for hostile aircraft (escorts protect their strike package; committed flak-suppress dives only break off for close threats)
         let targetPlane: AircraftUnit | null = null;
-        let bestScore = 2800;
+        const maxScan = u.state === 'flak_suppress' ? 1050 : u.mission === 'escort' ? 2100 : 2800;
+        let bestScore = maxScan;
         for (const other of this.units) {
           if (other.fleet === u.fleet || other.state === 'queued' || other.state === 'crashing') continue;
           const d = u.position.distanceTo(other.position);
-          const priorityBonus = other.role === 'fighter' ? 0 : -420; // Prioritize intercepting bombers!
+          if (u.state === 'flak_suppress' && other.role !== 'fighter') continue;
+          let priorityBonus = other.role === 'fighter' ? 0 : -420;
+          if (escortCentroid && other.position.distanceTo(escortCentroid) < 1250) {
+            // Escort fighters aggressively intercept enemy fighters threatening their bombers!
+            priorityBonus = other.role === 'fighter' ? -680 : -320;
+          }
           if (d + priorityBonus < bestScore) {
             bestScore = d + priorityBonus;
             targetPlane = other;
@@ -1206,30 +1558,207 @@ export class AirWingManager {
               fighterName,
               battleTime,
               onLog,
-              true
+              true,
+              u.fleet
             );
           }
         } else {
-          // Orbit high over friendly fleet or island as Combat Air Patrol (CAP)
-          u.state = 'cap';
-          const patrolHost =
-            u.carrier && !u.carrier.isSinking()
-              ? u.carrier.position
-              : !u.carrier
-              ? u.homePos
-              : allShips.find((s) => s.config.fleet === u.fleet && !s.isSinking())?.position ?? new THREE.Vector3();
-          const ang = battleTime * 0.52 + u.slotIndex * 1.55;
-          const capPt = new THREE.Vector3(
-            patrolHost.x + Math.cos(ang) * 440,
-            cruiseAlt + (u.slotIndex % 2) * 24,
-            patrolHost.z + Math.sin(ang) * 440
-          );
-          const desiredVel = capPt.sub(u.position).normalize().multiplyScalar(u.speed * 0.86);
-          u.velocity.lerp(desiredVel, Math.min(1, dt * 2.4));
+          // 3b. No immediate aerial threat -> Check Air Superiority for Pre-Strike AA Suppression & Light Bombing!
+          let suppressTarget: Battleship | null = null;
+          if (escortInfo?.targetShip && !escortInfo.targetShip.isSinking()) {
+            suppressTarget = escortInfo.targetShip;
+          } else if (u.targetShip && !u.targetShip.isSinking()) {
+            suppressTarget = u.targetShip;
+          } else {
+            // Check if any friendly strike wave is approaching an enemy warship that needs pre-strike flak suppression!
+            const friendlyStrikes = activeStrikesByFleet[u.fleet];
+            for (const sp of friendlyStrikes) {
+              if (sp.targetShip && !sp.targetShip.isSinking()) {
+                suppressTarget = sp.targetShip;
+                break;
+              }
+            }
+            if (!suppressTarget && !u.droppedOrdnance) {
+              // Under complete air superiority, CAP fighters carrying light bombs can also dive-strafe enemy ships!
+              const enemies = allShips.filter((s) => s.config.fleet !== u.fleet && !s.isSinking());
+              if (enemies.length > 0) {
+                enemies.sort((a, b) => {
+                  const pa = a.config.category === 'CV' ? -900 : a.config.category === 'BB' ? -450 : 0;
+                  const pb = b.config.category === 'CV' ? -900 : b.config.category === 'BB' ? -450 : 0;
+                  return (u.position.distanceTo(a.position) + pa) - (u.position.distanceTo(b.position) + pb);
+                });
+                suppressTarget = enemies[0];
+              }
+            }
+          }
+
+          const enemyFleet: FleetSide = u.fleet === 'teamA' ? 'teamB' : 'teamA';
+          const enemyCombatFighters = activeFightersByFleet[enemyFleet].filter((ef) => ef.state !== 'rtb').length;
+          const friendlyStrikeApproachingTarget =
+            !!suppressTarget &&
+            activeStrikesByFleet[u.fleet].some(
+              (sp) =>
+                sp.targetShip === suppressTarget &&
+                sp.position.distanceTo(suppressTarget!.position) < 2350
+            );
+          const distToSuppress = suppressTarget ? u.position.distanceTo(suppressTarget.position) : Infinity;
+
+          const canFlakSuppress =
+            !!suppressTarget &&
+            u.strafePassesDone < 2 &&
+            hasAirSuperiorityAt(u.fleet, suppressTarget.position) &&
+            (u.state === 'flak_suppress' ||
+              (u.mission === 'escort' && distToSuppress < 1750) ||
+              friendlyStrikeApproachingTarget ||
+              (!u.droppedOrdnance && enemyCombatFighters === 0 && distToSuppress < 3200));
+
+          if (canFlakSuppress && suppressTarget) {
+            u.state = 'flak_suppress';
+            u.targetShip = suppressTarget;
+            const deckY = suppressTarget.config.freeboard + 6;
+            const leadPos = suppressTarget.position.clone().addScaledVector(suppressTarget.velocity, 0.75);
+            leadPos.y = deckY + 14;
+            const horizDist = Math.hypot(
+              suppressTarget.position.x - u.position.x,
+              suppressTarget.position.z - u.position.z
+            );
+            const dist3D = u.position.distanceTo(leadPos);
+
+            // High-speed oblique strafing dive onto enemy warship deck & AA gun tubs!
+            const desiredVel = leadPos.clone().sub(u.position).normalize().multiplyScalar(u.speed * 1.24);
+            u.velocity.lerp(desiredVel, Math.min(1, dt * 4.4));
+
+            // Forward 12.7mm / 20mm cannon strafing run suppressing deck AA crews!
+            const fwdDir = u.velocity.clone().normalize();
+            const dirToDeck = leadPos.clone().sub(u.position).normalize();
+            if (dist3D <= 700 && dist3D >= 120 && fwdDir.dot(dirToDeck) > 0.76 && u.gunCooldown <= 0) {
+              u.gunCooldown = 0.16;
+              this.effects.spawnAirTracer(u.position, dirToDeck, u.fleet);
+              if (Math.random() < 0.65) {
+                const sparkPt = suppressTarget.position.clone();
+                sparkPt.x += (Math.random() - 0.5) * suppressTarget.config.beam * 0.7;
+                sparkPt.y = suppressTarget.config.freeboard + 3 + Math.random() * 6;
+                sparkPt.z += (Math.random() - 0.5) * suppressTarget.config.length * 0.45;
+                this.effects.spawnHitExplosion(sparkPt, 'overpen', 25);
+              }
+              const strafePow = u.modelSpec?.strafeSuppressionPower ?? 1.0;
+              suppressTarget.applyAASuppression(
+                0.105 * strafePow,
+                battleTime,
+                `${u.modelName} 俯冲扫射`,
+                onLog,
+                true,
+                u.fleet
+              );
+            }
+
+            // Release smaller fighter-carried light bomb at bottom of strafing dive!
+            const lightBomb = u.modelSpec?.lightBomb;
+            if (!u.droppedOrdnance && lightBomb && (u.position.y <= deckY + 135 || horizDist <= 225)) {
+              u.droppedOrdnance = true;
+              if (u.ordnanceMesh) u.ordnanceMesh.visible = false;
+              const bombSpec: TurretSpec = {
+                id: `lbomb-${u.id}`,
+                label: lightBomb.label,
+                category: 'secondary',
+                caliberMm: 127,
+                barrels: 1,
+                shellType: 'HE',
+                position: [0, 0, 0],
+                restYaw: 0,
+                arcHalfWidth: Math.PI,
+                minRange: 0,
+                maxRange: 3000,
+                reloadTime: 10,
+                muzzleVelocity: 225,
+                dragCoeff: 0.00018,
+                damage: lightBomb.damage,
+                penetrationMm: lightBomb.penetrationMm,
+                fireChance: 0.42,
+                floodChance: 0.02,
+                dispersionRad: 0.05,
+                traverseSpeed: 1,
+                elevationSpeed: 1,
+                maxElevation: 1,
+                barrelLength: 1,
+                turretScale: 1,
+              };
+              const bombTarget = suppressTarget.position.clone().addScaledVector(suppressTarget.velocity, 0.72);
+              bombTarget.x += (Math.random() - 0.5) * 46;
+              bombTarget.z += (Math.random() - 0.5) * 46;
+              const bombVel = bombTarget.sub(u.position).normalize().multiplyScalar(225);
+              drops.push({
+                carrier: u.carrier,
+                fleet: u.fleet,
+                position: u.position.clone(),
+                velocity: bombVel,
+                spec: bombSpec,
+              });
+              if (u.slotIndex === 0) {
+                onLog({
+                  time: battleTime,
+                  fleet: u.fleet,
+                  severity: 'info',
+                  text: `💣 ${u.modelName} 制空编队俯冲扫射并向 ${suppressTarget.config.nameCn} 投掷 ${lightBomb.label} 压制防空！`,
+                });
+              }
+              u.strafePassesDone++;
+              u.velocity.y = 78;
+              u.state = u.strafePassesDone >= 2 ? 'rtb' : u.mission === 'escort' ? 'escort' : 'cap';
+              u.stateTimer = 0;
+            } else if (horizDist <= 155 || u.position.y <= deckY + 46) {
+              // Completed strafing-only pass -> pull up sharply!
+              u.strafePassesDone++;
+              u.velocity.y = 82;
+              u.state = u.strafePassesDone >= 2 ? 'rtb' : u.mission === 'escort' ? 'escort' : 'cap';
+              u.stateTimer = 0;
+            }
+          } else if (u.mission === 'escort' && escortCentroid && escortInfo) {
+            // 3c. High-cover Fighter Escort flying ahead & above friendly bomber/torpedo squadron!
+            u.state = 'escort';
+            const strikeFwd =
+              escortInfo.velSum.lengthSq() > 1
+                ? escortInfo.velSum.clone().setY(0).normalize()
+                : new THREE.Vector3(1, 0, 0);
+            const strikeRight = new THREE.Vector3(strikeFwd.z, 0, -strikeFwd.x);
+            const side = u.slotIndex % 2 === 0 ? 1 : -1;
+            const rank = Math.floor(u.slotIndex / 2);
+            const weave = Math.sin(battleTime * 0.95 + u.slotIndex * 1.4) * 55;
+            const escortPt = escortCentroid
+              .clone()
+              .addScaledVector(strikeFwd, 85 - rank * 48)
+              .addScaledVector(strikeRight, side * (88 + rank * 32) + weave);
+            escortPt.y = Math.max(cruiseAlt, escortCentroid.y + 72);
+            const desiredVel = escortPt.sub(u.position).normalize().multiplyScalar(u.speed * 0.96);
+            u.velocity.lerp(desiredVel, Math.min(1, dt * 3.0));
+          } else {
+            // 3d. Standard Combat Air Patrol (CAP) orbiting friendly carrier / island / fleet
+            if (u.mission === 'escort' && u.strafePassesDone > 0) {
+              u.state = 'rtb';
+              u.stateTimer = 0;
+            } else {
+              u.state = 'cap';
+              const patrolHost =
+                u.carrier && !u.carrier.isSinking()
+                  ? u.carrier.position
+                  : !u.carrier
+                  ? u.homePos
+                  : allShips.find((s) => s.config.fleet === u.fleet && !s.isSinking())?.position ?? new THREE.Vector3();
+              const ang = battleTime * 0.52 + u.slotIndex * 1.55;
+              const capPt = new THREE.Vector3(
+                patrolHost.x + Math.cos(ang) * 440,
+                cruiseAlt + (u.slotIndex % 2) * 24,
+                patrolHost.z + Math.sin(ang) * 440
+              );
+              const desiredVel = capPt.sub(u.position).normalize().multiplyScalar(u.speed * 0.86);
+              u.velocity.lerp(desiredVel, Math.min(1, dt * 2.4));
+            }
+          }
         }
 
-        // Return to carrier if low fuel/long patrol (> 80s)
-        if (u.age > 80) {
+        // Return to carrier/airfield when fuel runs low (escorts get extra fuel endurance for deep strike runs)
+        const maxFighterEndurance = u.mission === 'escort' ? 115 : 85;
+        if (u.age > maxFighterEndurance) {
           u.state = 'rtb';
           u.stateTimer = 0;
         }
@@ -1425,15 +1954,18 @@ export class AirWingManager {
         continue;
       }
 
-      // Engine damage reduces airspeed; asymmetric wing damage induces real roll bank!
+      // Engine damage reduces airspeed (twin-engine planes retain ~74% cruise thrust on one good engine!);
+      // asymmetric wing or single-engine-out thrust induces realistic roll bank!
       const engineThrustMult = 0.48 + 0.52 * u.damage.engine;
       u.position.addScaledVector(u.velocity, dt * engineThrustMult);
       u.position.y = Math.max(10, u.position.y);
       u.mesh.position.copy(u.position);
       u.mesh.lookAt(u.position.clone().add(u.velocity));
       const wingImbalance = (u.damage.rightWing - u.damage.leftWing) * 0.55;
+      const engineImbalance =
+        u.damage.engineCount === 2 ? (u.damage.rightEngine - u.damage.leftEngine) * 0.22 : 0;
       const tailWobble = (1 - u.damage.tail) * Math.sin(battleTime * 9 + u.id) * 0.25;
-      u.mesh.rotation.z += wingImbalance + tailWobble;
+      u.mesh.rotation.z += wingImbalance + engineImbalance + tailWobble;
     }
   }
 

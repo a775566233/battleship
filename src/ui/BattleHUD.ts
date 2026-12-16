@@ -881,6 +881,12 @@ export class BattleHUD {
     badges.push(`<span class="badge">${ship.getSpeedKnots().toFixed(1)} kt</span>`);
     if (stab.activeFireCount > 0) badges.push(`<span class="badge badge-fire">🔥 ×${stab.activeFireCount}</span>`);
     if (stab.floodedCompartmentCount > 0) badges.push(`<span class="badge badge-flood">🌊 ×${stab.floodedCompartmentCount}</span>`);
+    if (ship.aaSuppression >= 0.22) {
+      const supPct = Math.round(ship.aaSuppression * 100);
+      badges.push(
+        `<span class="badge badge-aa-sup" title="舰船露天防空炮组正遭敌机俯冲扫射/轻弹压制，防空射速与精度大幅下降">⚡ 防空压制 ${supPct}%</span>`
+      );
+    }
     if (ship.stats.boilerExplosions > 0) badges.push(`<span class="badge badge-warn">💥 锅炉炸</span>`);
     if (ship.damage.activeDCTeams > 0) badges.push(`<span class="badge badge-dcp">🛠 ×${ship.damage.activeDCTeams}</span>`);
 
@@ -1292,6 +1298,23 @@ export class BattleHUD {
                                 <strong>${m.nameCn}</strong>
                                 <span class="cat-pill">${m.nation}</span>
                                 <span class="cat-pill">${roleTagCn(m.role)}</span>
+                                ${
+                                  m.airframe.engineCount === 2
+                                    ? `<span class="cat-pill" style="background:rgba(56,189,248,0.24);color:#99e2ff">⚙ 双发双桨</span>`
+                                    : m.airframe.geometry === 'biplane'
+                                    ? `<span class="cat-pill" style="background:rgba(168,85,247,0.22);color:#e9d5ff">✈ 双翼机</span>`
+                                    : ''
+                                }
+                                <span class="cat-pill" style="background:rgba(255,255,255,0.08);color:#cbd5e1">🛡 结构${m.airframe.structuralToughness.toFixed(1)}×${m.airframe.fuelFireRiskMult <= 0.6 ? '·自封油箱' : m.airframe.fuelFireRiskMult >= 1.4 ? '·易燃' : ''}</span>
+                                ${
+                                  m.role === 'fighter' && m.lightBomb
+                                    ? `<span class="cat-pill" style="background:rgba(245,158,11,0.22);color:#fde68a">💣 ${m.lightBomb.label}</span>`
+                                    : m.defensiveGun
+                                    ? `<span class="cat-pill" style="background:rgba(34,197,94,0.20);color:#86efac">🔫 自卫:${m.defensiveGun.label}</span>`
+                                    : m.role !== 'fighter'
+                                    ? `<span class="cat-pill" style="background:rgba(148,163,184,0.18);color:#cbd5e1">无自卫机枪</span>`
+                                    : ''
+                                }
                                 <small class="af-model-desc">${m.summary}</small>
                               </div>
                               <div class="af-model-controls">
@@ -1381,7 +1404,7 @@ export class BattleHUD {
                     ${fightersList
                       .map(
                         (m) =>
-                          `<option value="${m.id}" ${effCfg.airWing!.fighterModelId === m.id ? 'selected' : ''}>[${m.nation}] ${m.nameCn}</option>`
+                          `<option value="${m.id}" ${effCfg.airWing!.fighterModelId === m.id ? 'selected' : ''}>[${m.nation}] ${m.nameCn}${m.lightBomb ? ` (${m.lightBomb.label})` : ''}</option>`
                       )
                       .join('')}
                   </select>
@@ -1397,7 +1420,7 @@ export class BattleHUD {
                     ${diveList
                       .map(
                         (m) =>
-                          `<option value="${m.id}" ${effCfg.airWing!.diveBomberModelId === m.id ? 'selected' : ''}>[${m.nation}] ${m.nameCn}</option>`
+                          `<option value="${m.id}" ${effCfg.airWing!.diveBomberModelId === m.id ? 'selected' : ''}>[${m.nation}] ${m.nameCn} (${m.airframe.engineCount === 2 ? '双发·' : ''}结构${m.airframe.structuralToughness.toFixed(1)}× · ${m.defensiveGun ? `自卫:${m.defensiveGun.label}` : '无自卫枪'})</option>`
                       )
                       .join('')}
                   </select>
@@ -1413,7 +1436,7 @@ export class BattleHUD {
                     ${torpList
                       .map(
                         (m) =>
-                          `<option value="${m.id}" ${effCfg.airWing!.torpBomberModelId === m.id ? 'selected' : ''}>[${m.nation}] ${m.nameCn}</option>`
+                          `<option value="${m.id}" ${effCfg.airWing!.torpBomberModelId === m.id ? 'selected' : ''}>[${m.nation}] ${m.nameCn} (${m.airframe.geometry === 'biplane' ? '双翼·' : ''}结构${m.airframe.structuralToughness.toFixed(1)}× · ${m.defensiveGun ? `自卫:${m.defensiveGun.label}` : '无自卫枪'})</option>`
                       )
                       .join('')}
                   </select>

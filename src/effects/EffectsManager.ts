@@ -606,10 +606,16 @@ export class EffectsManager {
   }
 
   /**
-   * Short bright aerial machine-gun / 20mm cannon tracer burst during fighter dogfights!
+   * Short bright aerial machine-gun / 20mm cannon tracer burst during fighter dogfights,
+   * bomber defensive gunner fire, and AA-suppression strafing runs!
    */
-  public spawnAirTracer(fromPos: THREE.Vector3, dir: THREE.Vector3, fleet: FleetSide): void {
-    const color = fleet === 'teamA' ? 0xff9248 : 0x7dd3fc;
+  public spawnAirTracer(
+    fromPos: THREE.Vector3,
+    dir: THREE.Vector3,
+    fleet: FleetSide,
+    customColorHex?: number
+  ): void {
+    const color = customColorHex ?? (fleet === 'teamA' ? 0xff9248 : 0x7dd3fc);
     this.addParticle({
       geo: this.sphereGeo,
       color,

@@ -728,15 +728,31 @@ class NavalBattleSimulation {
             activeStrike
           );
           if (wave) {
-            this.airWing.launchSquadron(
+            const strikeSquadId = this.airWing.launchSquadron(
               ship,
               target,
               target ? wave.role : 'dive_bomber',
               wave.count,
               this.battleTime,
               this.addLog,
-              target ? null : groundTarget?.position ?? null
+              target ? null : groundTarget?.position ?? null,
+              { mission: 'strike' }
             );
+            // Launch coordinated escort fighters with the strike package (protect bombers & suppress target AA!)
+            const curFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
+            const escortCnt = ship.tryLaunchEscortFighters(curFighters, 3);
+            if (escortCnt > 0 && strikeSquadId > 0) {
+              this.airWing.launchSquadron(
+                ship,
+                target,
+                'fighter',
+                escortCnt,
+                this.battleTime,
+                this.addLog,
+                target ? null : groundTarget?.position ?? null,
+                { mission: 'escort', escortSquadronId: strikeSquadId }
+              );
+            }
           }
         }
         const activeFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
@@ -854,7 +870,7 @@ class NavalBattleSimulation {
       this.airWing.fireLandAAShell(aa.fleet, aa.label, aa.origin, aa.targetPos, aa.targetVel);
     }
     for (const launch of amphibEvents.airLaunches) {
-      this.airWing.launchFromAirfield(
+      const launchedSquadId = this.airWing.launchFromAirfield(
         launch.fleet,
         launch.label,
         launch.position,
@@ -864,8 +880,24 @@ class NavalBattleSimulation {
         launch.target,
         this.battleTime,
         this.addLog,
-        launch.modelId
+        launch.modelId,
+        { mission: launch.role === 'fighter' ? 'cap' : 'strike' }
       );
+      if (launch.escortModelId && launch.escortCount && launch.escortCount > 0 && launchedSquadId > 0) {
+        this.airWing.launchFromAirfield(
+          launch.fleet,
+          launch.label,
+          launch.position,
+          launch.heading,
+          'fighter',
+          launch.escortCount,
+          launch.target,
+          this.battleTime,
+          this.addLog,
+          launch.escortModelId,
+          { mission: 'escort', escortSquadronId: launchedSquadId }
+        );
+      }
     }
 
     // Step 3D Carrier & Airfield Air Wings, AA Flak Interception, and Spawn Dropped Bombs/Torpedoes!

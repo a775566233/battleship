@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   BattleLogEntry,
+  FleetSide,
   HitOutcome,
   HitZone,
   ShipConfig,
@@ -84,6 +85,10 @@ export class Battleship {
   public fighterLaunchTimer = 0;
   public nextWaveRole: 'dive_bomber' | 'torp_bomber' = 'dive_bomber';
   public flightDeckBlocked = false;
+
+  // Anti-Aircraft Fire Suppression (0 = normal full AA efficiency, 1 = heavily suppressed by strafing / light bombs / deck fire!)
+  public aaSuppression = 0;
+  private aaSuppressedLogCooldown = 0;
 
   // Gunnery ranging bonus (0..0.30)
   private rangingBonus = 0;
@@ -422,6 +427,83 @@ export class Battleship {
   }
 
   /**
+   * Launches escort fighters directly alongside a carrier strike squadron.
+   * Allows higher airborne fighter cap (up to 10) so fleet CAP + strike escort coexist!
+   */
+  public tryLaunchEscortFighters(activeFighters: number, desiredCount = 3): number {
+    const aw = this.config.airWing;
+    if (!aw || this.statusState !== 'combat') return 0;
+    if (this.flightDeckBlocked || this.fighterReserve <= 0) return 0;
+    const maxTotalFighters = 10;
+    if (activeFighters >= maxTotalFighters) return 0;
+
+    const count = Math.min(desiredCount, this.fighterReserve, maxTotalFighters - activeFighters);
+    if (count <= 0) return 0;
+
+    this.fighterReserve -= count;
+    this.stats.planesLaunched += count;
+    return count;
+  }
+
+  /**
+   * Historical Anti-Aircraft (AA) Fire Suppression:
+   * - Fighter low-altitude strafing runs, light HE bombs, and bomb blasts force exposed AA crews to take cover,
+   *   disrupting fire-control tracking, jamming/damaging open light AA mounts, and slashing AA rate of fire & accuracy!
+   * - Strictly Zero-HP modular/physical: affects suppression state, open mount jamming/integrity, and exposed crew only.
+   */
+  public applyAASuppression(
+    amount: number,
+    battleTime: number,
+    sourceLabel: string,
+    onLog: (entry: BattleLogEntry) => void,
+    causeOpenMountDamage = false,
+    attackerFleet?: FleetSide
+  ): void {
+    if (this.isSinking()) return;
+    const prev = this.aaSuppression;
+    this.aaSuppression = Math.min(1, this.aaSuppression + amount);
+
+    if (causeOpenMountDamage) {
+      // Exposed light AA mounts (20mm/25mm/37mm/40mm) take the brunt of strafing & light bomb splinters!
+      const openMounts = this.model.turrets.filter(
+        (t) => !t.destroyed && t.spec.aaFuze && (t.spec.category === 'light' || t.spec.category === 'secondary')
+      );
+      if (openMounts.length > 0) {
+        const picked = openMounts[Math.floor(Math.random() * openMounts.length)];
+        const isLight = picked.spec.category === 'light';
+        if (Math.random() < (isLight ? 0.55 : 0.22)) {
+          picked.jammedTimer = Math.max(picked.jammedTimer, isLight ? 4.5 + Math.random() * 4.0 : 2.5 + Math.random() * 2.5);
+        }
+        if (Math.random() < (isLight ? 0.42 : 0.14)) {
+          picked.integrity = Math.max(0, picked.integrity - (isLight ? 0.22 : 0.08));
+          if (picked.integrity <= 0.05) {
+            picked.integrity = 0;
+            picked.destroyed = true;
+            this.stats.turretsDestroyed++;
+          }
+        }
+      }
+      // Minor exposed AA gunner casualties on superstructure deck
+      const superComp =
+        this.damage.compartmentMap.get(Math.random() < 0.5 ? 'super_fwd' : 'super_aft') ??
+        this.damage.compartments[0];
+      if (superComp) {
+        this.damage.inflictCrewCasualties(superComp, 0.0022 * Math.min(1.5, amount * 2.5));
+      }
+    }
+
+    if (this.aaSuppression >= 0.42 && (prev < 0.42 || this.aaSuppressedLogCooldown <= 0)) {
+      this.aaSuppressedLogCooldown = 16.0;
+      onLog({
+        time: battleTime,
+        fleet: attackerFleet ?? (this.config.fleet === 'teamA' ? 'teamB' : 'teamA'),
+        severity: 'hit',
+        text: `⚡ ${sourceLabel} 强力压制 ${this.config.nameCn} 甲板防空火力（防空压制 ${Math.round(this.aaSuppression * 100)}%）！`,
+      });
+    }
+  }
+
+  /**
    * Carrier Flight Deck Launch Controller:
    * - Halts launches if flight deck is burning severely or list angle exceeds 16°!
    * - Respects strict air wing strike range!
@@ -500,6 +582,19 @@ export class Battleship {
       }
       if (this.xrayEnabled) this.updateXRayVisuals();
       return events;
+    }
+
+    // Tick down AA suppression recovery (gun crews remount after strafing ends; deck fires keep a smoky floor!)
+    if (this.aaSuppressedLogCooldown > 0) {
+      this.aaSuppressedLogCooldown = Math.max(0, this.aaSuppressedLogCooldown - dt);
+    }
+    const superFwdFire = this.damage.compartmentMap.get('super_fwd')?.fireIntensity ?? 0;
+    const superAftFire = this.damage.compartmentMap.get('super_aft')?.fireIntensity ?? 0;
+    const smokeFloor = Math.min(0.28, Math.max(superFwdFire, superAftFire) * 0.35);
+    if (this.aaSuppression > smokeFloor) {
+      this.aaSuppression = Math.max(smokeFloor, this.aaSuppression - dt * 0.068);
+    } else if (smokeFloor > this.aaSuppression) {
+      this.aaSuppression = Math.min(smokeFloor, this.aaSuppression + dt * 0.08);
     }
 
     // 1. Physical Damage, Flooding, Boiler Explosions, Fire Spread, Dependencies & DC tick
@@ -1333,6 +1428,19 @@ export class Battleship {
           }
         }
       }
+    }
+
+    // Aerial bombs hitting deck/superstructure inflict blast shock suppression on exposed AA crews!
+    if (proj.spec.id.startsWith('lbomb-') || proj.spec.id.startsWith('bomb-')) {
+      const isLightBomb = proj.spec.id.startsWith('lbomb-');
+      this.applyAASuppression(
+        isLightBomb ? 0.32 : 0.22,
+        battleTime,
+        `${proj.spec.label} 爆轰`,
+        onLog,
+        true,
+        proj.ownerFleet
+      );
     }
 
     // Update attacker stats
