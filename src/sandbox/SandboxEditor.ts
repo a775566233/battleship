@@ -202,6 +202,33 @@ export class SandboxEditor {
     this.rebuildSpawnMarkers();
   }
 
+  public loadBaseMap(mapId: MapConfig['id']): void {
+    if (mapId === 'sandbox') {
+      this.map = this.loadSavedMap();
+    } else {
+      const base = JSON.parse(JSON.stringify(getMapConfig(mapId))) as MapConfig;
+      base.id = 'sandbox';
+      base.name = `沙盒·${base.name}`;
+      if (!base.fleetSpawns) {
+        base.fleetSpawns = {
+          teamA: { x: -1600, z: 0, heading: Math.PI * 0.5 },
+          teamB: { x: 1600, z: 0, heading: -Math.PI * 0.5 },
+        };
+      }
+      this.map = base;
+    }
+    this.saveMap();
+    this.rebuildSpawnMarkers();
+  }
+
+  public setMap(customMap: MapConfig): void {
+    const cloned = JSON.parse(JSON.stringify(customMap)) as MapConfig;
+    cloned.id = 'sandbox';
+    this.map = cloned;
+    this.saveMap();
+    this.rebuildSpawnMarkers();
+  }
+
   public setActive(on: boolean): void {
     this.active = on;
     this.overlayGroup.visible = on;

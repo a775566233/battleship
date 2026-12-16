@@ -97,6 +97,10 @@ export class Battleship {
   // Per-turret longitudinal aim offset along enemy hull axis so salvos naturally disperse bow-to-stern!
   private turretAimOffsetZ = new Map<string, number>();
 
+  // Manual RTS Command Orders (used in Sandbox RTS & PVP RTS modes!)
+  public rtsMoveTarget: THREE.Vector3 | null = null;
+  public rtsAttackTargetId: string | null = null;
+
   // Gunnery ranging bonus (0..0.30)
   private rangingBonus = 0;
 
@@ -851,7 +855,17 @@ export class Battleship {
       : coastalThreat?.islandCenter ?? null;
     const navTargetVel = enemy ? enemy.velocity : new THREE.Vector3();
 
-    if (this.statusState === 'combat' && navTargetPos) {
+    if (this.statusState === 'combat' && (navTargetPos || this.rtsMoveTarget)) {
+      // Clear arrived RTS waypoint automatically once within 95m
+      if (this.rtsMoveTarget) {
+        const wpDist = Math.hypot(
+          this.rtsMoveTarget.x - this.position.x,
+          this.rtsMoveTarget.z - this.position.z
+        );
+        if (wpDist < 95) {
+          this.rtsMoveTarget = null;
+        }
+      }
       const gunCap = this.getMainGunCapability();
       const shoreAssaultContext =
         !enemy && coastalThreat?.hasEnemyIsland
@@ -869,17 +883,19 @@ export class Battleship {
         this.position,
         this.velocity,
         this.heading,
-        navTargetPos,
+        navTargetPos ?? this.rtsMoveTarget ?? this.position,
         navTargetVel,
         buoyancyRatio,
         allShips,
         shoreAssaultContext ? undefined : fleetOrder,
         islands,
-        shoreAssaultContext
+        shoreAssaultContext,
+        this.rtsMoveTarget
       );
       this.targetRudder = helm.targetRudder;
       this.targetThrottle = helm.targetThrottle;
-      this.tacticalState = helm.tacticalState;
+      this.tacticalState =
+        this.rtsAttackTargetId && !this.rtsMoveTarget ? 'RTS 集火目标' : helm.tacticalState;
     } else {
       // Mission-killed ship loses helm control and drifts to a gradual halt via water drag
       this.targetRudder = 0;

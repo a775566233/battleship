@@ -79,7 +79,8 @@ export class ShipNavigationAI {
       coastalThreat: CoastalThreatInfo;
       mainGunMaxRange: number;
       mainGunCaliberMm: number;
-    }
+    },
+    manualWaypoint?: THREE.Vector3 | null
   ): HelmCommand {
     this.phaseTimer += dt;
     this.weavePhase += dt * (this.category === 'DD' || this.category === 'TB' ? 0.25 : 0.14);
@@ -97,8 +98,15 @@ export class ShipNavigationAI {
     const maxCombatDist = this.aiConfig.maxCombatDistance;
     const arenaRadius = this.aiConfig.arenaRadius;
 
-    // 1. Base tactical heading: Threat-Aware Naval Gunfire Support (when no enemy warships) OR Naval Fleet Battle
-    if (shoreAssaultContext && shoreAssaultContext.coastalThreat.hasEnemyIsland && shoreAssaultContext.coastalThreat.islandCenter) {
+    // 1. Base tactical heading: RTS Manual Waypoint (highest priority!) OR Threat-Aware Shore Support OR Naval Fleet Battle
+    if (manualWaypoint) {
+      const dx = manualWaypoint.x - selfPos.x;
+      const dz = manualWaypoint.z - selfPos.z;
+      const wpDist = Math.hypot(dx, dz);
+      desiredHeading = Math.atan2(dx, dz);
+      targetThrottle = wpDist > 260 ? 1.0 : wpDist > 120 ? 0.65 : 0.25;
+      tacticalState = 'RTS 航路机动';
+    } else if (shoreAssaultContext && shoreAssaultContext.coastalThreat.hasEnemyIsland && shoreAssaultContext.coastalThreat.islandCenter) {
       const ct = shoreAssaultContext.coastalThreat;
       const gunRange = Math.max(600, shoreAssaultContext.mainGunMaxRange);
       const caliberMm = shoreAssaultContext.mainGunCaliberMm;

@@ -10,17 +10,29 @@ import { FleetCommander } from './simulation/FleetCommander';
 import { AirWingManager } from './simulation/AirWing';
 import { AmphibiousManager } from './simulation/AmphibiousSystem';
 import { SandboxEditor } from './sandbox/SandboxEditor';
+import { RTSController } from './simulation/RTSController';
+import { ServerClient, RoomWSConnection } from './services/ServerClient';
+import { buildDefaultDeployments } from './services/StorageManager';
 import { Projectile, setBallisticGravity, stepProjectile } from './simulation/Ballistics';
 import { EffectsManager } from './effects/EffectsManager';
 import { BattleHUD } from './ui/BattleHUD';
+import { OnlinePanels } from './ui/OnlinePanels';
 import {
   AirfieldOverrideMap,
   BattleLogEntry,
   CameraMode,
   FleetRosterConfig,
   FleetSide,
+  GameMode,
   MapId,
+  PVPSubMode,
+  PVPRoomState,
+  PVPRoomSummary,
+  RTSOrder,
+  SavedConfigPayload,
   SelectableUnitInfo,
+  ShipClassId,
+  ShipDeploymentPose,
   ShipOverrideMap,
 } from './types';
 
@@ -35,7 +47,22 @@ class NavalBattleSimulation {
   private airWing: AirWingManager;
   private amphibious: AmphibiousManager;
   private sandbox: SandboxEditor;
+  private rts: RTSController;
+  private serverClient: ServerClient;
+  private onlinePanels: OnlinePanels;
   private hud: BattleHUD;
+
+  // Game Mode, RTS, Deployment & Online PVP state
+  private currentGameMode: GameMode = 'demo';
+  private pvpSubMode: PVPSubMode = 'vs_ai';
+  private pvpMyFleet: FleetSide = 'teamA';
+  private customDeployments: { teamA: ShipDeploymentPose[]; teamB: ShipDeploymentPose[] } | null = null;
+  private activeOnlineRoomId: string | null = null;
+  private onlineWS: RoomWSConnection | null = null;
+  private onlineRoomState: PVPRoomState | null = null;
+  private onlineChatLines: Array<{ fleet: FleetSide; sender: string; text: string }> = [];
+  private pvpSnapshotAccum = 0;
+  private rtsBarDirty = true;
 
   private battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG;
   private defaultLoadedConfig: BattleConfig = DEFAULT_BATTLE_CONFIG;
@@ -130,6 +157,8 @@ class NavalBattleSimulation {
     this.airWing = new AirWingManager(this.scene, this.effects);
     this.amphibious = new AmphibiousManager(this.scene, this.terrain, this.effects);
     this.sandbox = new SandboxEditor(this.scene, this.terrain);
+    this.rts = new RTSController(this.scene);
+    this.serverClient = new ServerClient();
 
     this.hud = new BattleHUD(hudRoot, {
       onCameraModeChange: (mode) => {
@@ -140,6 +169,14 @@ class NavalBattleSimulation {
         }
       },
       onSelectFollowShip: (shipId) => {
+        if (this.isRTSEnabled()) {
+          const sh = this.shipById.get(shipId);
+          const allowed = this.getRTSAllowedFleet();
+          if (sh && !sh.isSinking() && (allowed === 'both' || sh.config.fleet === allowed)) {
+            this.rts.selectShip(shipId, false);
+            this.rtsBarDirty = true;
+          }
+        }
         this.focusedShipId = shipId;
         this.focusedUnitId = shipId;
         this.cameraMode = 'follow';
@@ -158,7 +195,29 @@ class NavalBattleSimulation {
         this.hud.setFocusedUnitBanner(null);
       },
       onOpenSandboxEditor: () => {
+        this.setGameMode('sandbox');
         this.enterSandboxMode();
+      },
+      onOpenModeHub: () => {
+        this.inSetupScreen = true;
+        this.paused = true;
+        this.hud.setPaused(true);
+        this.hud.hideModal();
+        this.onlinePanels.openModeHubModal(this.currentGameMode);
+      },
+      onOpenSavesModal: () => {
+        this.inSetupScreen = true;
+        this.paused = true;
+        this.hud.setPaused(true);
+        this.hud.hideModal();
+        this.onlinePanels.openSavesModal('local');
+      },
+      onOpenAccountModal: () => {
+        this.inSetupScreen = true;
+        this.paused = true;
+        this.hud.setPaused(true);
+        this.hud.hideModal();
+        this.onlinePanels.openAccountModal();
       },
       onSandboxBrushChanged: () => {
         // Live cursor adapts on next pointer move
@@ -264,6 +323,10 @@ class NavalBattleSimulation {
         this.currentMapId = mapId;
         this.currentShipOverrides = shipOverrides ? { ...shipOverrides } : {};
         this.currentAirfieldOverrides = airfieldOverrides ? { ...airfieldOverrides } : {};
+        this.customDeployments = null;
+        if (mapId !== 'sandbox' && this.currentGameMode === 'pvp') {
+          this.setGameMode('demo');
+        }
         if (startDistanceRange) {
           const minD = Math.max(800, Math.min(8000, Math.round(startDistanceRange.min)));
           const maxD = Math.max(minD, Math.min(8000, Math.round(startDistanceRange.max)));
@@ -298,16 +361,77 @@ class NavalBattleSimulation {
       },
     });
 
+    this.onlinePanels = new OnlinePanels(hudRoot, this.serverClient, {
+      getCurrentPayload: () => this.buildCurrentSavePayload(),
+      getCurrentMode: () => this.currentGameMode,
+      applyLoadedPayload: (payload, sourceLabel) => this.applySavedPayload(payload, sourceLabel),
+      onAuthChanged: () => this.syncAccountBadge(),
+      onSelectMode: (mode) => this.setGameMode(mode),
+      onStartDemoSetup: (mapId) => {
+        this.setGameMode('demo');
+        this.customDeployments = null;
+        if (mapId) this.currentMapId = mapId;
+        this.openFleetSetupModal();
+      },
+      onOpenSandboxTerrain: (baseMapId) => {
+        this.setGameMode('sandbox');
+        this.sandbox.loadBaseMap(baseMapId);
+        this.enterSandboxMode();
+      },
+      onOpenSandboxUnitDeploy: (baseMapId) => {
+        this.setGameMode('sandbox');
+        if (baseMapId === 'sandbox') {
+          this.currentMapId = 'sandbox';
+        } else {
+          this.currentMapId = baseMapId;
+        }
+        this.enterDeploymentPhase(false, 'teamA', this.currentRoster);
+      },
+      onStartVsAIDeploy: (mapId, roster) => {
+        this.setGameMode('pvp');
+        this.pvpSubMode = 'vs_ai';
+        this.pvpMyFleet = 'teamA';
+        this.currentMapId = mapId;
+        this.currentRoster = roster;
+        this.enterDeploymentPhase(true, 'teamA', roster);
+      },
+      onJoinOnlineRoom: (roomSummary, myFleet) => {
+        this.enterOnlineRoom(roomSummary, myFleet);
+      },
+    });
+
+    // Restore server login session if token exists (silently falls back to Guest mode if offline!)
+    this.serverClient.tryRestoreSession().then(() => this.syncAccountBadge());
+
     window.addEventListener('resize', () => this.onResize());
+    this.renderer.domElement.addEventListener('contextmenu', (e) => {
+      if (this.isRTSEnabled() || this.rts.deploymentActive) {
+        e.preventDefault();
+      }
+    });
     this.renderer.domElement.addEventListener('pointerdown', (e) => {
       this.pointerDownClient = { x: e.clientX, y: e.clientY, button: e.button };
     });
     this.renderer.domElement.addEventListener('pointerup', (e) => {
-      if (this.pointerDownClient.button !== 0 || e.button !== 0) return;
       const moveDist = Math.hypot(e.clientX - this.pointerDownClient.x, e.clientY - this.pointerDownClient.y);
       if (moveDist > 6) return; // User was orbiting/dragging camera, not clicking!
 
-      if (this.sandbox.active) {
+      // 1. Deployment Phase: Left-click ocean to place selected ship inside allowed zone!
+      if (this.rts.deploymentActive && e.button === 0 && this.pointerDownClient.button === 0) {
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+        if (hit) {
+          const res = this.rts.tryPlaceSelectedShip(hit.x, hit.z, !this.rts.restrictToFaction);
+          if (!res.ok && res.error) {
+            this.onlinePanels.showToast(res.error, true);
+          } else {
+            this.refreshDeploymentPanel();
+          }
+        }
+        return;
+      }
+
+      // 2. Sandbox Terrain Sculpting
+      if (this.sandbox.active && e.button === 0 && this.pointerDownClient.button === 0) {
         const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
         if (hit) {
           const msg = this.sandbox.applyClick(hit);
@@ -316,7 +440,27 @@ class NavalBattleSimulation {
         return;
       }
 
-      if (!this.inSetupScreen) {
+      // 3. RTS Mode Right-Click Command (Move to sea point OR Focus-fire / Air-strike enemy ship!)
+      if (!this.inSetupScreen && this.isRTSEnabled() && e.button === 2 && this.pointerDownClient.button === 2) {
+        if (this.rts.selectedShipIds.size > 0) {
+          this.handleRTSRightClick(e.clientX, e.clientY);
+        }
+        return;
+      }
+
+      // 4. Normal Left-Click: RTS selection (when RTS enabled) + Unit Focus Follow
+      if (e.button === 0 && this.pointerDownClient.button === 0 && !this.inSetupScreen) {
+        if (this.isRTSEnabled()) {
+          const clickedShip = this.pickShipAtScreen(e.clientX, e.clientY);
+          const allowed = this.getRTSAllowedFleet();
+          if (clickedShip && (allowed === 'both' || clickedShip.config.fleet === allowed)) {
+            this.rts.selectShip(clickedShip.config.id, e.shiftKey);
+            this.rtsBarDirty = true;
+            this.focusedShipId = clickedShip.config.id;
+            this.focusedUnitId = clickedShip.config.id;
+            return;
+          }
+        }
         this.pick3DUnitAtScreen(e.clientX, e.clientY);
       }
     });
@@ -336,6 +480,22 @@ class NavalBattleSimulation {
       this.hud.hideRangeTooltip();
     });
     window.addEventListener('keydown', (e) => {
+      if (
+        document.activeElement &&
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+      ) {
+        return;
+      }
+      if (this.rts.deploymentActive) {
+        if (e.key === 'q' || e.key === 'Q') {
+          this.rts.rotateSelectedShip(-Math.PI / 12, !this.rts.restrictToFaction);
+          this.refreshDeploymentPanel();
+        } else if (e.key === 'e' || e.key === 'E') {
+          this.rts.rotateSelectedShip(Math.PI / 12, !this.rts.restrictToFaction);
+          this.refreshDeploymentPanel();
+        }
+        return;
+      }
       if (this.inSetupScreen) return;
       if (e.key === 'r' || e.key === 'R') {
         this.startNewBattle();
@@ -343,6 +503,14 @@ class NavalBattleSimulation {
         this.toggleXRay();
       } else if (e.key === 'h' || e.key === 'H') {
         this.hud.toggleUIHidden();
+      } else if ((e.key === 'a' || e.key === 'A') && this.isRTSEnabled()) {
+        this.rts.selectAllFleet(this.allShips, this.getRTSAllowedFleet());
+        this.rtsBarDirty = true;
+      } else if ((e.key === 's' || e.key === 'S') && this.isRTSEnabled()) {
+        this.issueRTSOrder({ kind: 'stop' });
+      } else if (e.key === 'Escape' && this.isRTSEnabled()) {
+        this.rts.clearSelection();
+        this.rtsBarDirty = true;
       } else if (e.key === ' ') {
         e.preventDefault();
         this.paused = !this.paused;
@@ -406,10 +574,14 @@ class NavalBattleSimulation {
     this.hud.hideModal();
 
     const mapCfg = this.currentMapId === 'sandbox' ? this.sandbox.map : getMapConfig(this.currentMapId);
+    const activePVPLimits =
+      this.currentGameMode === 'pvp'
+        ? this.onlineRoomState?.limits ?? this.serverClient.getCachedLimits()
+        : null;
     this.sandbox.setActive(false);
     this.hud.hideSandboxPanel();
     this.terrain.loadMap(mapCfg);
-    this.amphibious.loadMap(mapCfg, this.battleConfig, this.currentAirfieldOverrides);
+    this.amphibious.loadMap(mapCfg, this.battleConfig, this.currentAirfieldOverrides, activePVPLimits);
 
     this.battleTime = 0;
     this.continueUntilSunkMode = false;
@@ -538,6 +710,26 @@ class NavalBattleSimulation {
         const ovKey = `${fleet}:${rosterIdx}:${cid}`;
         const override = this.currentShipOverrides[ovKey];
         const cfg = createShipConfig(cid, fleet, idx, runtimeBattleCfg, override);
+        // Enforce PVP room aircraft hangar ceiling if active (0 = aviation disabled!)
+        if (cfg.airWing && activePVPLimits) {
+          const airAllowed =
+            !activePVPLimits.allowedUnitTypes || activePVPLimits.allowedUnitTypes.includes('aircraft');
+          const airCap = airAllowed ? activePVPLimits.maxPerUnitType?.['aircraft'] ?? Infinity : 0;
+          if (Number.isFinite(airCap)) {
+            const totalCur =
+              cfg.airWing.fighterReserve +
+              (cfg.airWing.diveBomberReserve ?? 0) +
+              (cfg.airWing.torpBomberReserve ?? 0);
+            if (totalCur > airCap) {
+              const ratio = totalCur > 0 ? airCap / totalCur : 0;
+              cfg.airWing.fighterReserve = Math.floor(cfg.airWing.fighterReserve * ratio);
+              cfg.airWing.diveBomberReserve = Math.floor((cfg.airWing.diveBomberReserve ?? 0) * ratio);
+              cfg.airWing.torpBomberReserve = Math.floor((cfg.airWing.torpBomberReserve ?? 0) * ratio);
+              cfg.airWing.totalAircraft =
+                (cfg.airWing.diveBomberReserve ?? 0) + (cfg.airWing.torpBomberReserve ?? 0);
+            }
+          }
+        }
         const ship = new Battleship(cfg, runtimeBattleCfg);
         const isEscort = cfg.category === 'DD' || cfg.category === 'TB';
         const isCarrier = cfg.category === 'CV';
@@ -575,8 +767,15 @@ class NavalBattleSimulation {
           escortIdx++;
         }
 
-        const [safeX, safeZ] = pushOutOfIslands(x, z);
-        ship.setInitialTransform(safeX, safeZ, lineHeading);
+        const customList = this.customDeployments?.[fleet];
+        const customPose = customList?.find((p) => p.rosterIdx === rosterIdx && p.classId === cid) ?? customList?.[idx];
+        if (customPose) {
+          const [safeX, safeZ] = pushOutOfIslands(customPose.x, customPose.z);
+          ship.setInitialTransform(safeX, safeZ, customPose.heading);
+        } else {
+          const [safeX, safeZ] = pushOutOfIslands(x, z);
+          ship.setInitialTransform(safeX, safeZ, lineHeading);
+        }
         ship.setRangeRingsVisible(this.showRangeRings);
         ship.setXRayMode(this.xrayMode);
         this.scene.add(ship.model.root);
@@ -633,6 +832,12 @@ class NavalBattleSimulation {
 
   private pickTargetFor(ship: Battleship): Battleship | null {
     const enemies = ship.config.fleet === 'teamA' ? this.teamB : this.teamA;
+    // Honor player's manual RTS focus-fire / carrier strike target first if still afloat!
+    if (ship.rtsAttackTargetId) {
+      const manualTarget = enemies.find((e) => e.config.id === ship.rtsAttackTargetId && !e.isSinking());
+      if (manualTarget) return manualTarget;
+      ship.rtsAttackTargetId = null;
+    }
     // Mission-killed ships NEVER lose aggro! Only a minor 180m tie-breaker favors active threats at equal range.
     // Carriers historically prioritize enemy Carriers (CV) and capital ships (BB/BC) over screening destroyers!
     const isCarrier = ship.config.category === 'CV';
@@ -1240,11 +1445,40 @@ class NavalBattleSimulation {
 
     this.updateCamera(realDt);
     this.updateRangeRingHover();
+    this.rts.updateRTSVisuals(this.allShips, this.battleTime, this.isRTSEnabled() && !this.inSetupScreen);
+
+    // Online PVP Host periodically sends lightweight position/heading sync snapshot to Guest
+    if (
+      !this.paused &&
+      this.currentGameMode === 'pvp' &&
+      this.pvpSubMode === 'vs_player' &&
+      this.pvpMyFleet === 'teamA' &&
+      this.onlineWS
+    ) {
+      this.pvpSnapshotAccum += realDt;
+      if (this.pvpSnapshotAccum >= 0.35) {
+        this.pvpSnapshotAccum = 0;
+        this.onlineWS.sendStateSnapshot({
+          battleTime: this.battleTime,
+          ships: this.allShips.map((s) => ({
+            id: s.config.id,
+            x: Math.round(s.position.x * 10) / 10,
+            z: Math.round(s.position.z * 10) / 10,
+            h: Math.round(s.heading * 1000) / 1000,
+          })),
+        });
+      }
+    }
+
     this.renderer.render(this.scene, this.camera);
 
     this.hudUpdateAccum += realDt;
     if (this.hudUpdateAccum >= 0.12) {
       this.hudUpdateAccum = 0;
+      if (this.rtsBarDirty || this.isRTSEnabled()) {
+        this.rtsBarDirty = false;
+        this.refreshRTSBar();
+      }
       this.hud.update(
         this.teamA,
         this.teamB,
@@ -1417,6 +1651,405 @@ class NavalBattleSimulation {
     } else {
       this.hud.hideRangeTooltip();
     }
+  }
+
+  private setGameMode(mode: GameMode): void {
+    this.currentGameMode = mode;
+    this.hud.setModeHubLabel(mode);
+    if (mode !== 'pvp' && this.onlineWS) {
+      this.leaveOnlineRoom();
+    }
+    this.rts.clearSelection();
+    this.rtsBarDirty = true;
+    this.refreshRTSBar();
+  }
+
+  private syncAccountBadge(): void {
+    const u = this.serverClient.getUser();
+    if (u) {
+      this.hud.setAccountStatus(`👤 ${u.username} (${u.usedSlots}/${u.effectiveMaxSlots})`, true);
+    } else {
+      this.hud.setAccountStatus('👤 游客模式', false);
+    }
+  }
+
+  private isRTSEnabled(): boolean {
+    return (this.currentGameMode === 'sandbox' || this.currentGameMode === 'pvp') && !this.rts.deploymentActive && !this.sandbox.active;
+  }
+
+  private getRTSAllowedFleet(): FleetSide | 'both' {
+    if (this.currentGameMode === 'sandbox') return 'both';
+    if (this.currentGameMode === 'pvp') return this.pvpMyFleet;
+    return 'teamA';
+  }
+
+  private pickShipAtScreen(clientX: number, clientY: number): Battleship | null {
+    let best: Battleship | null = null;
+    let bestPx = 46;
+    const proj = new THREE.Vector3();
+    for (const s of this.allShips) {
+      if (s.isSinking()) continue;
+      proj.copy(s.position).project(this.camera);
+      if (proj.z < -1 || proj.z > 1) continue;
+      const sx = (proj.x * 0.5 + 0.5) * window.innerWidth;
+      const sy = (-proj.y * 0.5 + 0.5) * window.innerHeight;
+      const px = Math.hypot(sx - clientX, sy - clientY);
+      if (px < bestPx) {
+        bestPx = px;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  private handleRTSRightClick(clientX: number, clientY: number): void {
+    const clickedShip = this.pickShipAtScreen(clientX, clientY);
+    const allowed = this.getRTSAllowedFleet();
+
+    // Right-clicking an enemy ship orders focus fire / carrier strike on that target!
+    if (clickedShip) {
+      const selShips = Array.from(this.rts.selectedShipIds)
+        .map((id) => this.shipById.get(id))
+        .filter((s): s is Battleship => !!s && !s.isSinking());
+      const anyEnemy = selShips.some((s) => s.config.fleet !== clickedShip.config.fleet);
+      if (anyEnemy) {
+        this.issueRTSOrder({ kind: 'attack_ship', targetShipId: clickedShip.config.id });
+        this.addLog({
+          time: this.battleTime,
+          fleet: allowed === 'both' ? undefined : allowed,
+          severity: 'info',
+          text: `🎯 [RTS指令] 已命令 ${selShips.length} 艘战舰/航母集中火力打击 ${clickedShip.config.nameCn}！`,
+        });
+        return;
+      }
+    }
+
+    // Otherwise right-clicking the sea sets a tactical waypoint!
+    const hit = this.raycastSeaOrTerrain(clientX, clientY);
+    if (hit) {
+      this.issueRTSOrder({ kind: 'move', targetPos: { x: Math.round(hit.x), z: Math.round(hit.z) } });
+      this.addLog({
+        time: this.battleTime,
+        fleet: allowed === 'both' ? undefined : allowed,
+        severity: 'info',
+        text: `🧭 [RTS指令] 已命令 ${this.rts.selectedShipIds.size} 艘战舰驶向坐标 (${Math.round(hit.x)}, ${Math.round(hit.z)})！`,
+      });
+    }
+  }
+
+  private issueRTSOrder(order: RTSOrder): void {
+    const shipIds = Array.from(this.rts.selectedShipIds);
+    if (shipIds.length === 0) return;
+    const allowed = this.getRTSAllowedFleet();
+    this.rts.applyOrderToShips(shipIds, order, this.allShips, allowed);
+    if (this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_player' && this.onlineWS) {
+      this.onlineWS.sendRTSCommand({ shipIds, order });
+    }
+    this.rtsBarDirty = true;
+  }
+
+  private refreshRTSBar(): void {
+    const visible = this.isRTSEnabled() && !this.inSetupScreen;
+    const selNames = Array.from(this.rts.selectedShipIds)
+      .map((id) => this.shipById.get(id)?.config.nameCn)
+      .filter((x): x is string => !!x);
+    const modeLabel =
+      this.currentGameMode === 'sandbox'
+        ? '🛠 沙盒模式 · 双阵营 RTS 指挥'
+        : this.pvpSubMode === 'vs_player'
+        ? `🌐 联机 PVP · ${this.pvpMyFleet === 'teamA' ? '红方' : '蓝方'} RTS 指挥`
+        : '⚔ 人机对战 · 红方 RTS 指挥';
+
+    this.onlinePanels.updateRTSBar({
+      visible,
+      modeLabel,
+      selectedCount: selNames.length,
+      selectedNames: selNames,
+      onSelectAll: () => {
+        this.rts.selectAllFleet(this.allShips, this.getRTSAllowedFleet());
+        this.rtsBarDirty = true;
+      },
+      onResumeAI: () => {
+        this.issueRTSOrder({ kind: 'stop' });
+        this.onlinePanels.showToast('已清除手动航路与集火目标，恢复 AI 自动作战');
+      },
+      onClearSelect: () => {
+        this.rts.clearSelection();
+        this.rtsBarDirty = true;
+      },
+    });
+  }
+
+  // ===== Pre-Battle Zone-Restricted Free Deployment (Sandbox & PVP) =====
+  private enterDeploymentPhase(
+    restrictToFaction: boolean,
+    myFleet: FleetSide,
+    roster: FleetRosterConfig,
+    existingTeamA?: ShipDeploymentPose[],
+    existingTeamB?: ShipDeploymentPose[]
+  ): void {
+    this.hud.hideModal();
+    this.onlinePanels.closeModal();
+    this.inSetupScreen = true;
+    this.paused = true;
+    this.hud.setPaused(true);
+
+    // Clear active ships so deployment ghosts are crisp and unambiguous
+    for (const s of this.allShips) this.scene.remove(s.model.root);
+    for (const p of this.projectiles) this.scene.remove(p.mesh);
+    this.teamA = [];
+    this.teamB = [];
+    this.allShips = [];
+    this.shipById.clear();
+    this.projectiles.length = 0;
+    this.effects.clear();
+    this.airWing.clear();
+
+    const mapCfg = this.currentMapId === 'sandbox' ? this.sandbox.map : getMapConfig(this.currentMapId);
+    this.terrain.loadMap(mapCfg);
+    this.amphibious.loadMap(mapCfg, this.battleConfig, this.currentAirfieldOverrides);
+
+    const depA =
+      existingTeamA && existingTeamA.length === roster.teamA.length
+        ? existingTeamA
+        : buildDefaultDeployments('teamA', roster.teamA);
+    const depB =
+      existingTeamB && existingTeamB.length === roster.teamB.length
+        ? existingTeamB
+        : buildDefaultDeployments('teamB', roster.teamB);
+
+    this.rts.enterDeployment(myFleet, restrictToFaction, depA, depB, !restrictToFaction);
+    this.cameraMode = 'free';
+    this.hud.setActiveCamera('free');
+    this.controls.target.set(restrictToFaction ? (myFleet === 'teamA' ? -1200 : 1200) : 0, 0, 0);
+    this.camera.position.set(restrictToFaction ? (myFleet === 'teamA' ? -1600 : 1600) : 0, 2900, 2600);
+    this.controls.update();
+    this.refreshDeploymentPanel();
+  }
+
+  private refreshDeploymentPanel(): void {
+    if (!this.rts.deploymentActive) return;
+    const isOnlinePVP = this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_player' && !!this.onlineWS;
+    const myOnlinePlayer =
+      this.pvpMyFleet === 'teamA' ? this.onlineRoomState?.teamA : this.onlineRoomState?.teamB;
+    const waitingOpponent = isOnlinePVP && !!myOnlinePlayer?.deployReady;
+
+    this.onlinePanels.showDeploymentPanel({
+      title: this.rts.restrictToFaction
+        ? `🚩 阵营自由部署（${this.rts.deployFleet === 'teamA' ? '红方·西侧区' : '蓝方·东侧区'}）`
+        : '🛠 沙盒单位初始点自由摆放',
+      subtitle: this.rts.restrictToFaction
+        ? '选中左侧战舰后，左键点击己方亮色海域放置（严禁部署至中立带或敌方出生区），Q/E 调整朝向'
+        : '选中红方或蓝方战舰后，左键点击海面任意位置摆放初始点，Q/E 调整航向',
+      myFleet: this.rts.deployFleet,
+      restrictToFaction: this.rts.restrictToFaction,
+      teamA: this.rts.deployments.teamA,
+      teamB: this.rts.deployments.teamB,
+      selected: this.rts.selectedDeploySlot,
+      waitingOpponent,
+      onSelect: (fl, idx) => {
+        this.rts.setSelectedDeploySlot(fl, idx, !this.rts.restrictToFaction);
+        this.refreshDeploymentPanel();
+      },
+      onRotate: (delta) => {
+        this.rts.rotateSelectedShip(delta, !this.rts.restrictToFaction);
+        this.refreshDeploymentPanel();
+      },
+      onAutoArrange: () => {
+        const fl = this.rts.deployFleet;
+        if (this.rts.restrictToFaction) {
+          this.rts.deployments[fl] = buildDefaultDeployments(fl, this.currentRoster[fl]);
+        } else {
+          this.rts.deployments.teamA = buildDefaultDeployments('teamA', this.currentRoster.teamA);
+          this.rts.deployments.teamB = buildDefaultDeployments('teamB', this.currentRoster.teamB);
+        }
+        this.rts.rebuildDeployMarkers(!this.rts.restrictToFaction);
+        this.refreshDeploymentPanel();
+      },
+      onConfirm: () => {
+        if (isOnlinePVP && this.onlineWS) {
+          const myList = this.rts.deployments[this.pvpMyFleet];
+          this.onlineWS.sendDeployment(myList, true);
+          this.onlinePanels.showToast('已提交部署坐标并锁定，等待对手确认...');
+          return;
+        }
+        this.customDeployments = {
+          teamA: this.rts.deployments.teamA.map((d) => ({ ...d })),
+          teamB: this.rts.deployments.teamB.map((d) => ({ ...d })),
+        };
+        this.rts.exitDeployment();
+        this.onlinePanels.hideDeploymentPanel();
+        this.inSetupScreen = false;
+        this.startNewBattle(false).then(() => {
+          this.rts.selectAllFleet(this.allShips, this.getRTSAllowedFleet());
+          this.rtsBarDirty = true;
+          this.refreshRTSBar();
+        });
+      },
+      onCancel: () => {
+        this.rts.exitDeployment();
+        this.onlinePanels.hideDeploymentPanel();
+        if (isOnlinePVP) {
+          this.leaveOnlineRoom();
+        }
+        this.inSetupScreen = false;
+        this.startNewBattle(false);
+      },
+    });
+  }
+
+  // ===== Online PVP Room WebSocket Flow =====
+  private enterOnlineRoom(roomSummary: PVPRoomSummary, myFleet: FleetSide): void {
+    this.leaveOnlineRoom();
+    this.setGameMode('pvp');
+    this.pvpSubMode = 'vs_player';
+    this.pvpMyFleet = myFleet;
+    this.activeOnlineRoomId = roomSummary.id;
+    this.currentMapId = roomSummary.mapId;
+    this.onlineChatLines = [];
+
+    this.onlineWS = this.serverClient.connectRoomWS(roomSummary.id, {
+      onRoomState: (state) => {
+        this.onlineRoomState = state;
+        this.currentMapId = state.mapId;
+        if (state.status === 'waiting') {
+          this.onlinePanels.renderOnlineRoomLobby(state, myFleet, this.onlineChatLines, {
+            onUpdateRoster: (r: ShipClassId[]) => this.onlineWS?.sendRoster(r),
+            onToggleReady: (ready: boolean) => this.onlineWS?.sendReady(ready),
+            onSendChat: (text: string) => this.onlineWS?.sendChat(text),
+            onLeave: () => this.leaveOnlineRoom(),
+          });
+        } else if (state.status === 'deploying') {
+          this.currentRoster = {
+            teamA: state.teamA?.roster ?? [],
+            teamB: state.teamB?.roster ?? [],
+          };
+          if (!this.rts.deploymentActive) {
+            this.enterDeploymentPhase(true, myFleet, this.currentRoster);
+          } else {
+            this.refreshDeploymentPanel();
+          }
+        }
+      },
+      onBattleStart: (msg) => {
+        this.currentMapId = msg.mapId;
+        this.currentRoster = { teamA: msg.teamARoster, teamB: msg.teamBRoster };
+        this.customDeployments = {
+          teamA: msg.teamADeployments,
+          teamB: msg.teamBDeployments,
+        };
+        this.rts.exitDeployment();
+        this.onlinePanels.hideDeploymentPanel();
+        this.onlinePanels.closeModal();
+        this.inSetupScreen = false;
+        this.startNewBattle(false).then(() => {
+          this.rts.selectAllFleet(this.allShips, this.pvpMyFleet);
+          this.rtsBarDirty = true;
+          this.refreshRTSBar();
+          this.onlinePanels.showToast('⚔ 双方部署完成，联机 PVP 海战正式打响！');
+        });
+      },
+      onRTSCommand: (msg) => {
+        if (msg.fleet === this.pvpMyFleet) return; // already applied locally
+        const cmd = msg.command;
+        if (cmd && Array.isArray(cmd.shipIds) && cmd.order) {
+          this.rts.applyOrderToShips(cmd.shipIds, cmd.order, this.allShips, msg.fleet);
+        }
+      },
+      onStateSnapshot: (snap) => {
+        // Guest gently corrects ship positions toward Host's authoritative coordinates to avoid drift
+        if (this.pvpMyFleet !== 'teamB' || !snap || !Array.isArray(snap.ships)) return;
+        for (const item of snap.ships) {
+          const sh = this.shipById.get(item.id);
+          if (!sh || sh.isSinking()) continue;
+          sh.position.x = THREE.MathUtils.lerp(sh.position.x, item.x, 0.35);
+          sh.position.z = THREE.MathUtils.lerp(sh.position.z, item.z, 0.35);
+        }
+      },
+      onChat: (msg) => {
+        this.onlineChatLines.push(msg);
+        if (this.onlineChatLines.length > 40) this.onlineChatLines.shift();
+        if (this.onlineRoomState?.status === 'waiting') {
+          this.onlinePanels.renderOnlineRoomLobby(this.onlineRoomState, myFleet, this.onlineChatLines, {
+            onUpdateRoster: (r: ShipClassId[]) => this.onlineWS?.sendRoster(r),
+            onToggleReady: (ready: boolean) => this.onlineWS?.sendReady(ready),
+            onSendChat: (text: string) => this.onlineWS?.sendChat(text),
+            onLeave: () => this.leaveOnlineRoom(),
+          });
+        }
+      },
+      onError: (err) => this.onlinePanels.showToast(err, true),
+      onClosed: (reason) => {
+        if (this.activeOnlineRoomId === roomSummary.id) {
+          this.onlinePanels.showToast(`房间已结束：${reason}`, true);
+          this.activeOnlineRoomId = null;
+          this.onlineWS = null;
+          this.onlineRoomState = null;
+          this.rts.exitDeployment();
+          this.onlinePanels.hideDeploymentPanel();
+          this.onlinePanels.closeModal();
+        }
+      },
+    });
+  }
+
+  private leaveOnlineRoom(): void {
+    const rid = this.activeOnlineRoomId;
+    this.activeOnlineRoomId = null;
+    if (this.onlineWS) {
+      this.onlineWS.close();
+      this.onlineWS = null;
+    }
+    this.onlineRoomState = null;
+    if (rid) {
+      void this.serverClient.leaveRoom(rid).catch(() => {});
+    }
+    this.onlinePanels.closeModal();
+  }
+
+  // ===== Save & Export Code Payload Serialization =====
+  private buildCurrentSavePayload(): SavedConfigPayload {
+    return {
+      version: 1,
+      mode: this.currentGameMode,
+      mapId: this.currentMapId,
+      roster: {
+        teamA: [...this.currentRoster.teamA],
+        teamB: [...this.currentRoster.teamB],
+      },
+      shipOverrides: JSON.parse(JSON.stringify(this.currentShipOverrides)),
+      airfieldOverrides: JSON.parse(JSON.stringify(this.currentAirfieldOverrides)),
+      battleConfig: JSON.parse(JSON.stringify(this.battleConfig)),
+      sandboxMap: this.currentMapId === 'sandbox' ? JSON.parse(JSON.stringify(this.sandbox.map)) : undefined,
+      customDeployments: this.customDeployments
+        ? JSON.parse(JSON.stringify(this.customDeployments))
+        : undefined,
+    };
+  }
+
+  private applySavedPayload(payload: SavedConfigPayload, sourceLabel: string): void {
+    if (payload.mode) this.setGameMode(payload.mode);
+    if (payload.mapId) this.currentMapId = payload.mapId;
+    if (payload.roster) {
+      this.currentRoster = {
+        teamA: [...payload.roster.teamA],
+        teamB: [...payload.roster.teamB],
+      };
+    }
+    this.currentShipOverrides = payload.shipOverrides ? { ...payload.shipOverrides } : {};
+    this.currentAirfieldOverrides = payload.airfieldOverrides ? { ...payload.airfieldOverrides } : {};
+    if (payload.battleConfig && typeof payload.battleConfig === 'object') {
+      this.userConfigOverride = payload.battleConfig as BattleConfig;
+      this.battleConfig = payload.battleConfig as BattleConfig;
+    }
+    if (payload.sandboxMap) {
+      this.sandbox.setMap(payload.sandboxMap);
+    }
+    this.customDeployments = payload.customDeployments ?? null;
+    this.inSetupScreen = false;
+    this.startNewBattle(false).then(() => {
+      this.onlinePanels.showToast(`✅ 已成功加载 ${sourceLabel}！`);
+    });
   }
 
   private onResize(): void {

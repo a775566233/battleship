@@ -1,0 +1,1394 @@
+import {
+  ExportCodeRecord,
+  FleetRosterConfig,
+  FleetSide,
+  GameMode,
+  MapId,
+  PVPLimits,
+  PVPExtraUnitType,
+  PVPRoomState,
+  PVPRoomSummary,
+  SavedConfigPayload,
+  ShipCategory,
+  ShipClassId,
+  ShipDeploymentPose,
+} from '../types';
+import { ServerClient } from '../services/ServerClient';
+import {
+  createLocalSave,
+  DEFAULT_PVP_LIMITS,
+  deleteLocalSave,
+  getShipCategory,
+  getShipTons,
+  listLocalSaves,
+  PVP_EXTRA_UNITS,
+  updateLocalSave,
+  validateRosterLimits,
+} from '../services/StorageManager';
+import { MAP_CATALOG } from '../config/maps';
+import { SHIP_CATALOG } from '../config/ships';
+
+export interface OnlinePanelsCallbacks {
+  getCurrentPayload: () => SavedConfigPayload;
+  getCurrentMode: () => GameMode;
+  applyLoadedPayload: (payload: SavedConfigPayload, sourceLabel: string) => void;
+  onAuthChanged: () => void;
+  onSelectMode: (mode: GameMode) => void;
+  onStartDemoSetup: (mapId?: MapId) => void;
+  onOpenSandboxTerrain: (baseMapId: MapId) => void;
+  onOpenSandboxUnitDeploy: (baseMapId: MapId) => void;
+  onStartVsAIDeploy: (mapId: MapId, roster: FleetRosterConfig) => void;
+  onJoinOnlineRoom: (room: PVPRoomSummary, myFleet: FleetSide) => void;
+}
+
+const ALL_CATS: Array<{ id: ShipCategory; name: string }> = [
+  { id: 'BB', name: '战列舰 BB' },
+  { id: 'BC', name: '战列巡洋 BC' },
+  { id: 'CA', name: '重巡洋舰 CA' },
+  { id: 'CL', name: '轻巡洋舰 CL' },
+  { id: 'DD', name: '驱逐舰 DD' },
+  { id: 'TB', name: '鱼雷艇 TB' },
+  { id: 'CV', name: '航空母舰 CV' },
+];
+
+export class OnlinePanels {
+  private hostEl: HTMLElement;
+  private client: ServerClient;
+  private callbacks: OnlinePanelsCallbacks;
+  private deployPanelEl: HTMLElement;
+  private rtsBarEl: HTMLElement;
+  private toastEl: HTMLElement;
+  private toastTimer: number | null = null;
+
+  constructor(root: HTMLElement, client: ServerClient, callbacks: OnlinePanelsCallbacks) {
+    this.client = client;
+    this.callbacks = callbacks;
+
+    this.hostEl = document.createElement('div');
+    this.hostEl.className = 'online-modal-host';
+    root.appendChild(this.hostEl);
+
+    this.deployPanelEl = document.createElement('div');
+    this.deployPanelEl.className = 'deploy-panel hud-panel';
+    this.deployPanelEl.style.display = 'none';
+    root.appendChild(this.deployPanelEl);
+
+    this.rtsBarEl = document.createElement('div');
+    this.rtsBarEl.className = 'rts-command-bar hud-panel';
+    this.rtsBarEl.style.display = 'none';
+    root.appendChild(this.rtsBarEl);
+
+    this.toastEl = document.createElement('div');
+    this.toastEl.className = 'online-toast';
+    root.appendChild(this.toastEl);
+  }
+
+  public showToast(msg: string, isError = false): void {
+    this.toastEl.textContent = msg;
+    this.toastEl.className = `online-toast show ${isError ? 'err' : 'ok'}`;
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    this.toastTimer = window.setTimeout(() => {
+      this.toastEl.classList.remove('show');
+    }, 3600);
+  }
+
+  public closeModal(): void {
+    this.hostEl.innerHTML = '';
+  }
+
+  // =========================================================================
+  // 1. ACCOUNT / GUEST / LOGIN / REGISTER MODAL
+  // =========================================================================
+  public openAccountModal(): void {
+    let tab: 'login' | 'register' = 'login';
+    let statusMsg = '';
+    let statusErr = false;
+
+    const render = () => {
+      const user = this.client.getUser();
+      const srvUrl = this.client.getServerUrl();
+
+      this.hostEl.innerHTML = `
+        <div class="modal-backdrop">
+          <div class="modal-card online-card" style="max-width:520px">
+            <div class="modal-title" style="color:#f8fafc">👤 账号中心与服务器连接</div>
+            <div class="modal-subtitle">
+              ${
+                user
+                  ? `已登录 <strong>${user.username}</strong>（${user.role === 'admin' ? '管理员' : '注册玩家'} · 服务器存档栏位 ${user.usedSlots}/${user.effectiveMaxSlots}）`
+                  : '当前为【游客模式】：可使用本地无限栏位和导入导出码到本地，登录/注册后可使用服务器云端存档、生成导出码及联机 PVP 对战'
+              }
+            </div>
+
+            ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}">${statusMsg}</div>` : ''}
+
+            <div class="online-box">
+              <div class="online-box-title">🌐 后端服务器地址 (Go BattleshipServer)</div>
+              <div style="display:flex;gap:8px;align-items:center">
+                <input id="srv-url-input" class="online-input" value="${srvUrl}" placeholder="http://localhost:8080" style="flex:1" />
+                <button class="ctrl-btn" id="srv-test-btn">测试连接</button>
+              </div>
+            </div>
+
+            ${
+              user
+                ? `
+              <div class="online-box" style="margin-top:10px">
+                <div class="online-box-title">⚓ 当前已登录账号</div>
+                <div style="font-size:13px;line-height:1.8;color:#d6e7f7">
+                  <div>用户名：<strong>${user.username}</strong> ${user.role === 'admin' ? '<span class="cat-pill" style="background:rgba(245,158,11,0.3);color:#fde68a">管理员</span>' : ''}</div>
+                  <div>服务器存档栏位：<strong>${user.usedSlots} / ${user.effectiveMaxSlots}</strong>（本地浏览器栏位无限）</div>
+                </div>
+                <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+                  ${
+                    user.role === 'admin'
+                      ? `<a class="ctrl-btn" href="${srvUrl}/admin" target="_blank" rel="noopener" style="text-decoration:none">🛠 打开服务器管理后台 Web</a>`
+                      : ''
+                  }
+                  <button class="ctrl-btn" id="acct-open-saves-btn">💾 打开存档与导出码</button>
+                  <button class="ctrl-btn" id="acct-logout-btn" style="border-color:rgba(239,68,68,0.6);color:#fca5a5">退出登录（切换游客）</button>
+                </div>
+              </div>`
+                : `
+              <div class="online-tabs" style="margin-top:12px">
+                <button class="online-tab ${tab === 'login' ? 'active' : ''}" data-atab="login">🔐 登录账号</button>
+                <button class="online-tab ${tab === 'register' ? 'active' : ''}" data-atab="register">📝 注册新账号</button>
+              </div>
+              <div class="online-box">
+                <div class="online-form-row">
+                  <label>用户名（2～32字符）</label>
+                  <input id="auth-username" class="online-input" placeholder="输入用户名" />
+                </div>
+                <div class="online-form-row">
+                  <label>密码（4～64字符）</label>
+                  <input id="auth-password" type="password" class="online-input" placeholder="输入密码" />
+                </div>
+                <button class="primary-restart" id="auth-submit-btn" style="width:100%;margin-top:6px">
+                  ${tab === 'login' ? '🔐 登录服务器' : '📝 注册并自动登录'}
+                </button>
+              </div>`
+            }
+
+            <div class="modal-actions" style="margin-top:14px">
+              <button class="secondary-btn" id="acct-close-btn">${user ? '关闭' : '以游客身份继续'}</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const urlInput = this.hostEl.querySelector('#srv-url-input') as HTMLInputElement | null;
+      this.hostEl.querySelector('#srv-test-btn')?.addEventListener('click', async () => {
+        if (urlInput) this.client.setServerUrl(urlInput.value);
+        try {
+          const h = await this.client.checkHealth();
+          statusMsg = `连接成功！数据库引擎: ${h.dbDriver.toUpperCase()} · 在线 PVP 房间: ${h.rooms}`;
+          statusErr = false;
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+        }
+        render();
+      });
+
+      this.hostEl.querySelectorAll('[data-atab]').forEach((b) => {
+        b.addEventListener('click', () => {
+          tab = (b as HTMLElement).dataset.atab as 'login' | 'register';
+          statusMsg = '';
+          render();
+        });
+      });
+
+      this.hostEl.querySelector('#auth-submit-btn')?.addEventListener('click', async () => {
+        if (urlInput) this.client.setServerUrl(urlInput.value);
+        const u = (this.hostEl.querySelector('#auth-username') as HTMLInputElement).value.trim();
+        const p = (this.hostEl.querySelector('#auth-password') as HTMLInputElement).value;
+        try {
+          if (tab === 'login') await this.client.login(u, p);
+          else await this.client.register(u, p);
+          statusMsg = tab === 'login' ? '登录成功！' : '注册并登录成功！';
+          statusErr = false;
+          this.callbacks.onAuthChanged();
+          this.showToast(`欢迎回来，${u}！`);
+          render();
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      this.hostEl.querySelector('#acct-logout-btn')?.addEventListener('click', () => {
+        this.client.logout();
+        this.callbacks.onAuthChanged();
+        statusMsg = '已退出登录，当前为游客模式';
+        statusErr = false;
+        render();
+      });
+
+      this.hostEl.querySelector('#acct-open-saves-btn')?.addEventListener('click', () => {
+        this.openSavesModal();
+      });
+
+      this.hostEl.querySelector('#acct-close-btn')?.addEventListener('click', () => this.closeModal());
+    };
+
+    render();
+  }
+
+  // =========================================================================
+  // 2. SAVES (LOCAL UNLIMITED + SERVER LIMITED) & EXPORT CODE MODAL
+  // =========================================================================
+  public openSavesModal(initialTab: 'local' | 'server' | 'export' = 'local'): void {
+    let activeTab = initialTab;
+    let statusMsg = '';
+    let statusErr = false;
+    let serverSlots: Array<{ id: number; name: string; mode: GameMode; description: string; payloadJson: string; updatedAt: string }> = [];
+    let serverUsed = 0;
+    let serverMax = this.client.getUser()?.effectiveMaxSlots ?? 5;
+    let serverLoaded = false;
+    let generatedCode: ExportCodeRecord | null = null;
+    let fetchedExport: ExportCodeRecord | null = null;
+
+    const loadServerList = async () => {
+      if (!this.client.isLoggedIn()) return;
+      try {
+        const res = await this.client.listServerSaves();
+        serverSlots = res.slots;
+        serverUsed = res.used;
+        serverMax = res.maxSlots;
+        serverLoaded = true;
+        this.callbacks.onAuthChanged();
+      } catch (e: any) {
+        statusMsg = e.message;
+        statusErr = true;
+      }
+      render();
+    };
+
+    const modeBadge = (m: string) =>
+      m === 'sandbox' ? '🛠 沙盒' : m === 'pvp' ? '⚔ 对战' : '🎬 演示';
+
+    const render = () => {
+      const isLoggedIn = this.client.isLoggedIn();
+      const localList = listLocalSaves();
+
+      let bodyHtml = '';
+      if (activeTab === 'local') {
+        bodyHtml = `
+          <div class="online-box">
+            <div class="online-box-title">💻 保存当前配置到本地浏览器（无限栏位 · 游客与登录玩家皆可用）</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <input id="loc-save-name" class="online-input" placeholder="输入存档名称（如：中途岛增强版）" style="flex:1;min-width:180px" />
+              <input id="loc-save-desc" class="online-input" placeholder="备注说明（可选）" style="flex:1;min-width:160px" />
+              <button class="primary-restart" id="loc-save-btn" style="padding:7px 14px;font-size:13px">💾 新建本地存档</button>
+            </div>
+          </div>
+          <div class="online-list" style="margin-top:10px;max-height:300px;overflow-y:auto">
+            ${
+              localList.length === 0
+                ? '<div class="fleet-empty">本地浏览器暂无存档，点击上方即可无限新建</div>'
+                : localList
+                    .map(
+                      (s) => `
+                  <div class="online-list-row">
+                    <div>
+                      <strong>${s.name}</strong>
+                      <span class="cat-pill">${modeBadge(s.mode)}</span>
+                      <div style="font-size:11.5px;color:#8fb0cf">${s.description || '无备注'} · ${new Date(s.updatedAt).toLocaleString()}</div>
+                    </div>
+                    <div style="display:flex;gap:6px">
+                      <button class="ctrl-btn" data-loc-load="${s.id}">📂 加载</button>
+                      <button class="ctrl-btn" data-loc-over="${s.id}">覆盖</button>
+                      <button class="rm-btn" data-loc-del="${s.id}" title="删除">×</button>
+                    </div>
+                  </div>`
+                    )
+                    .join('')
+            }
+          </div>`;
+      } else if (activeTab === 'server') {
+        if (!isLoggedIn) {
+          bodyHtml = `
+            <div class="online-box" style="text-align:center;padding:24px">
+              <div style="font-size:15px;font-weight:700;color:#fde68a;margin-bottom:8px">🔒 游客模式无法使用服务器云端存储栏位</div>
+              <div style="font-size:12.5px;color:#9cb8d4;margin-bottom:14px">游客只能将配置保存到本地浏览器（无限栏位）或通过导出码导入到本地。请先登录/注册账号！</div>
+              <button class="primary-restart" id="srv-goto-login-btn">👤 登录 / 注册账号</button>
+            </div>`;
+        } else {
+          bodyHtml = `
+            <div class="online-box">
+              <div class="online-box-title">
+                <span>☁ 保存当前配置到服务器栏位</span>
+                <span class="cat-pill" style="background:${serverUsed >= serverMax ? 'rgba(239,68,68,0.28);color:#fca5a5' : 'rgba(56,189,248,0.25);color:#99e2ff'}">
+                  已用 ${serverUsed} / 上限 ${serverMax} 栏位
+                </span>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <input id="srv-save-name" class="online-input" placeholder="输入服务器存档名" style="flex:1;min-width:180px" />
+                <input id="srv-save-desc" class="online-input" placeholder="备注说明（可选）" style="flex:1;min-width:160px" />
+                <button class="primary-restart" id="srv-save-btn" style="padding:7px 14px;font-size:13px" ${serverUsed >= serverMax ? 'disabled' : ''}>☁ 保存到服务器</button>
+              </div>
+            </div>
+            <div class="online-list" style="margin-top:10px;max-height:300px;overflow-y:auto">
+              ${
+                serverSlots.length === 0
+                  ? '<div class="fleet-empty">服务器云端暂无存档</div>'
+                  : serverSlots
+                      .map(
+                        (s) => `
+                    <div class="online-list-row">
+                      <div>
+                        <strong>#${s.id} ${s.name}</strong>
+                        <span class="cat-pill">${modeBadge(s.mode)}</span>
+                        <div style="font-size:11.5px;color:#8fb0cf">${s.description || '无备注'} · ${new Date(s.updatedAt).toLocaleString()}</div>
+                      </div>
+                      <div style="display:flex;gap:6px">
+                        <button class="ctrl-btn" data-srv-load="${s.id}">📂 加载</button>
+                        <button class="ctrl-btn" data-srv-over="${s.id}">覆盖</button>
+                        <button class="rm-btn" data-srv-del="${s.id}" title="删除">×</button>
+                      </div>
+                    </div>`
+                      )
+                      .join('')
+              }
+            </div>`;
+        }
+      } else {
+        // Export & Import Code Tab
+        bodyHtml = `
+          <div class="online-box">
+            <div class="online-box-title">📤 将当前沙盒/配置上传服务器并生成导出码</div>
+            ${
+              isLoggedIn
+                ? `
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <input id="exp-title" class="online-input" placeholder="分享标题（如：莱特湾巨舰沙盒）" style="flex:1;min-width:180px" />
+                <input id="exp-desc" class="online-input" placeholder="简介说明（可选）" style="flex:1;min-width:160px" />
+                <button class="primary-restart" id="exp-create-btn" style="padding:7px 14px;font-size:13px">📤 生成导出码</button>
+              </div>
+              ${
+                generatedCode
+                  ? `<div class="online-banner ok" style="margin-top:10px;display:flex;justify-content:space-between;align-items:center">
+                      <span>已生成导出码：<strong style="font-size:16px;letter-spacing:1px;color:#fde68a">${generatedCode.code}</strong>（${generatedCode.title}）</span>
+                      <button class="ctrl-btn" id="exp-copy-btn">📋 复制导出码</button>
+                    </div>`
+                  : ''
+              }`
+                : `<div style="font-size:12.5px;color:#fbbf24">🔒 游客无法上传配置到服务器生成导出码，请先登录/注册（下方仍可直接输入他人导出码并保存到本地）。</div>`
+            }
+          </div>
+
+          <div class="online-box" style="margin-top:12px">
+            <div class="online-box-title">📥 通过导出码导入他人分享的沙盒/配置（游客可导入本地，登录用户可导入本地或服务器）</div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <input id="imp-code-input" class="online-input" placeholder="输入导出码（例如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" value="${fetchedExport?.code ?? ''}" />
+              <button class="ctrl-btn" id="imp-fetch-btn" style="padding:8px 14px">🔍 查询导出码</button>
+            </div>
+            ${
+              fetchedExport
+                ? `
+              <div class="online-list-row" style="margin-top:10px;flex-direction:column;align-items:stretch;gap:8px">
+                <div>
+                  <strong style="color:#fde68a">${fetchedExport.code}</strong> · <strong>${fetchedExport.title}</strong>
+                  <span class="cat-pill">${modeBadge(fetchedExport.mode)}</span>
+                  <div style="font-size:11.5px;color:#9cb8d4;margin-top:3px">作者：${fetchedExport.authorName} · 导入次数：${fetchedExport.downloads} · ${fetchedExport.description || '无简介'}</div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="primary-restart" id="imp-apply-now-btn" style="padding:6px 12px;font-size:12.5px">▶ 直接加载并应用</button>
+                  <button class="ctrl-btn" id="imp-save-local-btn">💻 保存到本地栏位（无限）</button>
+                  <button class="ctrl-btn" id="imp-save-server-btn" ${isLoggedIn ? '' : 'disabled title="游客模式不能导入到服务器，请先登录"'}>
+                    ☁ 导入到服务器栏位${isLoggedIn ? '' : ' (游客禁用)'}
+                  </button>
+                </div>
+              </div>`
+                : ''
+            }
+          </div>`;
+      }
+
+      this.hostEl.innerHTML = `
+        <div class="modal-backdrop">
+          <div class="modal-card online-card" style="max-width:780px">
+            <div class="modal-title" style="color:#f8fafc">💾 存档管理与导出码分享中心</div>
+            <div class="modal-subtitle">本地浏览器支持无限存档栏位；服务器云端栏位由管理员限制上限，支持导出码跨玩家分享</div>
+
+            ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}">${statusMsg}</div>` : ''}
+
+            <div class="online-tabs">
+              <button class="online-tab ${activeTab === 'local' ? 'active' : ''}" data-stab="local">💻 本地存档 (${localList.length}/∞)</button>
+              <button class="online-tab ${activeTab === 'server' ? 'active' : ''}" data-stab="server">☁ 服务器存档 ${isLoggedIn ? `(${serverUsed}/${serverMax})` : '(需登录)'}</button>
+              <button class="online-tab ${activeTab === 'export' ? 'active' : ''}" data-stab="export">📤 导出码 / 导入</button>
+            </div>
+
+            ${bodyHtml}
+
+            <div class="modal-actions" style="margin-top:14px">
+              <button class="secondary-btn" id="saves-close-btn">关闭</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      this.hostEl.querySelectorAll('[data-stab]').forEach((b) => {
+        b.addEventListener('click', () => {
+          activeTab = (b as HTMLElement).dataset.stab as 'local' | 'server' | 'export';
+          statusMsg = '';
+          if (activeTab === 'server' && isLoggedIn && !serverLoaded) {
+            void loadServerList();
+          } else {
+            render();
+          }
+        });
+      });
+
+      // Local save handlers
+      this.hostEl.querySelector('#loc-save-btn')?.addEventListener('click', () => {
+        const name = (this.hostEl.querySelector('#loc-save-name') as HTMLInputElement).value.trim() || `本地存档 ${new Date().toLocaleTimeString()}`;
+        const desc = (this.hostEl.querySelector('#loc-save-desc') as HTMLInputElement).value.trim();
+        createLocalSave(name, this.callbacks.getCurrentMode(), desc, this.callbacks.getCurrentPayload());
+        statusMsg = `已保存到本地浏览器栏位「${name}」`;
+        statusErr = false;
+        render();
+      });
+
+      this.hostEl.querySelectorAll('[data-loc-load]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = (b as HTMLElement).dataset.locLoad!;
+          const found = listLocalSaves().find((x) => x.id === id);
+          if (found) {
+            this.callbacks.applyLoadedPayload(found.payload, `本地存档「${found.name}」`);
+            this.closeModal();
+          }
+        });
+      });
+
+      this.hostEl.querySelectorAll('[data-loc-over]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = (b as HTMLElement).dataset.locOver!;
+          const found = listLocalSaves().find((x) => x.id === id);
+          if (found) {
+            updateLocalSave(id, found.name, this.callbacks.getCurrentMode(), found.description, this.callbacks.getCurrentPayload());
+            statusMsg = `已覆盖本地存档「${found.name}」`;
+            statusErr = false;
+            render();
+          }
+        });
+      });
+
+      this.hostEl.querySelectorAll('[data-loc-del]').forEach((b) => {
+        b.addEventListener('click', () => {
+          deleteLocalSave((b as HTMLElement).dataset.locDel!);
+          statusMsg = '已删除本地存档';
+          statusErr = false;
+          render();
+        });
+      });
+
+      // Server save handlers
+      this.hostEl.querySelector('#srv-goto-login-btn')?.addEventListener('click', () => this.openAccountModal());
+
+      this.hostEl.querySelector('#srv-save-btn')?.addEventListener('click', async () => {
+        const name = (this.hostEl.querySelector('#srv-save-name') as HTMLInputElement).value.trim() || `云端存档 ${new Date().toLocaleTimeString()}`;
+        const desc = (this.hostEl.querySelector('#srv-save-desc') as HTMLInputElement).value.trim();
+        try {
+          await this.client.createServerSave(name, this.callbacks.getCurrentMode(), desc, this.callbacks.getCurrentPayload());
+          statusMsg = `已保存到服务器云端栏位「${name}」`;
+          statusErr = false;
+          await loadServerList();
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      this.hostEl.querySelectorAll('[data-srv-load]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = Number((b as HTMLElement).dataset.srvLoad);
+          const found = serverSlots.find((x) => x.id === id);
+          if (found) {
+            try {
+              const payload = JSON.parse(found.payloadJson) as SavedConfigPayload;
+              this.callbacks.applyLoadedPayload(payload, `服务器存档「${found.name}」`);
+              this.closeModal();
+            } catch {
+              statusMsg = '存档 JSON 解析失败';
+              statusErr = true;
+              render();
+            }
+          }
+        });
+      });
+
+      this.hostEl.querySelectorAll('[data-srv-over]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const id = Number((b as HTMLElement).dataset.srvOver);
+          const found = serverSlots.find((x) => x.id === id);
+          if (!found) return;
+          try {
+            await this.client.updateServerSave(id, found.name, this.callbacks.getCurrentMode(), found.description, this.callbacks.getCurrentPayload());
+            statusMsg = `已覆盖服务器存档「${found.name}」`;
+            statusErr = false;
+            await loadServerList();
+          } catch (e: any) {
+            statusMsg = e.message;
+            statusErr = true;
+            render();
+          }
+        });
+      });
+
+      this.hostEl.querySelectorAll('[data-srv-del]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const id = Number((b as HTMLElement).dataset.srvDel);
+          try {
+            await this.client.deleteServerSave(id);
+            statusMsg = '已删除服务器存档';
+            statusErr = false;
+            await loadServerList();
+          } catch (e: any) {
+            statusMsg = e.message;
+            statusErr = true;
+            render();
+          }
+        });
+      });
+
+      // Export & Import code handlers
+      this.hostEl.querySelector('#exp-create-btn')?.addEventListener('click', async () => {
+        const title = (this.hostEl.querySelector('#exp-title') as HTMLInputElement).value.trim() || '自定义海战配置';
+        const desc = (this.hostEl.querySelector('#exp-desc') as HTMLInputElement).value.trim();
+        try {
+          generatedCode = await this.client.createExportCode(title, this.callbacks.getCurrentMode(), desc, this.callbacks.getCurrentPayload());
+          statusMsg = `导出码 ${generatedCode.code} 已生成！`;
+          statusErr = false;
+          render();
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      this.hostEl.querySelector('#exp-copy-btn')?.addEventListener('click', () => {
+        if (generatedCode) {
+          void navigator.clipboard?.writeText(generatedCode.code);
+          this.showToast(`已复制导出码 ${generatedCode.code}`);
+        }
+      });
+
+      this.hostEl.querySelector('#imp-fetch-btn')?.addEventListener('click', async () => {
+        const code = (this.hostEl.querySelector('#imp-code-input') as HTMLInputElement).value.trim();
+        if (!code) return;
+        try {
+          fetchedExport = await this.client.fetchExportByCode(code);
+          statusMsg = `已获取导出码 ${fetchedExport.code}（${fetchedExport.title}）`;
+          statusErr = false;
+          render();
+        } catch (e: any) {
+          fetchedExport = null;
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      this.hostEl.querySelector('#imp-apply-now-btn')?.addEventListener('click', () => {
+        if (!fetchedExport) return;
+        try {
+          const payload = JSON.parse(fetchedExport.payloadJson) as SavedConfigPayload;
+          this.callbacks.applyLoadedPayload(payload, `导出码 ${fetchedExport.code}`);
+          this.closeModal();
+        } catch {
+          statusMsg = '导出码数据损坏';
+          statusErr = true;
+          render();
+        }
+      });
+
+      this.hostEl.querySelector('#imp-save-local-btn')?.addEventListener('click', () => {
+        if (!fetchedExport) return;
+        try {
+          const payload = JSON.parse(fetchedExport.payloadJson) as SavedConfigPayload;
+          createLocalSave(
+            `${fetchedExport.title} [${fetchedExport.code}]`,
+            fetchedExport.mode,
+            `导入自 ${fetchedExport.authorName}`,
+            payload
+          );
+          statusMsg = `已将导出码 ${fetchedExport.code} 保存到本地无限栏位！`;
+          statusErr = false;
+          render();
+        } catch {
+          statusMsg = '解析导出码失败';
+          statusErr = true;
+          render();
+        }
+      });
+
+      this.hostEl.querySelector('#imp-save-server-btn')?.addEventListener('click', async () => {
+        if (!fetchedExport || !isLoggedIn) return;
+        try {
+          const payload = JSON.parse(fetchedExport.payloadJson) as SavedConfigPayload;
+          await this.client.createServerSave(
+            `${fetchedExport.title} [${fetchedExport.code}]`,
+            fetchedExport.mode,
+            `导入自 ${fetchedExport.authorName}`,
+            payload
+          );
+          statusMsg = `已将导出码 ${fetchedExport.code} 导入到你的服务器存档栏位！`;
+          statusErr = false;
+          await loadServerList();
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      this.hostEl.querySelector('#saves-close-btn')?.addEventListener('click', () => this.closeModal());
+    };
+
+    if (activeTab === 'server' && this.client.isLoggedIn()) {
+      void loadServerList();
+    } else {
+      render();
+    }
+  }
+
+  // =========================================================================
+  // 3. THREE-MODE HUB: DEMO MODE / SANDBOX MODE / PVP BATTLE MODE (AI & ONLINE)
+  // =========================================================================
+  public openModeHubModal(initialMode: GameMode = 'demo'): void {
+    let mode: GameMode = initialMode;
+    let selectedMapId: MapId = 'midway';
+    let sandboxBaseMap: MapId = 'iwo_jima';
+    let pvpSub: 'vs_ai' | 'vs_player' = 'vs_ai';
+    let pvpSubView: 'lobby' | 'create' = 'lobby';
+    let statusMsg = '';
+    let statusErr = false;
+    let publicRooms: PVPRoomSummary[] = [];
+    let serverLimits: PVPLimits = this.client.getCachedLimits() ?? DEFAULT_PVP_LIMITS;
+    let foundRoomByCode: PVPRoomSummary | null = null;
+    let aiRoster: FleetRosterConfig = {
+      teamA: ['enterprise', 'iowa', 'helena', 'fletcher'],
+      teamB: ['yamato', 'akagi', 'tone', 'yukikaze'],
+    };
+
+    const refreshRooms = async () => {
+      try {
+        const res = await this.client.listRooms();
+        publicRooms = res.rooms;
+        serverLimits = res.serverLimits;
+        statusMsg = '';
+      } catch (e: any) {
+        statusMsg = e.message;
+        statusErr = true;
+      }
+      render();
+    };
+
+    const render = () => {
+      const isLoggedIn = this.client.isLoggedIn();
+      const nonSandboxMaps = MAP_CATALOG.filter((m) => m.id !== 'sandbox');
+
+      let contentHtml = '';
+      if (mode === 'demo') {
+        contentHtml = `
+          <div class="online-box">
+            <div class="online-box-title">🎬 演示模式 · 选择经典历史地图（自动海空/两栖演习，支持自由调整配置数值与舰队参数）</div>
+            <div class="map-selector-grid" style="margin-top:8px">
+              ${nonSandboxMaps
+                .map(
+                  (m) => `
+                <button class="map-card ${selectedMapId === m.id ? 'active' : ''}" data-demo-map="${m.id}">
+                  <div class="map-card-name">${m.name}</div>
+                  <div class="map-card-sub">${m.subtitle}</div>
+                </button>`
+                )
+                .join('')}
+            </div>
+            <div style="margin-top:12px;display:flex;justify-content:flex-end;gap:10px">
+              <button class="primary-restart" id="hub-enter-demo-btn">⚓ 进入舰队与数值配置 → 开始演示</button>
+            </div>
+          </div>`;
+      } else if (mode === 'sandbox') {
+        contentHtml = `
+          <div class="online-box">
+            <div class="online-box-title">🛠 沙盒模式 · 选定任意地图、自由摆放双方单位初始点，开战后支持 RTS 即时战略指挥！</div>
+            <div style="font-size:12px;color:#9bc0e0;margin-bottom:8px">选择沙盒基础地图：</div>
+            <div class="map-selector-grid">
+              ${MAP_CATALOG.map(
+                (m) => `
+                <button class="map-card ${sandboxBaseMap === m.id ? 'active' : ''}" data-sb-map="${m.id}">
+                  <div class="map-card-name">${m.name}</div>
+                  <div class="map-card-sub">${m.subtitle}</div>
+                </button>`
+              ).join('')}
+            </div>
+            <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end">
+              <button class="ctrl-btn" id="hub-sb-terrain-btn" style="padding:9px 14px">🗺 编辑岛屿/岸炮/机场地形</button>
+              <button class="primary-restart" id="hub-sb-deploy-btn">⚓ 自由摆放单位初始点 → RTS 开战</button>
+            </div>
+          </div>`;
+      } else {
+        // PVP Mode (vs AI or vs Player)
+        contentHtml = `
+          <div class="online-tabs" style="margin-bottom:10px">
+            <button class="online-tab ${pvpSub === 'vs_ai' ? 'active' : ''}" data-psub="vs_ai">🤖 玩家 vs AI（人机对战 · 阵营区部署 + RTS指挥）</button>
+            <button class="online-tab ${pvpSub === 'vs_player' ? 'active' : ''}" data-psub="vs_player">🌐 玩家 vs 玩家（联机 PVP 房间 · Go 后端）</button>
+          </div>
+          ${
+            pvpSub === 'vs_ai'
+              ? `
+            <div class="online-box">
+              <div class="online-box-title">🤖 人机对战 · 玩家控制红方（西侧部署区），AI 控制蓝方（东侧部署区）</div>
+              <div class="map-selector-grid" style="margin-bottom:10px">
+                ${nonSandboxMaps
+                  .map(
+                    (m) => `
+                  <button class="map-card ${selectedMapId === m.id ? 'active' : ''}" data-pvp-map="${m.id}">
+                    <div class="map-card-name">${m.name}</div>
+                    <div class="map-card-sub">${m.subtitle}</div>
+                  </button>`
+                  )
+                  .join('')}
+              </div>
+              <div class="pvp-ai-rosters">
+                <div class="pvp-roster-col">
+                  <div style="font-weight:700;color:#ff8a70;margin-bottom:6px">🔴 你的舰队（红方 ${aiRoster.teamA.length} 艘）</div>
+                  <div style="display:flex;gap:6px;margin-bottom:6px">
+                    <select id="ai-add-a" class="online-input" style="flex:1">
+                      ${SHIP_CATALOG.map((s) => `<option value="${s.classId}">[${s.category}] ${s.nameCn}</option>`).join('')}
+                    </select>
+                    <button class="ctrl-btn" id="ai-add-a-btn">+加入</button>
+                  </div>
+                  <div class="pvp-chips">
+                    ${aiRoster.teamA
+                      .map(
+                        (cid, idx) =>
+                          `<span class="pvp-chip red">${SHIP_CATALOG.find((s) => s.classId === cid)?.nameCn ?? cid} <button data-ai-rm-a="${idx}">×</button></span>`
+                      )
+                      .join('')}
+                  </div>
+                </div>
+                <div class="pvp-roster-col">
+                  <div style="font-weight:700;color:#7dd3fc;margin-bottom:6px">🔵 AI 对手舰队（蓝方 ${aiRoster.teamB.length} 艘）</div>
+                  <div style="display:flex;gap:6px;margin-bottom:6px">
+                    <select id="ai-add-b" class="online-input" style="flex:1">
+                      ${SHIP_CATALOG.map((s) => `<option value="${s.classId}">[${s.category}] ${s.nameCn}</option>`).join('')}
+                    </select>
+                    <button class="ctrl-btn" id="ai-add-b-btn">+加入</button>
+                  </div>
+                  <div class="pvp-chips">
+                    ${aiRoster.teamB
+                      .map(
+                        (cid, idx) =>
+                          `<span class="pvp-chip blue">${SHIP_CATALOG.find((s) => s.classId === cid)?.nameCn ?? cid} <button data-ai-rm-b="${idx}">×</button></span>`
+                      )
+                      .join('')}
+                  </div>
+                </div>
+              </div>
+              <div style="margin-top:12px;display:flex;justify-content:flex-end">
+                <button class="primary-restart" id="hub-start-vs-ai-btn" ${aiRoster.teamA.length > 0 && aiRoster.teamB.length > 0 ? '' : 'disabled'}>
+                  🚩 进入己方阵营自由部署 → RTS 开战
+                </button>
+              </div>
+            </div>`
+              : !isLoggedIn
+              ? `
+            <div class="online-box" style="text-align:center;padding:24px">
+              <div style="font-size:15px;font-weight:700;color:#fde68a;margin-bottom:8px">🌐 联机 PVP 对战需要登录服务器账号</div>
+              <div style="font-size:12.5px;color:#9cb8d4;margin-bottom:14px">登录后可创建公开/密码/隐藏 PVP 房间、通过房间码加入好友房间、并在各自阵营自由部署进行实时 RTS 对战！</div>
+              <button class="primary-restart" id="pvp-goto-login-btn">👤 登录 / 注册账号</button>
+            </div>`
+              : pvpSubView === 'lobby'
+              ? `
+            <div class="online-box">
+              <div class="online-box-title">
+                <span>🌐 联机 PVP 房间大厅（服务器上限: ≤${serverLimits.maxShipsPerFleet}舰 / ≤${Math.round(serverLimits.maxTotalTons / 1000)}kt）</span>
+                <div style="display:flex;gap:6px">
+                  <button class="ctrl-btn" id="pvp-refresh-btn">🔄 刷新列表</button>
+                  <button class="primary-restart" id="pvp-open-create-btn" style="padding:5px 12px;font-size:12px">+ 创建 PVP 房间</button>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;margin-bottom:10px;align-items:center">
+                <input id="pvp-code-search" class="online-input" placeholder="输入房间码查找（支持隐藏房间，如 RM-7K2P9）" style="flex:1;text-transform:uppercase" />
+                <button class="ctrl-btn" id="pvp-code-find-btn">🔍 按房间码查找</button>
+              </div>
+              ${
+                foundRoomByCode
+                  ? `
+                <div class="online-list-row" style="border-color:#fde047;margin-bottom:10px">
+                  <div>
+                    <strong style="color:#fde68a">[精准匹配] ${foundRoomByCode.code}</strong> · <strong>${foundRoomByCode.name}</strong>
+                    ${foundRoomByCode.hidden ? '<span class="cat-pill" style="background:rgba(168,85,247,0.3);color:#e9d5ff">隐藏房</span>' : ''}
+                    ${foundRoomByCode.hasPassword ? '🔒' : ''}
+                    <div style="font-size:11.5px;color:#9cb8d4">房主: ${foundRoomByCode.hostName} · 地图: ${foundRoomByCode.mapId} · ${foundRoomByCode.playerCount}/2 · ≤${foundRoomByCode.limits.maxShipsPerFleet}舰</div>
+                  </div>
+                  <button class="primary-restart" data-join-room="${foundRoomByCode.id}" data-need-pw="${foundRoomByCode.hasPassword ? '1' : '0'}" style="padding:6px 12px;font-size:12px">加入房间</button>
+                </div>`
+                  : ''
+              }
+              <div class="online-list" style="max-height:240px;overflow-y:auto">
+                ${
+                  publicRooms.length === 0
+                    ? '<div class="fleet-empty">当前暂无公开等待房间，可点击右上角创建新房间或输入隐藏房间码加入</div>'
+                    : publicRooms
+                        .map(
+                          (r) => `
+                      <div class="online-list-row">
+                        <div>
+                          <code>${r.code}</code> <strong>${r.name}</strong> ${r.hasPassword ? '🔒' : ''}
+                          <span class="cat-pill">${r.status}</span>
+                          <div style="font-size:11.5px;color:#8fb0cf">房主: ${r.hostName} · 地图: ${r.mapId} · ${r.playerCount}/${r.maxPlayers} · 限制: ≤${r.limits.maxShipsPerFleet}舰 / ≤${Math.round(r.limits.maxTotalTons / 1000)}kt</div>
+                        </div>
+                        <button class="ctrl-btn" data-join-room="${r.id}" data-need-pw="${r.hasPassword ? '1' : '0'}" ${r.playerCount >= r.maxPlayers ? 'disabled' : ''}>
+                          ${r.playerCount >= r.maxPlayers ? '已满' : '加入对战'}
+                        </button>
+                      </div>`
+                        )
+                        .join('')
+                }
+              </div>
+            </div>`
+              : `
+            <div class="online-box">
+              <div class="online-box-title">
+                <span>➕ 创建联机 PVP 房间（房主限制不可超过服务器上限）</span>
+                <button class="ctrl-btn" id="pvp-back-lobby-btn">← 返回房间大厅</button>
+              </div>
+              <div class="pvp-create-grid">
+                <div class="online-form-row">
+                  <label>房间名称</label>
+                  <input id="cr-name" class="online-input" placeholder="如：中途岛1v1公平战" />
+                </div>
+                <div class="online-form-row">
+                  <label>对战地图</label>
+                  <select id="cr-map" class="online-input">
+                    ${nonSandboxMaps.map((m) => `<option value="${m.id}">${m.name}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="online-form-row">
+                  <label>房间密码（留空则无密码）</label>
+                  <input id="cr-pass" type="password" class="online-input" placeholder="可选" />
+                </div>
+                <div class="online-form-row" style="justify-content:flex-end">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:18px">
+                    <input type="checkbox" id="cr-hidden" /> 🙈 隐藏房间（不出现在列表，仅可通过房间码查找）
+                  </label>
+                </div>
+                <div class="online-form-row">
+                  <label>单方最多舰船数（服务器上限 ${serverLimits.maxShipsPerFleet}）</label>
+                  <input id="cr-max-ships" type="number" class="online-input" min="1" max="${serverLimits.maxShipsPerFleet}" value="${Math.min(5, serverLimits.maxShipsPerFleet)}" />
+                </div>
+                <div class="online-form-row">
+                  <label>单方总吨位上限（服务器上限 ${serverLimits.maxTotalTons}t）</label>
+                  <input id="cr-max-tons" type="number" class="online-input" min="5000" max="${serverLimits.maxTotalTons}" step="5000" value="${serverLimits.maxTotalTons}" />
+                </div>
+              </div>
+              <div style="font-size:12px;color:#93c5fd;margin:8px 0 6px">⚓ 房主限制允许的舰种与数量上限（不可超过服务器限制）：</div>
+              <div class="pvp-cat-limits-row">
+                ${ALL_CATS.map((c) => {
+                  const srvAllowed = serverLimits.allowedCategories.includes(c.id);
+                  const srvMax = serverLimits.maxPerCategory[c.id] ?? serverLimits.maxShipsPerFleet;
+                  return `
+                    <div class="pvp-cat-box ${srvAllowed ? '' : 'disabled'}">
+                      <label><input type="checkbox" data-cr-cat="${c.id}" ${srvAllowed ? 'checked' : 'disabled'} /> ${c.name}</label>
+                      <input type="number" data-cr-cat-max="${c.id}" min="0" max="${srvMax}" value="${srvMax}" ${srvAllowed ? '' : 'disabled'} style="width:52px" />
+                    </div>`;
+                }).join('')}
+              </div>
+              <div style="font-size:12px;color:#fde68a;margin:10px 0 6px">🏝 两栖作战 · 防御工事、火炮、陆战与航空单位限制（不可超过服务器上限）：</div>
+              <div class="pvp-cat-limits-row">
+                ${PVP_EXTRA_UNITS.map((u) => {
+                  const srvList = serverLimits.allowedUnitTypes ?? PVP_EXTRA_UNITS.map((x) => x.id);
+                  const srvAllowed = srvList.includes(u.id);
+                  const srvMax = serverLimits.maxPerUnitType?.[u.id] ?? u.defaultMax;
+                  return `
+                    <div class="pvp-cat-box ${srvAllowed ? '' : 'disabled'}">
+                      <label><input type="checkbox" data-cr-unit="${u.id}" ${srvAllowed ? 'checked' : 'disabled'} /> ${u.name}</label>
+                      <input type="number" data-cr-unit-max="${u.id}" min="0" max="${srvMax}" value="${srvMax}" ${srvAllowed ? '' : 'disabled'} style="width:52px" title="上限 (${u.unit})" />
+                    </div>`;
+                }).join('')}
+              </div>
+              <div style="margin-top:12px;display:flex;justify-content:flex-end">
+                <button class="primary-restart" id="cr-submit-btn">⚔ 创建并进入房间</button>
+              </div>
+            </div>`
+          }`;
+      }
+
+      this.hostEl.innerHTML = `
+        <div class="modal-backdrop">
+          <div class="modal-card online-card" style="max-width:960px">
+            <div class="modal-title" style="color:#f8fafc">⚓ 战役模式选择大厅</div>
+            <div class="modal-subtitle">三大核心模式：演示模式（历史图推演）/ 沙盒模式（自由摆点 + RTS 指挥）/ 对战模式（人机或联机 PVP + 阵营区部署 + RTS）</div>
+
+            ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}">${statusMsg}</div>` : ''}
+
+            <div class="online-tabs">
+              <button class="online-tab ${mode === 'demo' ? 'active' : ''}" data-gmode="demo">🎬 演示模式</button>
+              <button class="online-tab ${mode === 'sandbox' ? 'active' : ''}" data-gmode="sandbox">🛠 沙盒模式 (RTS)</button>
+              <button class="online-tab ${mode === 'pvp' ? 'active' : ''}" data-gmode="pvp">⚔ 对战模式 (AI / PVP)</button>
+            </div>
+
+            ${contentHtml}
+
+            <div class="modal-actions" style="margin-top:14px">
+              <button class="secondary-btn" id="hub-close-btn">关闭</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      this.hostEl.querySelectorAll('[data-gmode]').forEach((b) => {
+        b.addEventListener('click', () => {
+          mode = (b as HTMLElement).dataset.gmode as GameMode;
+          this.callbacks.onSelectMode(mode);
+          statusMsg = '';
+          if (mode === 'pvp' && pvpSub === 'vs_player' && isLoggedIn) void refreshRooms();
+          else render();
+        });
+      });
+
+      this.hostEl.querySelectorAll('[data-demo-map]').forEach((b) => {
+        b.addEventListener('click', () => {
+          selectedMapId = (b as HTMLElement).dataset.demoMap as MapId;
+          render();
+        });
+      });
+      this.hostEl.querySelector('#hub-enter-demo-btn')?.addEventListener('click', () => {
+        this.closeModal();
+        this.callbacks.onStartDemoSetup(selectedMapId);
+      });
+
+      this.hostEl.querySelectorAll('[data-sb-map]').forEach((b) => {
+        b.addEventListener('click', () => {
+          sandboxBaseMap = (b as HTMLElement).dataset.sbMap as MapId;
+          render();
+        });
+      });
+      this.hostEl.querySelector('#hub-sb-terrain-btn')?.addEventListener('click', () => {
+        this.closeModal();
+        this.callbacks.onOpenSandboxTerrain(sandboxBaseMap);
+      });
+      this.hostEl.querySelector('#hub-sb-deploy-btn')?.addEventListener('click', () => {
+        this.closeModal();
+        this.callbacks.onOpenSandboxUnitDeploy(sandboxBaseMap);
+      });
+
+      this.hostEl.querySelectorAll('[data-psub]').forEach((b) => {
+        b.addEventListener('click', () => {
+          pvpSub = (b as HTMLElement).dataset.psub as 'vs_ai' | 'vs_player';
+          pvpSubView = 'lobby';
+          statusMsg = '';
+          if (pvpSub === 'vs_player' && isLoggedIn) void refreshRooms();
+          else render();
+        });
+      });
+
+      this.hostEl.querySelectorAll('[data-pvp-map]').forEach((b) => {
+        b.addEventListener('click', () => {
+          selectedMapId = (b as HTMLElement).dataset.pvpMap as MapId;
+          render();
+        });
+      });
+      this.hostEl.querySelector('#ai-add-a-btn')?.addEventListener('click', () => {
+        const cid = (this.hostEl.querySelector('#ai-add-a') as HTMLSelectElement).value as ShipClassId;
+        if (aiRoster.teamA.length < 10) {
+          aiRoster.teamA.push(cid);
+          render();
+        }
+      });
+      this.hostEl.querySelector('#ai-add-b-btn')?.addEventListener('click', () => {
+        const cid = (this.hostEl.querySelector('#ai-add-b') as HTMLSelectElement).value as ShipClassId;
+        if (aiRoster.teamB.length < 10) {
+          aiRoster.teamB.push(cid);
+          render();
+        }
+      });
+      this.hostEl.querySelectorAll('[data-ai-rm-a]').forEach((b) => {
+        b.addEventListener('click', () => {
+          aiRoster.teamA.splice(Number((b as HTMLElement).dataset.aiRmA), 1);
+          render();
+        });
+      });
+      this.hostEl.querySelectorAll('[data-ai-rm-b]').forEach((b) => {
+        b.addEventListener('click', () => {
+          aiRoster.teamB.splice(Number((b as HTMLElement).dataset.aiRmB), 1);
+          render();
+        });
+      });
+      this.hostEl.querySelector('#hub-start-vs-ai-btn')?.addEventListener('click', () => {
+        this.closeModal();
+        this.callbacks.onStartVsAIDeploy(selectedMapId, {
+          teamA: [...aiRoster.teamA],
+          teamB: [...aiRoster.teamB],
+        });
+      });
+
+      this.hostEl.querySelector('#pvp-goto-login-btn')?.addEventListener('click', () => this.openAccountModal());
+      this.hostEl.querySelector('#pvp-refresh-btn')?.addEventListener('click', () => void refreshRooms());
+      this.hostEl.querySelector('#pvp-open-create-btn')?.addEventListener('click', () => {
+        pvpSubView = 'create';
+        render();
+      });
+      this.hostEl.querySelector('#pvp-back-lobby-btn')?.addEventListener('click', () => {
+        pvpSubView = 'lobby';
+        void refreshRooms();
+      });
+
+      this.hostEl.querySelector('#pvp-code-find-btn')?.addEventListener('click', async () => {
+        const code = (this.hostEl.querySelector('#pvp-code-search') as HTMLInputElement).value.trim();
+        if (!code) return;
+        try {
+          foundRoomByCode = await this.client.findRoomByCode(code);
+          statusMsg = `已找到房间 ${foundRoomByCode.code}（${foundRoomByCode.name}）`;
+          statusErr = false;
+        } catch (e: any) {
+          foundRoomByCode = null;
+          statusMsg = e.message;
+          statusErr = true;
+        }
+        render();
+      });
+
+      this.hostEl.querySelectorAll('[data-join-room]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const el = b as HTMLElement;
+          const rid = el.dataset.joinRoom!;
+          const needPw = el.dataset.needPw === '1';
+          const pw = needPw ? window.prompt('该房间已设密码，请输入房间密码：') ?? '' : '';
+          if (needPw && !pw) return;
+          try {
+            const res = await this.client.joinRoom(rid, pw);
+            this.closeModal();
+            this.callbacks.onJoinOnlineRoom(res.room, res.fleet);
+          } catch (e: any) {
+            statusMsg = e.message;
+            statusErr = true;
+            render();
+          }
+        });
+      });
+
+      this.hostEl.querySelector('#cr-submit-btn')?.addEventListener('click', async () => {
+        const name = (this.hostEl.querySelector('#cr-name') as HTMLInputElement).value.trim();
+        const mapId = (this.hostEl.querySelector('#cr-map') as HTMLSelectElement).value as MapId;
+        const password = (this.hostEl.querySelector('#cr-pass') as HTMLInputElement).value;
+        const hidden = (this.hostEl.querySelector('#cr-hidden') as HTMLInputElement).checked;
+        const maxShipsPerFleet = Math.min(
+          serverLimits.maxShipsPerFleet,
+          Math.max(1, Number((this.hostEl.querySelector('#cr-max-ships') as HTMLInputElement).value) || 5)
+        );
+        const maxTotalTons = Math.min(
+          serverLimits.maxTotalTons,
+          Math.max(5000, Number((this.hostEl.querySelector('#cr-max-tons') as HTMLInputElement).value) || serverLimits.maxTotalTons)
+        );
+        const allowedCategories: ShipCategory[] = [];
+        const maxPerCategory: Record<string, number> = {};
+        for (const c of ALL_CATS) {
+          const chk = this.hostEl.querySelector(`[data-cr-cat="${c.id}"]`) as HTMLInputElement | null;
+          const inp = this.hostEl.querySelector(`[data-cr-cat-max="${c.id}"]`) as HTMLInputElement | null;
+          const srvMax = serverLimits.maxPerCategory[c.id] ?? serverLimits.maxShipsPerFleet;
+          if (chk?.checked && serverLimits.allowedCategories.includes(c.id)) {
+            allowedCategories.push(c.id);
+          }
+          maxPerCategory[c.id] = Math.min(srvMax, Math.max(0, Number(inp?.value ?? srvMax)));
+        }
+        const allowedUnitTypes: PVPExtraUnitType[] = [];
+        const maxPerUnitType: Record<string, number> = {};
+        const srvUnits = serverLimits.allowedUnitTypes ?? PVP_EXTRA_UNITS.map((x) => x.id);
+        for (const u of PVP_EXTRA_UNITS) {
+          const chk = this.hostEl.querySelector(`[data-cr-unit="${u.id}"]`) as HTMLInputElement | null;
+          const inp = this.hostEl.querySelector(`[data-cr-unit-max="${u.id}"]`) as HTMLInputElement | null;
+          const srvMax = serverLimits.maxPerUnitType?.[u.id] ?? u.defaultMax;
+          if (chk?.checked && srvUnits.includes(u.id)) {
+            allowedUnitTypes.push(u.id);
+          }
+          maxPerUnitType[u.id] = Math.min(srvMax, Math.max(0, Number(inp?.value ?? srvMax)));
+        }
+        try {
+          const res = await this.client.createRoom({
+            name,
+            mapId,
+            password,
+            hidden,
+            hostLimits: {
+              maxShipsPerFleet,
+              maxTotalTons,
+              allowedCategories,
+              maxPerCategory,
+              allowedShipIds: [],
+              allowedUnitTypes,
+              maxPerUnitType,
+            },
+          });
+          this.closeModal();
+          this.callbacks.onJoinOnlineRoom(res.room, res.fleet);
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
+      });
+
+      this.hostEl.querySelector('#hub-close-btn')?.addEventListener('click', () => this.closeModal());
+    };
+
+    render();
+  }
+
+  // =========================================================================
+  // 4. ONLINE PVP ROOM LOBBY OVERLAY (Fleet Picking + Ready + Chat)
+  // =========================================================================
+  public renderOnlineRoomLobby(
+    state: PVPRoomState,
+    myFleet: FleetSide,
+    chatLines: Array<{ fleet: FleetSide; sender: string; text: string }>,
+    handlers: {
+      onUpdateRoster: (roster: ShipClassId[]) => void;
+      onToggleReady: (ready: boolean) => void;
+      onSendChat: (text: string) => void;
+      onLeave: () => void;
+    }
+  ): void {
+    const me = myFleet === 'teamA' ? state.teamA : state.teamB;
+    const opp = myFleet === 'teamA' ? state.teamB : state.teamA;
+    const myRoster = me?.roster ?? [];
+    const lim = state.limits;
+    const validationErr = validateRosterLimits(myRoster, lim);
+    const myTons = myRoster.reduce((acc, c) => acc + getShipTons(c), 0);
+    const allowedShips = SHIP_CATALOG.filter((s) => lim.allowedCategories.includes(s.category));
+
+    this.hostEl.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-card online-card" style="max-width:900px">
+          <div class="modal-title" style="color:#f8fafc">
+            ⚔ 联机对战房间：${state.name}
+            <span class="cat-pill" style="background:rgba(250,204,21,0.25);color:#fde68a;font-size:13px;margin-left:8px">房间码: ${state.code}</span>
+            ${state.hidden ? '<span class="cat-pill" style="background:rgba(168,85,247,0.3);color:#e9d5ff">隐藏房</span>' : ''}
+          </div>
+          <div class="modal-subtitle">
+            地图: ${state.mapId} · 舰队限制: ≤${lim.maxShipsPerFleet}艘 / ≤${Math.round(lim.maxTotalTons / 1000)}kt · 舰种: ${lim.allowedCategories.join('/')}
+            <br />
+            <span style="color:#fde68a">
+              两栖/陆空限制: ${PVP_EXTRA_UNITS.map((u) => {
+                const ok = !lim.allowedUnitTypes || lim.allowedUnitTypes.includes(u.id);
+                const cap = lim.maxPerUnitType?.[u.id] ?? u.defaultMax;
+                const label = u.name.replace(/^\S+\s+/, '');
+                return ok && cap > 0 ? `${label}≤${cap}` : `${label}禁用`;
+              }).join(' · ')}
+            </span>
+          </div>
+
+          ${validationErr ? `<div class="online-banner err">⚠ ${validationErr}</div>` : ''}
+
+          <div class="pvp-ai-rosters" style="margin-top:8px">
+            <div class="pvp-roster-col">
+              <div style="font-weight:700;color:${myFleet === 'teamA' ? '#ff8a70' : '#7dd3fc'};margin-bottom:6px">
+                你的舰队 (${myFleet === 'teamA' ? '红方·房主' : '蓝方·挑战者'} · ${myRoster.length}/${lim.maxShipsPerFleet}艘 · ${Math.round(myTons / 1000)}/${Math.round(lim.maxTotalTons / 1000)}kt)
+              </div>
+              <div style="display:flex;gap:6px;margin-bottom:8px">
+                <select id="rm-add-ship" class="online-input" style="flex:1">
+                  ${allowedShips.map((s) => `<option value="${s.classId}">[${s.category}] ${s.nameCn} (${Math.round(getShipTons(s.classId) / 1000)}kt)</option>`).join('')}
+                </select>
+                <button class="ctrl-btn" id="rm-add-btn" ${me?.ready ? 'disabled' : ''}>+添加</button>
+              </div>
+              <div class="pvp-chips">
+                ${myRoster
+                  .map(
+                    (cid, idx) =>
+                      `<span class="pvp-chip ${myFleet === 'teamA' ? 'red' : 'blue'}">[${getShipCategory(cid)}] ${SHIP_CATALOG.find((s) => s.classId === cid)?.nameCn ?? cid} ${me?.ready ? '' : `<button data-rm-ship="${idx}">×</button>`}</span>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div class="pvp-roster-col">
+              <div style="font-weight:700;color:${myFleet === 'teamA' ? '#7dd3fc' : '#ff8a70'};margin-bottom:6px">
+                对手状态：${opp ? `${opp.username} ${opp.ready ? '✅ 已准备' : '⏳ 选舰中'}` : '⏳ 等待对手通过房间列表或房间码加入...'}
+              </div>
+              <div class="pvp-chips" style="margin-bottom:10px">
+                ${
+                  opp
+                    ? opp.roster
+                        .map(
+                          (cid) =>
+                            `<span class="pvp-chip ${myFleet === 'teamA' ? 'blue' : 'red'}">${SHIP_CATALOG.find((s) => s.classId === cid)?.nameCn ?? cid}</span>`
+                        )
+                        .join('')
+                    : '<div class="fleet-empty">将房间码 <strong>' + state.code + '</strong> 发给好友即可加入！</div>'
+                }
+              </div>
+              <div class="online-box" style="padding:8px">
+                <div style="max-height:95px;overflow-y:auto;font-size:12px;margin-bottom:6px" id="rm-chat-box">
+                  ${chatLines.map((c) => `<div><strong style="color:${c.fleet === 'teamA' ? '#ff8a70' : '#7dd3fc'}">${c.sender}:</strong> ${c.text}</div>`).join('') || '<small style="color:#7c9bb8">房间聊天室</small>'}
+                </div>
+                <div style="display:flex;gap:6px">
+                  <input id="rm-chat-inp" class="online-input" placeholder="发送消息..." style="flex:1;padding:4px 8px" />
+                  <button class="ctrl-btn" id="rm-chat-send">发送</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="modal-actions" style="margin-top:14px">
+            <button class="secondary-btn" id="rm-leave-btn">退出房间</button>
+            <button class="primary-restart" id="rm-ready-btn" ${validationErr ? 'disabled' : ''}>
+              ${me?.ready ? '❌ 取消准备' : '✅ 准备就绪（双方就绪后进入自由部署）'}
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.hostEl.querySelector('#rm-add-btn')?.addEventListener('click', () => {
+      const cid = (this.hostEl.querySelector('#rm-add-ship') as HTMLSelectElement).value as ShipClassId;
+      const next = [...myRoster, cid];
+      const err = validateRosterLimits(next, lim);
+      if (err) {
+        this.showToast(err, true);
+        return;
+      }
+      handlers.onUpdateRoster(next);
+    });
+
+    this.hostEl.querySelectorAll('[data-rm-ship]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const idx = Number((b as HTMLElement).dataset.rmShip);
+        const next = myRoster.filter((_, i) => i !== idx);
+        handlers.onUpdateRoster(next);
+      });
+    });
+
+    this.hostEl.querySelector('#rm-ready-btn')?.addEventListener('click', () => {
+      handlers.onToggleReady(!(me?.ready ?? false));
+    });
+
+    this.hostEl.querySelector('#rm-chat-send')?.addEventListener('click', () => {
+      const inp = this.hostEl.querySelector('#rm-chat-inp') as HTMLInputElement;
+      if (inp.value.trim()) {
+        handlers.onSendChat(inp.value.trim());
+        inp.value = '';
+      }
+    });
+
+    this.hostEl.querySelector('#rm-leave-btn')?.addEventListener('click', () => handlers.onLeave());
+  }
+
+  // =========================================================================
+  // 5. PRE-BATTLE FREE DEPLOYMENT FLOATING PANEL (Sandbox & PVP)
+  // =========================================================================
+  public showDeploymentPanel(opts: {
+    title: string;
+    subtitle: string;
+    myFleet: FleetSide;
+    restrictToFaction: boolean;
+    teamA: ShipDeploymentPose[];
+    teamB: ShipDeploymentPose[];
+    selected: { fleet: FleetSide; idx: number } | null;
+    waitingOpponent: boolean;
+    onSelect: (fleet: FleetSide, idx: number) => void;
+    onRotate: (deltaRad: number) => void;
+    onAutoArrange: () => void;
+    onConfirm: () => void;
+    onCancel: () => void;
+  }): void {
+    this.deployPanelEl.style.display = 'block';
+    const renderFleetList = (fleet: FleetSide, list: ShipDeploymentPose[]) => {
+      if (opts.restrictToFaction && fleet !== opts.myFleet) return '';
+      return `
+        <div class="dep-group-title" style="color:${fleet === 'teamA' ? '#ff8a70' : '#7dd3fc'}">
+          ${fleet === 'teamA' ? '🔴 红方待部署战舰' : '🔵 蓝方待部署战舰'} (${list.length})
+        </div>
+        ${list
+          .map((p, idx) => {
+            const active = opts.selected?.fleet === fleet && opts.selected?.idx === idx;
+            const name = SHIP_CATALOG.find((s) => s.classId === p.classId)?.nameCn ?? p.classId;
+            return `
+              <button class="dep-ship-item ${active ? 'active' : ''}" data-dep-f="${fleet}" data-dep-i="${idx}">
+                <span>#${idx + 1} ${name}</span>
+                <small>(${p.x}, ${p.z})</small>
+              </button>`;
+          })
+          .join('')}`;
+    };
+
+    this.deployPanelEl.innerHTML = `
+      <div class="dep-title">${opts.title}</div>
+      <div class="dep-sub">${opts.subtitle}</div>
+      <div class="dep-list">
+        ${renderFleetList('teamA', opts.teamA)}
+        ${renderFleetList('teamB', opts.teamB)}
+      </div>
+      <div class="dep-tools">
+        <button class="ctrl-btn" id="dep-rot-l">↺ 左转 (Q)</button>
+        <button class="ctrl-btn" id="dep-rot-r">↻ 右转 (E)</button>
+        <button class="ctrl-btn" id="dep-auto">📐 自动列阵</button>
+      </div>
+      <div class="dep-actions">
+        <button class="primary-restart" id="dep-confirm" style="flex:1;padding:8px 12px;font-size:13px" ${opts.waitingOpponent ? 'disabled' : ''}>
+          ${opts.waitingOpponent ? '⏳ 已锁定部署，等待对手...' : '⚔ 确认部署并开战'}
+        </button>
+        <button class="ctrl-btn" id="dep-cancel">取消</button>
+      </div>
+    `;
+
+    this.deployPanelEl.querySelectorAll('[data-dep-f]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const el = b as HTMLElement;
+        opts.onSelect(el.dataset.depF as FleetSide, Number(el.dataset.depI));
+      });
+    });
+    this.deployPanelEl.querySelector('#dep-rot-l')?.addEventListener('click', () => opts.onRotate(-Math.PI / 12));
+    this.deployPanelEl.querySelector('#dep-rot-r')?.addEventListener('click', () => opts.onRotate(Math.PI / 12));
+    this.deployPanelEl.querySelector('#dep-auto')?.addEventListener('click', () => opts.onAutoArrange());
+    this.deployPanelEl.querySelector('#dep-confirm')?.addEventListener('click', () => opts.onConfirm());
+    this.deployPanelEl.querySelector('#dep-cancel')?.addEventListener('click', () => opts.onCancel());
+  }
+
+  public hideDeploymentPanel(): void {
+    this.deployPanelEl.style.display = 'none';
+  }
+
+  // =========================================================================
+  // 6. IN-BATTLE RTS COMMAND BAR (Sandbox & PVP Modes)
+  // =========================================================================
+  public updateRTSBar(opts: {
+    visible: boolean;
+    modeLabel: string;
+    selectedCount: number;
+    selectedNames: string[];
+    onSelectAll: () => void;
+    onResumeAI: () => void;
+    onClearSelect: () => void;
+  }): void {
+    if (!opts.visible) {
+      this.rtsBarEl.style.display = 'none';
+      return;
+    }
+    this.rtsBarEl.style.display = 'flex';
+    const selTxt =
+      opts.selectedCount > 0
+        ? `已选 <strong>${opts.selectedCount}</strong> 艘（${opts.selectedNames.slice(0, 3).join('、')}${opts.selectedNames.length > 3 ? '...' : ''}）`
+        : '左键点击己方战舰选中（Shift多选）';
+
+    this.rtsBarEl.innerHTML = `
+      <span class="rts-mode-pill">${opts.modeLabel}</span>
+      <span class="rts-sel-info">${selTxt}</span>
+      <span class="rts-hint">右键海面：航路点移动 · 右键敌舰：集火/航母空袭</span>
+      <div style="display:flex;gap:6px">
+        <button class="ctrl-btn" id="rts-all-btn" style="padding:3px 8px;font-size:11.5px">全选 (A)</button>
+        <button class="ctrl-btn" id="rts-ai-btn" style="padding:3px 8px;font-size:11.5px" ${opts.selectedCount === 0 ? 'disabled' : ''}>恢复AI (S)</button>
+        <button class="ctrl-btn" id="rts-clr-btn" style="padding:3px 8px;font-size:11.5px" ${opts.selectedCount === 0 ? 'disabled' : ''}>取消 (Esc)</button>
+      </div>
+    `;
+
+    this.rtsBarEl.querySelector('#rts-all-btn')?.addEventListener('click', () => opts.onSelectAll());
+    this.rtsBarEl.querySelector('#rts-ai-btn')?.addEventListener('click', () => opts.onResumeAI());
+    this.rtsBarEl.querySelector('#rts-clr-btn')?.addEventListener('click', () => opts.onClearSelect());
+  }
+}

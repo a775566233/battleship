@@ -40,6 +40,9 @@ export interface HUDCallbacks {
   onOpenFleetSetup: () => void;
   onOpenConfigModal: () => void;
   onOpenSandboxEditor: () => void;
+  onOpenModeHub: () => void;
+  onOpenSavesModal: () => void;
+  onOpenAccountModal: () => void;
   onSandboxBrushChanged: () => void;
   onSandboxTemplate: (tpl: 'blank' | 'default' | 'iwo_jima') => void;
   onSandboxPlay: (openFleetSetup: boolean) => void;
@@ -99,6 +102,8 @@ export class BattleHUD {
   private pauseBtn!: HTMLButtonElement;
   private ringsBtn!: HTMLButtonElement;
   private xrayBtn!: HTMLButtonElement;
+  private accountBtn!: HTMLButtonElement;
+  private modeHubBtn!: HTMLButtonElement;
 
   // Persistent ship-card DOM refs (in-place updates so clicks NEVER get swallowed by innerHTML rebuild!)
   private cardCache = new Map<
@@ -278,6 +283,13 @@ export class BattleHUD {
     this.xrayBtn.onclick = () => this.callbacks.onToggleXRay();
     actionGroup.appendChild(this.xrayBtn);
 
+    this.modeHubBtn = document.createElement('button');
+    this.modeHubBtn.className = 'ctrl-btn active';
+    this.modeHubBtn.textContent = '🎮 演示模式';
+    this.modeHubBtn.title = '切换演示模式 / 沙盒模式(RTS) / 对战模式(人机与联机PVP)';
+    this.modeHubBtn.onclick = () => this.callbacks.onOpenModeHub();
+    actionGroup.appendChild(this.modeHubBtn);
+
     const setupBtn = document.createElement('button');
     setupBtn.className = 'ctrl-btn';
     setupBtn.textContent = '⚓ 编队/地图';
@@ -296,11 +308,35 @@ export class BattleHUD {
     sandboxBtn.onclick = () => this.callbacks.onOpenSandboxEditor();
     actionGroup.appendChild(sandboxBtn);
 
+    const savesBtn = document.createElement('button');
+    savesBtn.className = 'ctrl-btn';
+    savesBtn.textContent = '💾 存档/导出码';
+    savesBtn.title = '本地无限栏位存档、服务器云端存档与导出码导入导出';
+    savesBtn.onclick = () => this.callbacks.onOpenSavesModal();
+    actionGroup.appendChild(savesBtn);
+
+    this.accountBtn = document.createElement('button');
+    this.accountBtn.className = 'ctrl-btn';
+    this.accountBtn.textContent = '👤 游客模式';
+    this.accountBtn.title = '登录/注册账号、配置服务器地址与管理员后台入口';
+    this.accountBtn.onclick = () => this.callbacks.onOpenAccountModal();
+    actionGroup.appendChild(this.accountBtn);
+
     const restartBtn = document.createElement('button');
     restartBtn.className = 'ctrl-btn restart-btn';
     restartBtn.textContent = '重新开始 (R)';
     restartBtn.onclick = () => this.callbacks.onRestart();
     actionGroup.appendChild(restartBtn);
+  }
+
+  public setAccountStatus(label: string, loggedIn: boolean): void {
+    this.accountBtn.textContent = label;
+    this.accountBtn.classList.toggle('active', loggedIn);
+  }
+
+  public setModeHubLabel(mode: 'demo' | 'sandbox' | 'pvp'): void {
+    this.modeHubBtn.textContent =
+      mode === 'sandbox' ? '🎮 沙盒RTS' : mode === 'pvp' ? '🎮 对战模式' : '🎮 演示模式';
   }
 
   public setActiveCamera(mode: CameraMode): void {

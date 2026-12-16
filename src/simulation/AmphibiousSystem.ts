@@ -13,6 +13,8 @@ import {
   InfantryWeaponType,
   IslandSpec,
   MapConfig,
+  PVPExtraUnitType,
+  PVPLimits,
   SelectableUnitInfo,
   TurretSpec,
 } from '../types';
@@ -247,6 +249,7 @@ export class AmphibiousManager {
 
   private mapConfig: MapConfig | null = null;
   private battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG;
+  private activePVPLimits: PVPLimits | null = null;
   private batteries: CoastalBatteryRuntime[] = [];
   private airfields: AirfieldRuntime[] = [];
   private fortifications: FortificationRuntime[] = [];
@@ -333,29 +336,52 @@ export class AmphibiousManager {
     this.defenderReinforceCount = 0;
   }
 
+  private getUnitCap(ut: PVPExtraUnitType): number {
+    if (!this.activePVPLimits) return Infinity;
+    if (this.activePVPLimits.allowedUnitTypes && !this.activePVPLimits.allowedUnitTypes.includes(ut)) {
+      return 0;
+    }
+    const cap = this.activePVPLimits.maxPerUnitType?.[ut];
+    return typeof cap === 'number' ? Math.max(0, cap) : Infinity;
+  }
+
   public loadMap(
     map: MapConfig,
     battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG,
-    airfieldOverrides: AirfieldOverrideMap = {}
+    airfieldOverrides: AirfieldOverrideMap = {},
+    pvpLimits: PVPLimits | null = null
   ): void {
     this.clear();
     this.mapConfig = map;
     this.battleConfig = battleConfig;
+    this.activePVPLimits = pvpLimits;
     this.defenderReservesLeft = Math.max(0, Math.round(battleConfig.amphibious.defenderReserveUnits));
     // Support island airfields/AA/batteries on non-amphibious historic maps like Midway too!
     if (!map.isAmphibious && map.islands.length === 0) return;
 
     const useExactMapAirCounts = map.id === 'sandbox';
+    const spawnedCounts: Record<string, number> = {};
+    const canSpawn = (ut: PVPExtraUnitType): boolean => {
+      const cap = this.getUnitCap(ut);
+      const cur = spawnedCounts[ut] ?? 0;
+      if (cur >= cap) return false;
+      spawnedCounts[ut] = cur + 1;
+      return true;
+    };
+
     for (const isl of map.islands) {
       for (const cb of isl.coastalBatteries) {
+        if (!canSpawn('coastal_battery')) continue;
         this.spawnCoastalBattery(cb, cb.fleet ?? isl.owner);
       }
       const allAfs = [...(isl.airfield ? [isl.airfield] : []), ...(isl.airfields ?? [])];
       for (const af of allAfs) {
+        if (!canSpawn('airfield')) continue;
         const customLoadout = airfieldOverrides[af.id];
         this.spawnAirfield(af, af.fleet ?? isl.owner, useExactMapAirCounts, customLoadout);
       }
       for (const fort of isl.fortifications ?? []) {
+        if (!canSpawn(fort.type as PVPExtraUnitType)) continue;
         this.spawnFortification(fort, fort.fleet ?? isl.owner);
       }
       for (const cp of isl.capturePoints ?? []) {
@@ -363,7 +389,23 @@ export class AmphibiousManager {
         this.spawnCapturePoint(cp, isl.id, owner);
       }
       for (const g of isl.initialGarrison) {
+        if (!canSpawn(g.type as PVPExtraUnitType)) continue;
         this.spawnGroundUnit(g.type, g.fleet ?? isl.owner, g.x, g.z, g.label, g.weapon);
+      }
+    }
+
+    // Enforce PVP aircraft stock ceiling per island airfield (0 = aviation banned!)
+    const airCap = this.getUnitCap('aircraft');
+    if (Number.isFinite(airCap)) {
+      for (const af of this.airfields) {
+        let rem = airCap;
+        for (const entry of af.stock) {
+          const take = Math.min(entry.count, rem);
+          entry.count = take;
+          rem -= take;
+        }
+        af.stock = af.stock.filter((e) => e.count > 0);
+        this.syncAirfieldRoleTotals(af);
       }
     }
   }
@@ -1401,28 +1443,49 @@ export class AmphibiousManager {
         const targetIslands = this.mapConfig.islands.filter(
           (isl) => isl.owner !== attackerFleet && isl.beaches.length > 0
         );
-        if (targetIslands.length > 0) {
+        if (targetIslands.length > 0 && this.getUnitCap('landing_craft') > 0) {
           const isl = targetIslands[this.wavesDispatched % targetIslands.length];
-          const cargoOrder: GroundUnitType[] = ['infantry', 'tank', 'infantry', 'infantry', 'artillery'];
-          isl.beaches.forEach((beach, idx) => {
-            const outX = beach.x - beach.inwardX;
-            const outZ = beach.z - beach.inwardZ;
-            const outLen = Math.hypot(outX, outZ) || 1;
-            const spawnX = beach.x + (outX / outLen) * 320 + (Math.random() - 0.5) * 55;
-            const spawnZ = beach.z + (outZ / outLen) * 320 + (Math.random() - 0.5) * 55;
-            const cargo = cargoOrder[(this.wavesDispatched + idx) % cargoOrder.length];
-            const weapon =
-              cargo === 'infantry'
-                ? INFANTRY_WEAPON_ROTATION[(this.wavesDispatched * 2 + idx) % INFANTRY_WEAPON_ROTATION.length]
-                : undefined;
-            this.spawnLandingCraft(attackerFleet, spawnX, spawnZ, beach, cargo, weapon);
-          });
-          onLog({
-            time: battleTime,
-            fleet: attackerFleet,
-            severity: 'info',
-            text: `🚤 第 ${this.wavesDispatched} 波两栖登陆艇（携谢尔曼坦克、喷火工兵、迫击炮/手榴弹/机枪班）向 ${isl.name} 抢滩！`,
-          });
+          const rawCargoOrder: GroundUnitType[] = ['infantry', 'tank', 'infantry', 'infantry', 'artillery'];
+          const allowedCargo = rawCargoOrder.filter((gt) => this.getUnitCap(gt as PVPExtraUnitType) > 0);
+          let launchedCount = 0;
+          const lcCap = this.getUnitCap('landing_craft');
+
+          if (allowedCargo.length > 0) {
+            isl.beaches.forEach((beach, idx) => {
+              const curLC = this.landingCraft.filter((l) => l.alive && l.fleet === attackerFleet).length;
+              if (curLC >= lcCap) return;
+              // Pick cargo type that hasn't hit its active ground unit limit
+              let cargo: GroundUnitType | null = null;
+              for (let tryOff = 0; tryOff < allowedCargo.length; tryOff++) {
+                const cand = allowedCargo[(this.wavesDispatched + idx + tryOff) % allowedCargo.length];
+                const curG = this.groundUnits.filter((g) => g.alive && g.fleet === attackerFleet && g.type === cand).length;
+                if (curG < this.getUnitCap(cand as PVPExtraUnitType)) {
+                  cargo = cand;
+                  break;
+                }
+              }
+              if (!cargo) return;
+              const outX = beach.x - beach.inwardX;
+              const outZ = beach.z - beach.inwardZ;
+              const outLen = Math.hypot(outX, outZ) || 1;
+              const spawnX = beach.x + (outX / outLen) * 320 + (Math.random() - 0.5) * 55;
+              const spawnZ = beach.z + (outZ / outLen) * 320 + (Math.random() - 0.5) * 55;
+              const weapon =
+                cargo === 'infantry'
+                  ? INFANTRY_WEAPON_ROTATION[(this.wavesDispatched * 2 + idx) % INFANTRY_WEAPON_ROTATION.length]
+                  : undefined;
+              this.spawnLandingCraft(attackerFleet, spawnX, spawnZ, beach, cargo, weapon);
+              launchedCount++;
+            });
+          }
+          if (launchedCount > 0) {
+            onLog({
+              time: battleTime,
+              fleet: attackerFleet,
+              severity: 'info',
+              text: `🚤 第 ${this.wavesDispatched} 波两栖登陆艇（共 ${launchedCount} 艘）向 ${isl.name} 抢滩！`,
+            });
+          }
         }
       }
     }
@@ -1438,26 +1501,38 @@ export class AmphibiousManager {
         const spawnCP = heldDefenderCPs[this.defenderReinforceCount % heldDefenderCPs.length];
         const batch = Math.min(2, this.defenderReservesLeft);
         this.defenderReservesLeft -= batch;
+        let spawnedDef = 0;
         for (let k = 0; k < batch; k++) {
-          const isTank = k === 0 && this.defenderReinforceCount % 3 === 0;
+          const wantTank = k === 0 && this.defenderReinforceCount % 3 === 0;
+          const curDefTanks = this.groundUnits.filter((g) => g.alive && g.fleet === defenderFleet && g.type === 'tank').length;
+          const curDefInf = this.groundUnits.filter((g) => g.alive && g.fleet === defenderFleet && g.type === 'infantry').length;
+          const canTank = curDefTanks < this.getUnitCap('tank');
+          const canInf = curDefInf < this.getUnitCap('infantry');
           const ang = Math.random() * Math.PI * 2;
           const sx = spawnCP.position.x + Math.cos(ang) * 42;
           const sz = spawnCP.position.z + Math.sin(ang) * 42;
-          if (isTank) {
+          if (wantTank && canTank) {
             this.spawnGroundUnit('tank', defenderFleet, sx, sz, `守岛反击九七式坦克`);
-          } else {
+            spawnedDef++;
+          } else if (canInf) {
             const w = INFANTRY_WEAPON_ROTATION[(this.defenderReinforceCount + k) % INFANTRY_WEAPON_ROTATION.length];
             const wName =
               w === 'flamethrower' ? '喷火反击班' : w === 'mortar' ? '迫击炮支援班' : w === 'grenade' ? '手榴弹敢死班' : '重机枪增援班';
             this.spawnGroundUnit('infantry', defenderFleet, sx, sz, `守岛坑道${wName}`, w);
+            spawnedDef++;
+          } else if (canTank) {
+            this.spawnGroundUnit('tank', defenderFleet, sx, sz, `守岛反击九七式坦克`);
+            spawnedDef++;
           }
         }
-        onLog({
-          time: battleTime,
-          fleet: defenderFleet,
-          severity: 'info',
-          text: `🪖 守军从据点 [${spawnCP.code}] ${spawnCP.name} 地下坑道派出 ${batch} 支预备队反扑（剩余预备队 ${this.defenderReservesLeft}）！`,
-        });
+        if (spawnedDef > 0) {
+          onLog({
+            time: battleTime,
+            fleet: defenderFleet,
+            severity: 'info',
+            text: `🪖 守军从据点 [${spawnCP.code}] ${spawnCP.name} 地下坑道派出 ${spawnedDef} 支预备队反扑（剩余预备队 ${this.defenderReservesLeft}）！`,
+          });
+        }
       }
     }
 

@@ -620,3 +620,145 @@ export interface MapConfig {
   recommendedRoster?: FleetRosterConfig;
 }
 
+// =========================================================================
+// Game Modes, RTS Command, Custom Deployment, Cloud/Local Saves & PVP
+// =========================================================================
+export type GameMode = 'demo' | 'sandbox' | 'pvp';
+
+export type PVPSubMode = 'vs_ai' | 'vs_player';
+
+export interface ShipDeploymentPose {
+  rosterIdx: number;
+  classId: ShipClassId;
+  x: number;
+  z: number;
+  heading: number;
+}
+
+export interface RTSOrder {
+  kind: 'move' | 'attack_ship' | 'air_strike' | 'stop';
+  targetPos?: { x: number; z: number };
+  targetShipId?: string;
+}
+
+export interface SavedConfigPayload {
+  version: 1;
+  mode: GameMode;
+  mapId: MapId;
+  roster: FleetRosterConfig;
+  shipOverrides: ShipOverrideMap;
+  airfieldOverrides: AirfieldOverrideMap;
+  battleConfig: unknown;
+  sandboxMap?: MapConfig;
+  customDeployments?: {
+    teamA: ShipDeploymentPose[];
+    teamB: ShipDeploymentPose[];
+  };
+}
+
+export interface LocalSaveSlot {
+  id: string;
+  name: string;
+  mode: GameMode;
+  description: string;
+  payload: SavedConfigPayload;
+  updatedAt: string;
+}
+
+export interface ServerUser {
+  id: number;
+  username: string;
+  role: 'user' | 'admin';
+  maxSlots: number | null;
+  effectiveMaxSlots: number;
+  usedSlots: number;
+  banned: boolean;
+}
+
+export interface ServerSaveSlot {
+  id: number;
+  userId: number;
+  name: string;
+  mode: GameMode;
+  description: string;
+  payloadJson: string;
+  updatedAt: string;
+}
+
+export interface ExportCodeRecord {
+  code: string;
+  authorName: string;
+  title: string;
+  mode: GameMode;
+  description: string;
+  payloadJson: string;
+  downloads: number;
+  createdAt: string;
+}
+
+export type PVPExtraUnitType =
+  | 'coastal_battery'
+  | 'airfield'
+  | 'pillbox'
+  | 'at_bunker'
+  | 'aa_fort'
+  | 'trench'
+  | 'tank'
+  | 'artillery'
+  | 'infantry'
+  | 'landing_craft'
+  | 'aircraft';
+
+export interface PVPLimits {
+  maxShipsPerFleet: number;
+  maxTotalTons: number;
+  allowedCategories: ShipCategory[];
+  maxPerCategory: Record<string, number>;
+  allowedShipIds: ShipClassId[];
+  /** Extended amphibious, fortification, ground artillery/tank/infantry & aviation unit limits */
+  allowedUnitTypes?: PVPExtraUnitType[];
+  maxPerUnitType?: Record<string, number>;
+}
+
+export interface PVPRoomSummary {
+  id: string;
+  code: string;
+  name: string;
+  mapId: MapId;
+  hasPassword: boolean;
+  hidden: boolean;
+  status: 'waiting' | 'deploying' | 'playing' | 'finished';
+  hostName: string;
+  guestName?: string;
+  playerCount: number;
+  maxPlayers: number;
+  limits: PVPLimits;
+  createdAt: string;
+}
+
+export interface PVPRoomPlayer {
+  userId: number;
+  username: string;
+  fleet: FleetSide;
+  roster: ShipClassId[];
+  deployments: ShipDeploymentPose[];
+  ready: boolean;
+  deployReady: boolean;
+  connected: boolean;
+}
+
+export interface PVPRoomState {
+  id: string;
+  code: string;
+  name: string;
+  mapId: MapId;
+  hidden: boolean;
+  status: 'waiting' | 'deploying' | 'playing' | 'finished';
+  hostUserId: number;
+  limits: PVPLimits;
+  teamA: PVPRoomPlayer | null;
+  teamB: PVPRoomPlayer | null;
+  battleSeed: number;
+}
+
+
