@@ -360,6 +360,45 @@ export interface TurretRuntime {
   aimed: boolean;
 }
 
+export type AircraftHitContext =
+  | 'flak_below'
+  | 'rear_pursuit'
+  | 'head_on'
+  | 'defensive_gun'
+  | 'side_beam';
+
+export type AABatteryTier = 'heavy_aa' | 'medium_aa' | 'close_mg';
+
+export interface AAEmplacement {
+  tier: 'medium_aa' | 'close_mg';
+  /** Normalized longitudinal position along ship hull (-1 stern .. +1 bow) */
+  zNorm: number;
+  /** Port (-1), Center (0), or Starboard (+1) deck mount location */
+  side: -1 | 0 | 1;
+  /** Permanently destroyed by direct blast/fire/explosion (irreversible) */
+  destroyed: boolean;
+  /** Temporary crew-casualty/cover/jamming outage timer in seconds (recoverable when crews re-man) */
+  disabledTimer: number;
+}
+
+export interface AATierSummary {
+  total: number;
+  intact: number;       // not permanently destroyed
+  active: number;       // intact & not currently disabled/jammed
+  tempDisabled: number; // intact but currently pinned/jammed/re-manning
+  destroyed: number;    // permanently destroyed
+  efficiency: number;   // 0..1 combined active ratio after suppression & crew/power
+}
+
+export interface ShipAABatteryState {
+  /** Distributed deck medium AA autocannon mounts (40mm Bofors / 37mm / 25mm) */
+  mediumMounts: AAEmplacement[];
+  /** Distributed close-range AA machine guns (20mm Oerlikon / 12.7mm / 13.2mm) — inner AA bubble ~440m */
+  closeMGMounts: AAEmplacement[];
+  /** Close-range AA MG firing cooldown accumulator */
+  closeMGReloadTimer: number;
+}
+
 export interface ShipStats {
   shotsFired: number;
   mainShots: number;

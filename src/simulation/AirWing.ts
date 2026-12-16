@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import {
   AAFuzeType,
   AircraftAirframeSpec,
+  AircraftHitContext,
   AircraftModelId,
   AircraftModelSpec,
   BattleLogEntry,
@@ -859,8 +860,8 @@ export class AirWingManager {
   ): AirOrdnanceDrop[] {
     const drops: AirOrdnanceDrop[] = [];
 
-    // 1. REAL PHYSICAL ANTI-AIRCRAFT GUNNERY (Turrets aim skyward & fire 3D Contact / Timed / VT shells!)
-    this.updateShipAAGuns(dt, allShips);
+    // 1. REAL PHYSICAL 3-TIER ANTI-AIRCRAFT GUNNERY (Heavy AA + Medium Autocannons + Close AA Machine Guns!)
+    this.updateShipAAGuns(dt, battleTime, allShips, onLog);
 
     // 2. STEP AIRBORNE 3D AA SHELLS & RESOLVE CONTACT / TIMED / VT PROXIMITY FUZES!
     this.stepAAProjectiles(dt, battleTime, getWaveHeight, onLog);
@@ -872,11 +873,18 @@ export class AirWingManager {
   }
 
   /**
-   * Physical Anti-Aircraft Turret Gunnery:
-   * - Each ship's operational AA/DP turrets independently check hostile aircraft within their AA range.
-   * - Computes 3D ballistic lead intercept point and sets historical fuze timers!
+   * Physical 3-Tier Anti-Aircraft Gunnery:
+   * - Tier 1 (Outer ~1100-1350m): Heavy Dual-Purpose AA Guns (timed / VT proximity fuzes)
+   * - Tier 2 (Mid ~650-850m): Medium AA Autocannons (40mm Bofors / 37mm / 25mm contact shells)
+   * - Tier 3 (Inner ~440m): Close-Range AA Machine Guns (20mm Oerlikon / 12.7mm / 13.2mm rapid tracer fire)
+   * - Each tier degrades smoothly in fire rate, density & accuracy as mounts take suppression or local blast damage!
    */
-  private updateShipAAGuns(dt: number, allShips: Battleship[]): void {
+  private updateShipAAGuns(
+    dt: number,
+    battleTime: number,
+    allShips: Battleship[],
+    onLog: (entry: BattleLogEntry) => void
+  ): void {
     // Tick down turret AA reload timers
     for (const [key, timer] of this.turretAAReload.entries()) {
       if (timer - dt <= 0) this.turretAAReload.delete(key);
@@ -909,6 +917,8 @@ export class AirWingManager {
       // Optical director (~±0.26s -> realistic wide flak clouds); Local/Blackout (~±0.62s)
       // AA suppression from enemy strafing/light bombs degrades director tracking & fuze setting!
       const aaSup = ship.aaSuppression;
+      const aaSum = ship.getAABatterySummary();
+      const medEff = aaSum.mediumAA.efficiency;
       const timedFuzeErrorStd =
         (effectiveAAFireControl === 'radar_aa'
           ? 0.18
@@ -934,8 +944,10 @@ export class AirWingManager {
         if (this.turretAAReload.has(key)) continue;
 
         const isLightAA = spec.category === 'light';
-        // Exposed light AA crews (20mm/25mm/40mm) forced to duck during heavy fighter strafing suppression!
-        if (isLightAA && aaSup > 0.52 && Math.random() < (aaSup - 0.35) * 0.68) {
+        // If all distributed medium AA positions are temporarily pinned or destroyed, pause this tier cleanly
+        if (isLightAA && aaSum.mediumAA.active <= 0) continue;
+        // Exposed medium AA crews duck intermittently during heavy strafing suppression
+        if (isLightAA && aaSup > 0.52 && Math.random() < (aaSup - 0.35) * 0.52) {
           this.turretAAReload.set(key, 0.75 + Math.random() * 0.55);
           continue;
         }
@@ -1018,22 +1030,28 @@ export class AirWingManager {
         }
 
         // Fire physical 3D AA shell! Multi-barrel mounts fire faster (e.g. twin 127mm, quad 40mm)
-        // AA suppression sharply slows fire rate (especially exposed light AA mounts!)
+        // Gradual degradation: fire rate & accuracy drop smoothly with surviving/unsuppressed AA battery efficiency!
         const reloadBase = (spec.aaReloadTime ?? 2.5) / (1 + Math.max(0, spec.barrels - 1) * 0.38);
         const powerReloadMult = 0.65 + 0.35 * power;
-        const supReloadMult = 1 + aaSup * (isLightAA ? 2.35 : 0.92);
-        this.turretAAReload.set(key, (reloadBase / powerReloadMult) * supReloadMult * (0.85 + Math.random() * 0.3));
+        const tierRateFactor = isLightAA ? Math.max(0.24, medEff) : 1 / (1 + aaSup * 0.85);
+        this.turretAAReload.set(
+          key,
+          (reloadBase / (powerReloadMult * tierRateFactor)) * (0.85 + Math.random() * 0.3)
+        );
 
         // Pick one barrel tip to spawn tracer/shell cleanly (keeps performance crisp even with large squadrons!)
         const tip = turret.barrelTips[Math.floor(Math.random() * turret.barrelTips.length)];
         const spawnPos = new THREE.Vector3();
         tip.getWorldPosition(spawnPos);
 
-        // Fast-moving / diving aircraft are much harder for AA gunners to track; suppressed crews shoot wildly!
+        // Fast-moving / diving aircraft are harder to track; damaged/suppressed AA crews suffer wider dispersion!
         const targetSpeed = bestPlane.velocity.length();
         const speedPenalty = 1.0 + Math.max(0, targetSpeed - 150) / 360;
-        const supDispMult = 1 + aaSup * (isLightAA ? 1.45 : 0.82);
-        const effectiveDisp = baseAimDispersion * (spec.aaDispersionMult ?? 1.0) * speedPenalty * supDispMult;
+        const degradationDispMult = isLightAA
+          ? 1 + (1 - medEff) * 1.35 + aaSup * 0.65
+          : 1 + aaSup * 0.85;
+        const effectiveDisp =
+          baseAimDispersion * (spec.aaDispersionMult ?? 1.0) * speedPenalty * degradationDispMult;
 
         const jitterYaw = worldYaw + (Math.random() + Math.random() - 1) * effectiveDisp;
         const jitterPitch = Math.max(0.05, pitch + (Math.random() + Math.random() - 1) * effectiveDisp);
@@ -1077,6 +1095,63 @@ export class AirWingManager {
           damage: spec.aaDamage ?? 35,
           mesh,
         });
+      }
+
+      // ===== TIER 3 INNER AA RING: DISTRIBUTED CLOSE-RANGE AA MACHINE GUNS (20mm Oerlikon / 12.7mm / 13.2mm, <=440m) =====
+      if (aaSum.closeMG.active > 0 && ship.aaBattery.closeMGReloadTimer <= 0) {
+        const closeRange = isWWI ? 260 : 440;
+        const closeCeiling = isWWI ? 160 : 275;
+        const nearPlanes: Array<{ plane: AircraftUnit; dist: number }> = [];
+        for (const p of activePlanes) {
+          if (p.fleet === ship.config.fleet || p.position.y > closeCeiling) continue;
+          const d = ship.position.distanceTo(p.position);
+          if (d <= closeRange) nearPlanes.push({ plane: p, dist: d });
+        }
+        if (nearPlanes.length > 0) {
+          const mgEff = aaSum.closeMG.efficiency;
+          // Higher active MG count & efficiency = denser, faster close-range tracer fire!
+          const activeMountScale = Math.min(2.6, Math.sqrt(aaSum.closeMG.active / 4));
+          ship.aaBattery.closeMGReloadTimer =
+            (0.68 / Math.max(0.22, mgEff * activeMountScale)) * (0.8 + Math.random() * 0.4);
+
+          const targetEntry = nearPlanes[Math.floor(Math.random() * Math.min(4, nearPlanes.length))];
+          const activeMGs = ship.aaBattery.closeMGMounts.filter((m) => !m.destroyed && m.disabledTimer <= 0);
+          const mount = activeMGs[Math.floor(Math.random() * activeMGs.length)];
+          if (mount) {
+            const zLocal = mount.zNorm * ship.config.length * 0.45;
+            const xLocal = mount.side * ship.config.beam * 0.36;
+            const sinH = Math.sin(ship.heading);
+            const cosH = Math.cos(ship.heading);
+            const origin = new THREE.Vector3(
+              ship.position.x + sinH * zLocal + cosH * xLocal,
+              ship.config.freeboard + 3.5,
+              ship.position.z + cosH * zLocal - sinH * xLocal
+            );
+            const dir = targetEntry.plane.position.clone().sub(origin).normalize();
+            this.effects.spawnAirTracer(origin, dir, ship.config.fleet, 0xfca5a5);
+
+            // Probabilistic close-range MG burst hit (degrades smoothly with suppression, range & target speed!)
+            const rangeFactor = 1.0 - (targetEntry.dist / closeRange) * 0.65;
+            const hitProb =
+              (isWWI ? 0.05 : 0.14) *
+              mgEff *
+              rangeFactor *
+              Math.min(1.5, activeMountScale * 0.75);
+            if (Math.random() < hitProb) {
+              this.damageAircraft(
+                targetEntry.plane,
+                11 + Math.random() * 10,
+                ship,
+                '近距防空机枪',
+                battleTime,
+                onLog,
+                false,
+                ship.config.fleet,
+                'flak_below'
+              );
+            }
+          }
+        }
       }
     }
   }
@@ -1196,11 +1271,12 @@ export class AirWingManager {
     battleTime: number,
     onLog: (entry: BattleLogEntry) => void,
     isAirToAir = false,
-    killerFleetOverride?: FleetSide
+    killerFleetOverride?: FleetSide,
+    hitContext: AircraftHitContext = 'flak_below'
   ): void {
     if (plane.state === 'crashing') return;
     const isShrapnel = !isAirToAir && weaponTag.includes('炮') && !weaponTag.includes('碰炸');
-    const hit = applyAircraftModularHit(plane.damage, dmg, isShrapnel);
+    const hit = applyAircraftModularHit(plane.damage, dmg, isShrapnel, hitContext);
     this.syncAircraftVisualDamage(plane);
 
     if (hit.fatalReason) {
@@ -1430,7 +1506,8 @@ export class AirWingManager {
             battleTime,
             onLog,
             true,
-            u.fleet
+            u.fleet,
+            'defensive_gun'
           );
         }
       }
@@ -1551,6 +1628,14 @@ export class AirWingManager {
             this.effects.spawnAirTracer(u.position, dirToTarget, u.fleet);
             const fp = u.carrier?.config.airWing?.fighterFirepower ?? u.modelSpec?.firepower ?? 27;
             const fighterName = u.modelName;
+            // Compute real engagement aspect so hit parts reflect tail-chase vs head-on vs deflection beam shots!
+            const targetFwd =
+              targetPlane.velocity.lengthSq() > 1
+                ? targetPlane.velocity.clone().normalize()
+                : new THREE.Vector3(0, 0, 1);
+            const aspectDot = targetFwd.dot(dirToTarget);
+            const hitCtx: AircraftHitContext =
+              aspectDot > 0.42 ? 'rear_pursuit' : aspectDot < -0.42 ? 'head_on' : 'side_beam';
             this.damageAircraft(
               targetPlane,
               fp * (0.65 + Math.random() * 0.55),
@@ -1559,7 +1644,8 @@ export class AirWingManager {
               battleTime,
               onLog,
               true,
-              u.fleet
+              u.fleet,
+              hitCtx
             );
           }
         } else {
@@ -1642,13 +1728,19 @@ export class AirWingManager {
                 this.effects.spawnHitExplosion(sparkPt, 'overpen', 25);
               }
               const strafePow = u.modelSpec?.strafeSuppressionPower ?? 1.0;
+              const strafeLocal = new THREE.Vector3(
+                (Math.random() - 0.5) * suppressTarget.config.beam * 0.7,
+                suppressTarget.config.freeboard + 3,
+                (Math.random() - 0.5) * suppressTarget.config.length * 0.76
+              );
               suppressTarget.applyAASuppression(
                 0.105 * strafePow,
                 battleTime,
                 `${u.modelName} 俯冲扫射`,
                 onLog,
-                true,
-                u.fleet
+                'strafe',
+                u.fleet,
+                strafeLocal
               );
             }
 
@@ -1683,9 +1775,11 @@ export class AirWingManager {
                 barrelLength: 1,
                 turretScale: 1,
               };
+              // Distribute light bombs along target ship's deck from bow AA tubs to stern AA mounts!
+              const hullOffsetZ = (Math.random() - 0.5) * suppressTarget.config.length * 0.76;
               const bombTarget = suppressTarget.position.clone().addScaledVector(suppressTarget.velocity, 0.72);
-              bombTarget.x += (Math.random() - 0.5) * 46;
-              bombTarget.z += (Math.random() - 0.5) * 46;
+              bombTarget.x += Math.sin(suppressTarget.heading) * hullOffsetZ + (Math.random() - 0.5) * 34;
+              bombTarget.z += Math.cos(suppressTarget.heading) * hullOffsetZ + (Math.random() - 0.5) * 34;
               const bombVel = bombTarget.sub(u.position).normalize().multiplyScalar(225);
               drops.push({
                 carrier: u.carrier,
@@ -1867,10 +1961,16 @@ export class AirWingManager {
               barrelLength: 1,
               turretScale: 1,
             };
+            // Distribute dive-bomb aimpoints across bow, turrets, bridge, midship, and stern/flight deck!
             const bombTarget = tPos.clone().addScaledVector(tVel, 0.78);
-            // Realistic WWII dive-bombing dispersion (~38m radius -> ~25-35% direct hits per 8-plane squadron)
-            bombTarget.x += (Math.random() - 0.5) * 44;
-            bombTarget.z += (Math.random() - 0.5) * 44;
+            if (attackingShip) {
+              const alongHull = (Math.random() - 0.5) * attackingShip.config.length * 0.80;
+              bombTarget.x += Math.sin(attackingShip.heading) * alongHull;
+              bombTarget.z += Math.cos(attackingShip.heading) * alongHull;
+            }
+            // Realistic WWII dive-bombing CEP dispersion
+            bombTarget.x += (Math.random() - 0.5) * 38;
+            bombTarget.z += (Math.random() - 0.5) * 38;
             const bombVel = bombTarget.sub(u.position).normalize().multiplyScalar(235);
             drops.push({ carrier: u.carrier, fleet: u.fleet, position: u.position.clone(), velocity: bombVel, spec: bombSpec });
             u.state = 'rtb';
@@ -1878,10 +1978,15 @@ export class AirWingManager {
           }
         } else {
           // Historical Anvil / Pincer Torpedo Attack:
-          // Planes fan out left & right while diving from 215m -> 22m, then level off on final 510m drop line!
+          // Planes fan out left & right while diving from 215m -> 22m, aiming along different hull sections (bow/midship/stern rudder)!
           const torpSpeed = 64;
           const estTime = horizDist / torpSpeed;
-          const leadPt = attackingShip.position.clone().addScaledVector(attackingShip.velocity, estTime * 0.82);
+          const hullSectionBias = ((u.slotIndex % 5) - 2) * 0.16 * attackingShip.config.length;
+          const leadPt = attackingShip.position
+            .clone()
+            .addScaledVector(attackingShip.velocity, estTime * 0.82);
+          leadPt.x += Math.sin(attackingShip.heading) * hullSectionBias;
+          leadPt.z += Math.cos(attackingShip.heading) * hullSectionBias;
 
           if (horizDist > 560) {
             // Swing wide onto anvil flank bearing while descending to sea-skimming altitude

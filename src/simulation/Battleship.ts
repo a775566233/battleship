@@ -1,9 +1,12 @@
 import * as THREE from 'three';
 import {
+  AAEmplacement,
+  AATierSummary,
   BattleLogEntry,
   FleetSide,
   HitOutcome,
   HitZone,
+  ShipAABatteryState,
   ShipConfig,
   ShipStats,
   ShipStatusState,
@@ -86,9 +89,13 @@ export class Battleship {
   public nextWaveRole: 'dive_bomber' | 'torp_bomber' = 'dive_bomber';
   public flightDeckBlocked = false;
 
-  // Anti-Aircraft Fire Suppression (0 = normal full AA efficiency, 1 = heavily suppressed by strafing / light bombs / deck fire!)
+  // Anti-Aircraft Fire Suppression & Distributed 3-Tier AA Array (Heavy AA / Medium Autocannons / Close AA MGs)
   public aaSuppression = 0;
   private aaSuppressedLogCooldown = 0;
+  public aaBattery: ShipAABatteryState;
+
+  // Per-turret longitudinal aim offset along enemy hull axis so salvos naturally disperse bow-to-stern!
+  private turretAimOffsetZ = new Map<string, number>();
 
   // Gunnery ranging bonus (0..0.30)
   private rangingBonus = 0;
@@ -113,6 +120,7 @@ export class Battleship {
 
     this.sinkRollDir = Math.random() < 0.5 ? 1 : -1;
     this.sinkPitchDir = Math.random() < 0.5 ? 1 : -1;
+    this.aaBattery = this.buildDistributedAABattery();
 
     if (config.airWing) {
       this.diveBomberReserve =
@@ -445,60 +453,231 @@ export class Battleship {
     return count;
   }
 
+  private buildDistributedAABattery(): ShipAABatteryState {
+    const isWWI = this.config.era === 'WWI';
+    const cat = this.config.category;
+    const tons = this.config.displacementTons;
+
+    // Historically proportional distributed AA mounts by era, ship class & tonnage:
+    // - WWII BBs/CVs carried dozens of dispersed 40mm/25mm/20mm/12.7mm positions from bow to stern
+    // - DDs/TBs carried only a handful of exposed positions near thin hull plating
+    let medCount = 2;
+    let mgCount = 4;
+    if (isWWI) {
+      medCount = cat === 'BB' || cat === 'BC' ? 2 : 1;
+      mgCount = cat === 'BB' || cat === 'BC' ? 4 : 2;
+    } else if (cat === 'BB' || cat === 'BC') {
+      medCount = tons >= 55000 ? 20 : tons >= 42000 ? 16 : 12;
+      mgCount = tons >= 55000 ? 26 : tons >= 42000 ? 22 : 16;
+    } else if (cat === 'CV') {
+      medCount = tons >= 34000 ? 18 : 14;
+      mgCount = tons >= 34000 ? 24 : 18;
+    } else if (cat === 'CA' || cat === 'CL') {
+      const isAACruiser = this.config.classId === 'atlanta';
+      medCount = isAACruiser ? 14 : tons >= 13000 ? 11 : 8;
+      mgCount = isAACruiser ? 18 : tons >= 13000 ? 14 : 10;
+    } else if (cat === 'DD') {
+      medCount = 4;
+      mgCount = 6;
+    } else {
+      // TB (e.g. S-100)
+      medCount = 2;
+      mgCount = 3;
+    }
+
+    const scatterMounts = (tier: 'medium_aa' | 'close_mg', count: number): AAEmplacement[] => {
+      const out: AAEmplacement[] = [];
+      for (let i = 0; i < count; i++) {
+        const frac = count <= 1 ? 0 : i / (count - 1);
+        const zNorm = -0.82 + frac * 1.60; // spread evenly from stern (-0.82) through bridge (0) to bow (+0.78)
+        const side: -1 | 0 | 1 = i % 3 === 0 ? -1 : i % 3 === 1 ? 1 : 0;
+        out.push({ tier, zNorm, side, destroyed: false, disabledTimer: 0 });
+      }
+      return out;
+    };
+
+    return {
+      mediumMounts: scatterMounts('medium_aa', medCount),
+      closeMGMounts: scatterMounts('close_mg', mgCount),
+      closeMGReloadTimer: 0.4 + Math.random() * 0.4,
+    };
+  }
+
+  public getAABatterySummary(): {
+    heavyAA: AATierSummary;
+    mediumAA: AATierSummary;
+    closeMG: AATierSummary;
+    overallLightEfficiency: number;
+  } {
+    const sup = this.aaSuppression;
+    const crewFactor = 0.45 + 0.55 * this.damage.getCrewRatio();
+    const powerFactor = 0.65 + 0.35 * this.damage.metrics.electricalPower;
+
+    // 1. Heavy AA (all dual-purpose / high-angle turrets with timed or VT proximity AA fuze)
+    const heavyTurrets = this.model.turrets.filter(
+      (t) => t.spec.aaFuze === 'timed' || t.spec.aaFuze === 'vt_proximity'
+    );
+    const hTotal = heavyTurrets.length;
+    const hDestroyed = heavyTurrets.filter((t) => t.destroyed || t.ammoLost).length;
+    const hIntact = hTotal - hDestroyed;
+    const hTempDisabled = heavyTurrets.filter((t) => !t.destroyed && !t.ammoLost && t.jammedTimer > 0).length;
+    const hActive = Math.max(0, hIntact - hTempDisabled);
+    const heavyAA: AATierSummary = {
+      total: hTotal,
+      intact: hIntact,
+      active: hActive,
+      tempDisabled: hTempDisabled,
+      destroyed: hDestroyed,
+      efficiency: hTotal > 0 ? (hActive / hTotal) * (1 - sup * 0.38) * powerFactor : 0,
+    };
+
+    const summarizeList = (list: AAEmplacement[], supPenalty: number): AATierSummary => {
+      const total = list.length;
+      let destroyed = 0;
+      let tempDisabled = 0;
+      for (const m of list) {
+        if (m.destroyed) destroyed++;
+        else if (m.disabledTimer > 0) tempDisabled++;
+      }
+      const intact = total - destroyed;
+      const active = Math.max(0, intact - tempDisabled);
+      const eff = total > 0 ? (active / total) * (1 - sup * supPenalty) * crewFactor : 0;
+      return { total, intact, active, tempDisabled, destroyed, efficiency: THREE.MathUtils.clamp(eff, 0, 1) };
+    };
+
+    // 2. Medium AA autocannons (40mm / 37mm / 25mm) + 3. Close AA MGs (20mm / 12.7mm)
+    const mediumAA = summarizeList(this.aaBattery.mediumMounts, 0.52);
+    const closeMG = summarizeList(this.aaBattery.closeMGMounts, 0.64);
+    const overallLightEfficiency = THREE.MathUtils.clamp(
+      mediumAA.efficiency * 0.6 + closeMG.efficiency * 0.4,
+      0,
+      1
+    );
+
+    return { heavyAA, mediumAA, closeMG, overallLightEfficiency };
+  }
+
   /**
-   * Historical Anti-Aircraft (AA) Fire Suppression:
-   * - Fighter low-altitude strafing runs, light HE bombs, and bomb blasts force exposed AA crews to take cover,
-   *   disrupting fire-control tracking, jamming/damaging open light AA mounts, and slashing AA rate of fire & accuracy!
-   * - Strictly Zero-HP modular/physical: affects suppression state, open mount jamming/integrity, and exposed crew only.
+   * Historical Weapon- & Position-Aware Anti-Aircraft Suppression & Spatial Damage:
+   * - Fighter MG/cannon strafing ('strafe'): forces exposed AA gunners to take cover & wounds crew -> heavy suppression
+   *   and temporary outage ('tempDisabled', recoverable via crew re-manning), almost NEVER permanently destroys steel gun mounts!
+   * - Light fighter bombs ('light_bomb'): small blast zone around impactLocal permanently wrecks 1-2 local close MGs / 0-1 medium mount.
+   * - Heavy bombs / big HE blasts ('heavy_blast'): spatial blast radius around impactLocal permanently destroys nearby mounts
+   *   and damages turrets physically within blast radius, while distant mounts across a large BB/CV stay operational!
    */
   public applyAASuppression(
     amount: number,
     battleTime: number,
     sourceLabel: string,
     onLog: (entry: BattleLogEntry) => void,
-    causeOpenMountDamage = false,
-    attackerFleet?: FleetSide
+    strikeKind: 'strafe' | 'light_bomb' | 'heavy_blast' = 'strafe',
+    attackerFleet?: FleetSide,
+    impactLocal?: THREE.Vector3
   ): void {
     if (this.isSinking()) return;
     const prev = this.aaSuppression;
     this.aaSuppression = Math.min(1, this.aaSuppression + amount);
 
-    if (causeOpenMountDamage) {
-      // Exposed light AA mounts (20mm/25mm/37mm/40mm) take the brunt of strafing & light bomb splinters!
-      const openMounts = this.model.turrets.filter(
-        (t) => !t.destroyed && t.spec.aaFuze && (t.spec.category === 'light' || t.spec.category === 'secondary')
-      );
-      if (openMounts.length > 0) {
-        const picked = openMounts[Math.floor(Math.random() * openMounts.length)];
-        const isLight = picked.spec.category === 'light';
-        if (Math.random() < (isLight ? 0.55 : 0.22)) {
-          picked.jammedTimer = Math.max(picked.jammedTimer, isLight ? 4.5 + Math.random() * 4.0 : 2.5 + Math.random() * 2.5);
+    const halfLen = Math.max(20, this.config.length * 0.5);
+    const zNormHit = impactLocal
+      ? THREE.MathUtils.clamp(impactLocal.z / halfLen, -1, 1)
+      : (Math.random() - 0.5) * 1.5;
+
+    const affectTier = (
+      mounts: AAEmplacement[],
+      radiusZ: number,
+      maxTempDisable: number,
+      disableSecMin: number,
+      disableSecMax: number,
+      maxPermanentDestroy: number,
+      permanentChance: number
+    ) => {
+      const nearby = mounts.filter((m) => !m.destroyed && Math.abs(m.zNorm - zNormHit) <= radiusZ);
+      // Shuffle nearby mounts so hits scatter naturally within the local zone
+      for (let i = nearby.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = nearby[i];
+        nearby[i] = nearby[j];
+        nearby[j] = tmp;
+      }
+      let destroyedSoFar = 0;
+      let disabledSoFar = 0;
+      for (const m of nearby) {
+        if (destroyedSoFar < maxPermanentDestroy && Math.random() < permanentChance) {
+          m.destroyed = true;
+          m.disabledTimer = 0;
+          destroyedSoFar++;
+          continue;
         }
-        if (Math.random() < (isLight ? 0.42 : 0.14)) {
-          picked.integrity = Math.max(0, picked.integrity - (isLight ? 0.22 : 0.08));
-          if (picked.integrity <= 0.05) {
-            picked.integrity = 0;
-            picked.destroyed = true;
-            this.stats.turretsDestroyed++;
+        if (disabledSoFar < maxTempDisable && m.disabledTimer <= 1.0) {
+          m.disabledTimer = disableSecMin + Math.random() * (disableSecMax - disableSecMin);
+          disabledSoFar++;
+        }
+      }
+    };
+
+    if (strikeKind === 'strafe') {
+      // MG/20mm strafing: wounds/pins exposed gunners -> temporary silence, almost never permanently destroys steel gun mounts!
+      affectTier(this.aaBattery.closeMGMounts, 0.36, 2, 6.0, 12.5, 1, 0.04);
+      affectTier(this.aaBattery.mediumMounts, 0.30, 1, 5.0, 10.0, 0, 0);
+      // Minor exposed crew casualties on struck deck area
+      const superComp =
+        this.damage.compartmentMap.get(zNormHit >= 0 ? 'super_fwd' : 'super_aft') ??
+        this.damage.compartments[0];
+      if (superComp) {
+        this.damage.inflictCrewCasualties(superComp, 0.0018 * Math.min(1.5, amount * 2.2));
+      }
+    } else if (strikeKind === 'light_bomb') {
+      // Fighter light HE bomb (60kg-250lb): local splinter zone permanently wrecks 1-2 exposed MGs & 0-1 medium mount
+      affectTier(this.aaBattery.closeMGMounts, 0.30, 3, 7.0, 14.0, 2, 0.65);
+      affectTier(this.aaBattery.mediumMounts, 0.26, 2, 6.0, 12.0, 1, 0.42);
+      if (impactLocal) {
+        for (const t of this.model.turrets) {
+          if (t.destroyed || !t.spec.aaFuze) continue;
+          const d = Math.hypot(t.spec.position[0] - impactLocal.x, t.spec.position[2] - impactLocal.z);
+          if (d <= 26 && t.spec.category === 'light') {
+            t.jammedTimer = Math.max(t.jammedTimer, 5.0 + Math.random() * 4.0);
           }
         }
       }
-      // Minor exposed AA gunner casualties on superstructure deck
       const superComp =
-        this.damage.compartmentMap.get(Math.random() < 0.5 ? 'super_fwd' : 'super_aft') ??
+        this.damage.compartmentMap.get(zNormHit >= 0 ? 'super_fwd' : 'super_aft') ??
         this.damage.compartments[0];
       if (superComp) {
-        this.damage.inflictCrewCasualties(superComp, 0.0022 * Math.min(1.5, amount * 2.5));
+        this.damage.inflictCrewCasualties(superComp, 0.0035);
+      }
+    } else {
+      // Heavy 500kg bomb / large HE blast: destroys local AA emplacements inside blast radius, shocks adjacent mounts
+      affectTier(this.aaBattery.closeMGMounts, 0.38, 4, 8.0, 16.0, 4, 0.78);
+      affectTier(this.aaBattery.mediumMounts, 0.34, 3, 7.0, 14.0, 3, 0.62);
+      if (impactLocal) {
+        for (const t of this.model.turrets) {
+          if (t.destroyed || !t.spec.aaFuze) continue;
+          const d = Math.hypot(t.spec.position[0] - impactLocal.x, t.spec.position[2] - impactLocal.z);
+          if (d <= 28) {
+            const isLight = t.spec.category === 'light';
+            t.jammedTimer = Math.max(t.jammedTimer, isLight ? 7.0 + Math.random() * 5.0 : 4.0 + Math.random() * 4.0);
+            const dmgAmt = (1 - d / 32) * (isLight ? 0.55 : 0.28);
+            t.integrity = Math.max(0, t.integrity - dmgAmt);
+            if (t.integrity <= 0.05) {
+              t.integrity = 0;
+              t.destroyed = true;
+              this.stats.turretsDestroyed++;
+            }
+          }
+        }
       }
     }
 
     if (this.aaSuppression >= 0.42 && (prev < 0.42 || this.aaSuppressedLogCooldown <= 0)) {
       this.aaSuppressedLogCooldown = 16.0;
+      const aaSum = this.getAABatterySummary();
+      const effPct = Math.round(aaSum.overallLightEfficiency * 100);
       onLog({
         time: battleTime,
         fleet: attackerFleet ?? (this.config.fleet === 'teamA' ? 'teamB' : 'teamA'),
         severity: 'hit',
-        text: `⚡ ${sourceLabel} 强力压制 ${this.config.nameCn} 甲板防空火力（防空压制 ${Math.round(this.aaSuppression * 100)}%）！`,
+        text: `⚡ ${sourceLabel} 压制 ${this.config.nameCn} 局部防空阵地（压制 ${Math.round(this.aaSuppression * 100)}% · 近防残余效能 ${effPct}%）！`,
       });
     }
   }
@@ -584,9 +763,25 @@ export class Battleship {
       return events;
     }
 
-    // Tick down AA suppression recovery (gun crews remount after strafing ends; deck fires keep a smoky floor!)
+    // Tick down AA suppression & temporary AA mount outages (crew re-manning recovers pinned stations!)
     if (this.aaSuppressedLogCooldown > 0) {
       this.aaSuppressedLogCooldown = Math.max(0, this.aaSuppressedLogCooldown - dt);
+    }
+    const crewRemanRate = 0.45 + 0.55 * this.damage.getCrewRatio();
+    for (const m of this.aaBattery.mediumMounts) {
+      if (!m.destroyed && m.disabledTimer > 0) m.disabledTimer = Math.max(0, m.disabledTimer - dt * crewRemanRate);
+    }
+    for (const m of this.aaBattery.closeMGMounts) {
+      if (!m.destroyed && m.disabledTimer > 0) m.disabledTimer = Math.max(0, m.disabledTimer - dt * crewRemanRate);
+    }
+    if (this.aaBattery.closeMGReloadTimer > 0) {
+      this.aaBattery.closeMGReloadTimer = Math.max(0, this.aaBattery.closeMGReloadTimer - dt);
+    }
+    // Always tick down temporary turret jams even when no surface enemy is targeted
+    for (const tur of this.model.turrets) {
+      if (!tur.destroyed && tur.jammedTimer > 0) {
+        tur.jammedTimer = Math.max(0, tur.jammedTimer - dt * crewRemanRate);
+      }
     }
     const superFwdFire = this.damage.compartmentMap.get('super_fwd')?.fireIntensity ?? 0;
     const superAftFire = this.damage.compartmentMap.get('super_aft')?.fireIntensity ?? 0;
@@ -760,7 +955,16 @@ export class Battleship {
     if (this.statusState === 'combat' && canFireAtShip) {
       this.rangingBonus = Math.min(0.30, this.rangingBonus + dt * 0.0042);
       const targetCenter = enemy.position.clone().add(new THREE.Vector3(0, enemy.config.freeboard * 0.55, 0));
-      this.updateTurretsAndFire(dt, targetCenter, enemy.velocity, false, events.firedShells);
+      this.updateTurretsAndFire(
+        dt,
+        targetCenter,
+        enemy.velocity,
+        false,
+        events.firedShells,
+        enemy.heading,
+        enemy.config.length,
+        enemy.config.freeboard
+      );
     } else if (this.statusState === 'combat' && groundTarget) {
       this.rangingBonus = Math.min(0.30, this.rangingBonus + dt * 0.0042);
       this.updateTurretsAndFire(dt, groundTarget.position, new THREE.Vector3(), true, events.firedShells);
@@ -774,7 +978,10 @@ export class Battleship {
     targetCenter: THREE.Vector3,
     targetVel: THREE.Vector3,
     isGroundTarget: boolean,
-    firedShells: FiredShellEvent[]
+    firedShells: FiredShellEvent[],
+    targetHeading = 0,
+    targetLength = 0,
+    targetFreeboard = 8
   ): void {
     const shipDist = Math.hypot(
       targetCenter.x - this.position.x,
@@ -806,7 +1013,6 @@ export class Battleship {
       }
 
       if (turret.jammedTimer > 0) {
-        turret.jammedTimer = Math.max(0, turret.jammedTimer - dt);
         turret.inRange = false;
         turret.aimed = false;
         continue;
@@ -847,7 +1053,24 @@ export class Battleship {
       turret.yawGroup.getWorldPosition(muzzleWorld);
       muzzleWorld.y += 2.2 * turret.spec.turretScale;
 
-      const sol = solveBallisticSolution(muzzleWorld, targetCenter, targetVel, turret.spec);
+      // Distribute naval salvo aimpoints naturally along the enemy ship's hull (bow, turrets, bridge, boilers, turbines, stern!)
+      let aimPoint = targetCenter;
+      if (!isGroundTarget && targetLength > 20) {
+        let zFrac = this.turretAimOffsetZ.get(turret.spec.id);
+        if (zFrac === undefined) {
+          zFrac = (Math.random() - 0.5) * 0.78;
+          this.turretAimOffsetZ.set(turret.spec.id, zFrac);
+        }
+        const zOff = zFrac * targetLength;
+        const yOff = (Math.random() - 0.35) * targetFreeboard * 0.55;
+        aimPoint = new THREE.Vector3(
+          targetCenter.x + Math.sin(targetHeading) * zOff,
+          Math.max(1.0, targetCenter.y + yOff),
+          targetCenter.z + Math.cos(targetHeading) * zOff
+        );
+      }
+
+      const sol = solveBallisticSolution(muzzleWorld, aimPoint, targetVel, turret.spec);
       if (!sol.valid) {
         turret.inRange = false;
         turret.aimed = false;
@@ -892,6 +1115,8 @@ export class Battleship {
       if (aimed && turret.reloadTimer <= 0) {
         turret.reloadTimer = turret.spec.reloadTime * (0.94 + Math.random() * 0.12);
         turret.recoilOffset = turret.spec.category === 'main' ? 2.1 : turret.spec.category === 'secondary' ? 0.9 : 0.4;
+        // Shift longitudinal aimpoint across target hull on next salvo so impacts spread realistically bow-to-stern!
+        this.turretAimOffsetZ.set(turret.spec.id, (Math.random() - 0.5) * 0.80);
 
         const effectiveDisp =
           turret.spec.dispersionRad * (1.0 - this.rangingBonus) * fcsMult * listPenalty;
@@ -1430,16 +1655,27 @@ export class Battleship {
       }
     }
 
-    // Aerial bombs hitting deck/superstructure inflict blast shock suppression on exposed AA crews!
+    // Aerial bombs & heavy HE deck/superstructure blasts inflict spatial AA damage & shock suppression!
     if (proj.spec.id.startsWith('lbomb-') || proj.spec.id.startsWith('bomb-')) {
       const isLightBomb = proj.spec.id.startsWith('lbomb-');
       this.applyAASuppression(
-        isLightBomb ? 0.32 : 0.22,
+        isLightBomb ? 0.28 : 0.22,
         battleTime,
         `${proj.spec.label} 爆轰`,
         onLog,
-        true,
-        proj.ownerFleet
+        isLightBomb ? 'light_bomb' : 'heavy_blast',
+        proj.ownerFleet,
+        hitLocal
+      );
+    } else if (proj.spec.shellType === 'HE' && proj.spec.caliberMm >= 150 && (zone === 'superstructure' || zone === 'deck')) {
+      this.applyAASuppression(
+        0.16,
+        battleTime,
+        `${attacker.config.nameCn} ${proj.spec.caliberMm}mm 高爆弹`,
+        onLog,
+        'heavy_blast',
+        proj.ownerFleet,
+        hitLocal
       );
     }
 

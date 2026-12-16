@@ -915,9 +915,31 @@ export class BattleHUD {
         );
       }
     }
+    const aaSum = ship.getAABatterySummary();
     for (const [cat, name] of cats) {
       const s = ship.getWeaponCategorySummary(cat);
       if (s.total === 0) continue;
+      if (cat === 'light') {
+        const effPct = Math.round(aaSum.overallLightEfficiency * 100);
+        const aaTip = `重高炮 ${aaSum.heavyAA.active}/${aaSum.heavyAA.total} | 防空机炮 ${aaSum.mediumAA.active}/${aaSum.mediumAA.total}(毁${aaSum.mediumAA.destroyed}·哑${aaSum.mediumAA.tempDisabled}) | 防空机枪 ${aaSum.closeMG.active}/${aaSum.closeMG.total}(毁${aaSum.closeMG.destroyed}·哑${aaSum.closeMG.tempDisabled})`;
+        let cls = 'ws-out';
+        let txt = `近防 ${effPct}%`;
+        if (aaSum.mediumAA.intact === 0 && aaSum.closeMG.intact === 0) {
+          cls = 'ws-dead';
+          txt = '近防 损毁';
+        } else if (aaSum.mediumAA.active === 0 && aaSum.closeMG.active === 0) {
+          cls = 'ws-arc';
+          txt = '近防 哑火';
+        } else if (s.inRange > 0 && s.firingReady > 0) {
+          cls = 'ws-firing';
+          txt = `近防 开火(${effPct}%)`;
+        } else if (effPct < 65) {
+          cls = 'ws-arc';
+          txt = `近防 降效 ${effPct}%`;
+        }
+        weaponBadgesList.push(`<span class="weapon-status ${cls}" title="${aaTip}">${txt}</span>`);
+        continue;
+      }
       let cls = 'ws-out';
       let txt = `${name} 超距`;
       if (s.operational === 0) {
