@@ -26,7 +26,23 @@ import { getMapConfig, MAP_CATALOG } from '../config/maps';
 import { AmphibiousSummary } from '../simulation/AmphibiousSystem';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG, isCustomAirfieldLoadout } from '../config/battleConfig';
 import { SandboxBrushOptions, SandboxTool } from '../sandbox/SandboxEditor';
+import { createLocalPreset, listLocalPresets } from '../services/StorageManager';
 import { XRayPanel } from './XRayPanel';
+
+export interface PresetModalOptions {
+  title?: string;
+  subtitle?: string;
+  initialName: string;
+  initialConfig: BattleConfig;
+  defaultConfig: BattleConfig;
+  applyLabel?: string;
+  isLoggedIn?: boolean;
+  onSaveToCloud?: (name: string, cfg: BattleConfig) => Promise<void>;
+  onCreateExportCode?: (name: string, cfg: BattleConfig) => Promise<string>;
+  onFetchExportCode?: (code: string) => Promise<{ name: string; config: BattleConfig }>;
+  onApply: (name: string, updated: BattleConfig) => void;
+  onCancel: () => void;
+}
 
 export interface HUDCallbacks {
   onCameraModeChange: (mode: CameraMode) => void;
@@ -44,13 +60,16 @@ export interface HUDCallbacks {
   onSandboxBrushChanged: () => void;
   onSandboxTemplate: (tpl: 'blank' | 'default' | 'iwo_jima') => void;
   onSandboxPlay: (openFleetSetup: boolean) => void;
+  onSandboxEditPreset: () => void;
+  onSandboxSaveOrExport: () => void;
   onSandboxCancel: () => void;
   onStartWithRoster: (
     roster: FleetRosterConfig,
     mapId: MapId,
     startDistanceRange?: { min: number; max: number },
     shipOverrides?: ShipOverrideMap,
-    airfieldOverrides?: AirfieldOverrideMap
+    airfieldOverrides?: AirfieldOverrideMap,
+    preset?: { name: string; config: BattleConfig }
   ) => void;
   onContinueUntilSunk: () => void;
   onRestart: () => void;
@@ -290,29 +309,29 @@ export class BattleHUD {
 
     const cfgBtn = document.createElement('button');
     cfgBtn.className = 'ctrl-btn';
-    cfgBtn.textContent = '⚙ 参数';
-    cfgBtn.title = '全局战场参数与岛屿机场配置';
+    cfgBtn.textContent = '⚙ 预设';
+    cfgBtn.title = '查看或修改当前战场预设';
     cfgBtn.onclick = () => this.callbacks.onOpenConfigModal();
     actionGroup.appendChild(cfgBtn);
 
     const savesBtn = document.createElement('button');
     savesBtn.className = 'ctrl-btn';
     savesBtn.textContent = '💾 存档';
-    savesBtn.title = '本地无限栏位存档、服务器云端存档与导出码导入导出';
+    savesBtn.title = '存档与导出码';
     savesBtn.onclick = () => this.callbacks.onOpenSavesModal();
     actionGroup.appendChild(savesBtn);
 
     const restartBtn = document.createElement('button');
     restartBtn.className = 'ctrl-btn restart-btn';
     restartBtn.textContent = '重开(R)';
-    restartBtn.title = '使用当前编队重新开始本场战斗 (快捷键 R)';
+    restartBtn.title = '重新开始本场战斗 (R)';
     restartBtn.onclick = () => this.callbacks.onRestart();
     actionGroup.appendChild(restartBtn);
 
     const menuBtn = document.createElement('button');
     menuBtn.className = 'ctrl-btn main-menu-btn';
     menuBtn.textContent = '🏠 主菜单';
-    menuBtn.title = '返回《舰队对决》主菜单（切换模式、沙盒、联机PVP、账号与服务器）';
+    menuBtn.title = '返回主菜单';
     menuBtn.onclick = () => this.callbacks.onReturnToMainMenu();
     actionGroup.appendChild(menuBtn);
   }
@@ -574,7 +593,12 @@ export class BattleHUD {
     }
   }
 
-  public showSandboxPanel(brush: SandboxBrushOptions, statsSummary: string, statusMsg?: string): void {
+  public showSandboxPanel(
+    brush: SandboxBrushOptions,
+    statsSummary: string,
+    statusMsg?: string,
+    mapPresetName?: string
+  ): void {
     this.hudChromeEl.classList.add('hud-hidden');
     this.sandboxPanelEl.style.display = 'block';
 
@@ -706,6 +730,8 @@ export class BattleHUD {
       <div class="sb-actions">
         <button class="primary-restart" style="padding:8px 12px;font-size:12.5px" id="sb-play-direct">⚔ 保存并立即开战</button>
         <button class="ctrl-btn" id="sb-play-setup">⚓ 配置舰队后开战</button>
+        <button class="ctrl-btn" id="sb-preset-btn" title="为此自定义地图绑定默认战场预设">⚙ 地图预设：${mapPresetName || '默认'}</button>
+        <button class="ctrl-btn" id="sb-save-export-btn">💾 保存 / 生成导出码</button>
         <button class="ctrl-btn" id="sb-exit-btn">返回</button>
       </div>
     `;
@@ -748,6 +774,8 @@ export class BattleHUD {
     this.sandboxPanelEl.querySelector('#sb-tpl-iwo')?.addEventListener('click', () => this.callbacks.onSandboxTemplate('iwo_jima'));
     this.sandboxPanelEl.querySelector('#sb-play-direct')?.addEventListener('click', () => this.callbacks.onSandboxPlay(false));
     this.sandboxPanelEl.querySelector('#sb-play-setup')?.addEventListener('click', () => this.callbacks.onSandboxPlay(true));
+    this.sandboxPanelEl.querySelector('#sb-preset-btn')?.addEventListener('click', () => this.callbacks.onSandboxEditPreset());
+    this.sandboxPanelEl.querySelector('#sb-save-export-btn')?.addEventListener('click', () => this.callbacks.onSandboxSaveOrExport());
     this.sandboxPanelEl.querySelector('#sb-exit-btn')?.addEventListener('click', () => this.callbacks.onSandboxCancel());
   }
 
@@ -999,13 +1027,30 @@ export class BattleHUD {
     initialStartDist: { min: number; max: number } = { min: 2200, max: 2800 },
     battleCfg: BattleConfig = DEFAULT_BATTLE_CONFIG,
     initialOverrides: ShipOverrideMap = {},
-    initialAirfieldOverrides: AirfieldOverrideMap = {}
+    initialAirfieldOverrides: AirfieldOverrideMap = {},
+    presetOpts?: {
+      activePresetName: string;
+      defaultConfig: BattleConfig;
+      sandboxMapPreset?: { name: string; config: BattleConfig } | null;
+      onFetchPresetByCode?: (code: string) => Promise<{ name: string; config: BattleConfig }>;
+      onOpenCustomPresetEditor?: (
+        curName: string,
+        curCfg: BattleConfig,
+        onDone: (name: string, cfg: BattleConfig) => void,
+        onBack: () => void
+      ) => void;
+    }
   ): void {
     const roster: FleetRosterConfig = {
       teamA: [...initialRoster.teamA],
       teamB: [...initialRoster.teamB],
     };
     let selectedMapId: MapId = initialMapId;
+    let activePresetCfg: BattleConfig = JSON.parse(JSON.stringify(battleCfg));
+    let activePresetName = presetOpts?.activePresetName || '默认预设';
+    let selectedPresetKey = activePresetName === '默认预设' ? 'default' : 'current';
+    let presetMsg = '';
+    let presetErr = false;
     let startDistMin = Math.round(initialStartDist.min);
     let startDistMax = Math.max(startDistMin, Math.round(initialStartDist.max));
     let overrides: ShipOverrideMap = {};
@@ -1161,7 +1206,8 @@ export class BattleHUD {
         selectedMapId,
         { min: finalMin, max: finalMax },
         cleaned,
-        cleanedAf
+        cleanedAf,
+        { name: activePresetName, config: activePresetCfg }
       );
     };
 
@@ -1801,6 +1847,33 @@ export class BattleHUD {
               </div>
             </div>
 
+            <div class="distance-config-bar" style="gap:8px;flex-wrap:wrap">
+              <span class="preset-label">⚙ 战场预设：</span>
+              <select id="setup-preset-sel" class="online-input" style="min-width:190px;padding:4px 8px;font-size:12px">
+                <option value="default" ${selectedPresetKey === 'default' ? 'selected' : ''}>默认预设</option>
+                ${
+                  selectedPresetKey === 'current'
+                    ? `<option value="current" selected>当前预设：${activePresetName}</option>`
+                    : ''
+                }
+                ${
+                  selectedMapId === 'sandbox' && presetOpts?.sandboxMapPreset
+                    ? `<option value="map_bundled" ${selectedPresetKey === 'map_bundled' ? 'selected' : ''}>🗺 地图附带：${presetOpts.sandboxMapPreset.name}</option>`
+                    : ''
+                }
+                ${listLocalPresets()
+                  .map(
+                    (p) =>
+                      `<option value="local:${p.id}" ${selectedPresetKey === `local:${p.id}` ? 'selected' : ''}>${p.isDedicatedPreset ? '⚙' : '💾'} ${p.name}</option>`
+                  )
+                  .join('')}
+              </select>
+              <input id="setup-preset-code" class="online-input" placeholder="输入导出码引用预设" style="width:155px;padding:4px 8px;font-size:12px;text-transform:uppercase" />
+              <button class="ctrl-btn" id="setup-preset-code-btn">引用</button>
+              <button class="ctrl-btn" id="setup-preset-edit-btn">✏ 自定义 / 新建预设</button>
+              ${presetMsg ? `<span style="font-size:11.5px;color:${presetErr ? '#fca5a5' : '#86efac'}">${presetMsg}</span>` : ''}
+            </div>
+
             <div class="fleet-builder-grid">
               <div class="fleet-box fleet-box-a">
                 <div class="fleet-box-title" style="color:#ff6b4a">红方${curMap.isAmphibious ? '进攻登陆舰队' : '舰队'} (${roster.teamA.length}/${maxPerFleet})</div>
@@ -1870,7 +1943,6 @@ export class BattleHUD {
 
             <div class="modal-actions">
               <button class="secondary-btn" style="padding:10px 14px;font-size:13px" id="back-to-menu-from-setup-btn">← 返回主菜单</button>
-              <button class="ctrl-btn" style="padding:10px 14px;font-size:13px" id="open-config-from-setup-btn">⚙ 战场全局参数</button>
               <button class="ctrl-btn tune-fleet-btn" style="padding:10px 15px;font-size:13.5px" id="open-ship-tuning-btn" ${totalSelectedShips === 0 && mapAirfieldCount === 0 ? 'disabled' : ''}>
                 🔧 配置舰船与机场机队${modCount > 0 ? ` (${modCount}项已改)` : ''}
               </button>
@@ -1895,6 +1967,15 @@ export class BattleHUD {
           if (m.recommendedStartDistance) {
             startDistMin = m.recommendedStartDistance;
             startDistMax = m.recommendedStartDistance;
+          }
+          if (selectedMapId === 'sandbox' && presetOpts?.sandboxMapPreset) {
+            activePresetCfg = JSON.parse(JSON.stringify(presetOpts.sandboxMapPreset.config));
+            activePresetName = presetOpts.sandboxMapPreset.name;
+            selectedPresetKey = 'map_bundled';
+            startDistMin = activePresetCfg.simulation.startDistanceMin;
+            startDistMax = activePresetCfg.simulation.startDistanceMax;
+            presetMsg = `已自动应用地图预设「${activePresetName}」`;
+            presetErr = false;
           }
           render();
         });
@@ -2007,8 +2088,72 @@ export class BattleHUD {
         this.callbacks.onReturnToMainMenu();
       });
 
-      this.modalEl.querySelector('#open-config-from-setup-btn')?.addEventListener('click', () => {
-        this.callbacks.onOpenConfigModal();
+      this.modalEl.querySelector('#setup-preset-sel')?.addEventListener('change', (e) => {
+        const val = (e.target as HTMLSelectElement).value;
+        selectedPresetKey = val;
+        if (val === 'default') {
+          activePresetCfg = JSON.parse(JSON.stringify(presetOpts?.defaultConfig ?? DEFAULT_BATTLE_CONFIG));
+          activePresetName = '默认预设';
+          presetMsg = '已切换为默认预设';
+          presetErr = false;
+        } else if (val === 'map_bundled' && presetOpts?.sandboxMapPreset) {
+          activePresetCfg = JSON.parse(JSON.stringify(presetOpts.sandboxMapPreset.config));
+          activePresetName = presetOpts.sandboxMapPreset.name;
+          presetMsg = `已切换为地图预设「${activePresetName}」`;
+          presetErr = false;
+        } else if (val.startsWith('local:')) {
+          const found = listLocalPresets().find((p) => p.id === val.slice(6));
+          if (found) {
+            activePresetCfg = JSON.parse(JSON.stringify(found.config));
+            activePresetName = found.name;
+            presetMsg = `已载入预设「${found.name}」`;
+            presetErr = false;
+          }
+        }
+        startDistMin = activePresetCfg.simulation.startDistanceMin;
+        startDistMax = activePresetCfg.simulation.startDistanceMax;
+        render();
+      });
+
+      this.modalEl.querySelector('#setup-preset-code-btn')?.addEventListener('click', async () => {
+        const code = ((this.modalEl.querySelector('#setup-preset-code') as HTMLInputElement | null)?.value ?? '').trim();
+        if (!code || !presetOpts?.onFetchPresetByCode) return;
+        try {
+          const fetched = await presetOpts.onFetchPresetByCode(code);
+          activePresetCfg = JSON.parse(JSON.stringify(fetched.config));
+          activePresetName = fetched.name;
+          selectedPresetKey = 'current';
+          startDistMin = activePresetCfg.simulation.startDistanceMin;
+          startDistMax = activePresetCfg.simulation.startDistanceMax;
+          presetMsg = `已引用导出码预设「${fetched.name}」`;
+          presetErr = false;
+        } catch (e: any) {
+          presetMsg = e.message || '引用失败';
+          presetErr = true;
+        }
+        render();
+      });
+
+      this.modalEl.querySelector('#setup-preset-edit-btn')?.addEventListener('click', () => {
+        if (presetOpts?.onOpenCustomPresetEditor) {
+          presetOpts.onOpenCustomPresetEditor(
+            activePresetName,
+            activePresetCfg,
+            (newName, newCfg) => {
+              activePresetName = newName;
+              activePresetCfg = JSON.parse(JSON.stringify(newCfg));
+              selectedPresetKey = 'current';
+              startDistMin = activePresetCfg.simulation.startDistanceMin;
+              startDistMax = activePresetCfg.simulation.startDistanceMax;
+              presetMsg = `已应用预设「${newName}」`;
+              presetErr = false;
+              render();
+            },
+            () => render()
+          );
+        } else {
+          this.callbacks.onOpenConfigModal();
+        }
       });
 
       this.modalEl.querySelector('#start-fleet-battle-btn')?.addEventListener('click', () => {
@@ -2024,136 +2169,24 @@ export class BattleHUD {
   }
 
   /**
-   * Visual Parameter Configuration Modal (carriers/airfield plane counts, amphibious settings, theater & damage tuning)
+   * Battle Preset Editor & Manager Modal (edit parameters, load/save local/cloud presets, export/import preset codes)
    */
-  public showConfigModal(
-    cfg: BattleConfig,
-    onSave: (updated: BattleConfig) => void,
-    onResetDefaults: () => void,
-    onCancel: () => void
-  ): void {
-    const workingLoadout: AircraftLoadoutEntry[] = (cfg.airOps.airfieldLoadout ?? []).map((e) => ({
-      modelId: e.modelId,
-      count: e.count,
-    }));
+  public showPresetModal(opts: PresetModalOptions): void {
+    let workingCfg: BattleConfig = JSON.parse(JSON.stringify(opts.initialConfig));
+    let presetName = opts.initialName || '自定义预设';
+    let statusMsg = '';
+    let statusErr = false;
+    let exportedCode = '';
+
     const roleTagCn = (r: string) => (r === 'fighter' ? '制空' : r === 'dive_bomber' ? '俯冲' : '鱼雷');
 
-    const renderGlobalAirfieldRows = () => {
-      const host = this.modalEl.querySelector('#cfg-af-loadout-rows');
-      if (!host) return;
-      if (workingLoadout.length === 0) {
-        host.innerHTML = '<div class="fleet-empty" style="padding:10px">暂无默认驻场机型，请在下方添加</div>';
-        return;
-      }
-      host.innerHTML = workingLoadout
-        .map((e, idx) => {
-          const m = getAircraftModel(e.modelId);
-          return `
-            <div class="cfg-af-row">
-              <span class="cfg-af-name" title="${m.summary}">${m.nameCn} <small>(${roleTagCn(m.role)})</small></span>
-              <div class="cfg-af-ctrl">
-                <input type="number" data-gaf-idx="${idx}" min="0" max="200" step="1" value="${e.count}" />
-                <button class="rm-btn" data-gaf-rm="${idx}" title="移除该机种">×</button>
-              </div>
-            </div>`;
-        })
-        .join('');
-
-      host.querySelectorAll<HTMLInputElement>('[data-gaf-idx]').forEach((inp) => {
-        inp.addEventListener('input', () => {
-          const idx = Number(inp.dataset.gafIdx);
-          const v = Number(inp.value);
-          if (Number.isFinite(v) && workingLoadout[idx]) {
-            workingLoadout[idx].count = Math.max(0, Math.min(200, Math.round(v)));
-          }
-        });
-      });
-
-      host.querySelectorAll('[data-gaf-rm]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const idx = Number((btn as HTMLElement).dataset.gafRm);
-          workingLoadout.splice(idx, 1);
-          renderGlobalAirfieldRows();
-        });
-      });
-    };
-
-    this.modalEl.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal-card config-modal-card">
-          <div class="modal-title" style="color:#f8fafc">⚙ 战场全局参数配置</div>
-          <div class="modal-subtitle">可视化调整岛屿机场默认机种清单、两栖占点节奏、火炮射程与物理毁伤系数</div>
-
-          <div class="config-sections-grid">
-            <div class="config-group">
-              <div class="config-group-title">🏝 岛屿机场默认机种与数量</div>
-              <div id="cfg-af-loadout-rows" class="cfg-af-rows"></div>
-              <div class="cfg-af-add">
-                <select id="cfg-af-add-sel">
-                  ${AIRCRAFT_CATALOG.map(
-                    (m) => `<option value="${m.id}">[${m.nation}·${roleTagCn(m.role)}] ${m.nameCn}</option>`
-                  ).join('')}
-                </select>
-                <input type="number" id="cfg-af-add-cnt" min="1" max="120" step="1" value="12" />
-                <button class="ctrl-btn" id="cfg-af-add-btn" style="padding:4px 8px;font-size:11.5px">+添加</button>
-              </div>
-              <div style="margin-top:8px;font-size:11px;line-height:1.45;color:#8cb4d6">💡 单个战役的各艘航母机种/数量及当前地图岛屿机场，均可在「⚓ 编队/地图 → 🔧 配置舰船与机场机队」中独立设置。</div>
-            </div>
-
-            <div class="config-group">
-              <div class="config-group-title">🏝 两栖夺岛与陆战</div>
-              <label class="config-field"><span>登陆艇波次间隔 (秒)</span><input type="number" id="cfg-wave-sec" min="5" max="60" step="1" value="${cfg.amphibious.landingWaveIntervalSec}" /></label>
-              <label class="config-field"><span>据点占领速度倍率</span><input type="number" id="cfg-cap-spd" min="0.2" max="4.0" step="0.1" value="${cfg.amphibious.captureSpeed}" /></label>
-              <label class="config-field"><span>守岛增援预备队数</span><input type="number" id="cfg-def-res" min="0" max="60" step="1" value="${cfg.amphibious.defenderReserveUnits}" /></label>
-              <div class="config-group-title" style="margin-top:10px">🛡 物理毁伤与船员</div>
-              <label class="config-field"><span>船员伤亡倍率</span><input type="number" id="cfg-crew-sc" min="0.1" max="3.0" step="0.05" value="${cfg.damageRules.crewCasualtyScale}" /></label>
-              <label class="config-field"><span>破口进水速率 (m³/s·m²)</span><input type="number" id="cfg-flood-sc" min="10" max="120" step="2" value="${cfg.damageRules.floodRatePerM2}" /></label>
-              <label class="config-field"><span>直接殉爆概率</span><input type="number" id="cfg-det-ch" min="0" max="0.5" step="0.01" value="${cfg.damageRules.directMagazineDetonationChance}" /></label>
-            </div>
-
-            <div class="config-group">
-              <div class="config-group-title">⚔ 战区规模与火炮射程</div>
-              <label class="config-field"><span>单方最大舰船数</span><input type="number" id="cfg-max-ships" min="1" max="15" step="1" value="${cfg.simulation.maxShipsPerFleet}" /></label>
-              <label class="config-field"><span>全域射程倍率</span><input type="number" id="cfg-range-sc" min="0.5" max="2.5" step="0.05" value="${cfg.simulation.weaponRangeScale}" /></label>
-              <label class="config-field"><span>防空炮拦截半径 (m)</span><input type="number" id="cfg-aa-range" min="300" max="2500" step="50" value="${cfg.simulation.aaRange}" /></label>
-              <label class="config-field"><span>海域战区半径 (m)</span><input type="number" id="cfg-arena-r" min="1500" max="12000" step="100" value="${cfg.ai.arenaRadius}" /></label>
-              <label class="config-field"><span>航母防区外距离 (m)</span><input type="number" id="cfg-cv-standoff" min="1800" max="6500" step="100" value="${cfg.ai.carrierStandoffRange}" /></label>
-              <label class="config-field"><span>初始交战距离下限 (m)</span><input type="number" id="cfg-start-min" min="800" max="8000" step="100" value="${cfg.simulation.startDistanceMin}" /></label>
-              <label class="config-field"><span>初始交战距离上限 (m)</span><input type="number" id="cfg-start-max" min="800" max="8000" step="100" value="${cfg.simulation.startDistanceMax}" /></label>
-            </div>
-          </div>
-
-          <div class="modal-actions">
-            <button class="primary-restart" id="cfg-save-btn">💾 保存并应用</button>
-            <button class="ctrl-btn" style="padding:10px 16px;font-size:13px" id="cfg-reset-btn">↺ 恢复默认</button>
-            <button class="ctrl-btn" style="padding:10px 16px;font-size:13px" id="cfg-cancel-btn">取消</button>
-          </div>
-        </div>
-      </div>
-    `;
-
-    renderGlobalAirfieldRows();
-
-    this.modalEl.querySelector('#cfg-af-add-btn')?.addEventListener('click', () => {
-      const sel = this.modalEl.querySelector('#cfg-af-add-sel') as HTMLSelectElement | null;
-      const cntEl = this.modalEl.querySelector('#cfg-af-add-cnt') as HTMLInputElement | null;
-      if (!sel) return;
-      const modelId = sel.value as AircraftModelId;
-      const cnt = Math.max(1, Math.min(200, Math.round(Number(cntEl?.value ?? 12) || 12)));
-      const existing = workingLoadout.find((e) => e.modelId === modelId);
-      if (existing) existing.count = Math.min(200, existing.count + cnt);
-      else workingLoadout.push({ modelId, count: cnt });
-      renderGlobalAirfieldRows();
-    });
-
-    const num = (id: string, fallback: number, min: number, max: number) => {
-      const el = this.modalEl.querySelector(`#${id}`) as HTMLInputElement | null;
-      const v = el ? Number(el.value) : fallback;
-      return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
-    };
-
-    this.modalEl.querySelector('#cfg-save-btn')?.addEventListener('click', () => {
-      const cleanedLoadout = workingLoadout
+    const readFormConfig = (): BattleConfig => {
+      const num = (id: string, fallback: number, min: number, max: number) => {
+        const el = this.modalEl.querySelector(`#${id}`) as HTMLInputElement | null;
+        const v = el ? Number(el.value) : fallback;
+        return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+      };
+      const cleanedLoadout = (workingCfg.airOps.airfieldLoadout ?? [])
         .filter((e) => e.count > 0)
         .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
       let sumF = 0;
@@ -2162,29 +2195,27 @@ export class BattleHUD {
         if (getAircraftModel(e.modelId).role === 'fighter') sumF += e.count;
         else sumB += e.count;
       }
-
-      const updated: BattleConfig = {
+      const dMin = num('cfg-start-min', workingCfg.simulation.startDistanceMin, 800, 8000);
+      const dMax = Math.max(dMin, num('cfg-start-max', workingCfg.simulation.startDistanceMax, 800, 8000));
+      return {
         simulation: {
-          ...cfg.simulation,
-          maxShipsPerFleet: Math.round(num('cfg-max-ships', cfg.simulation.maxShipsPerFleet, 1, 15)),
-          weaponRangeScale: num('cfg-range-sc', cfg.simulation.weaponRangeScale, 0.5, 2.5),
-          aaRange: num('cfg-aa-range', cfg.simulation.aaRange, 300, 2500),
-          startDistanceMin: num('cfg-start-min', cfg.simulation.startDistanceMin, 800, 8000),
-          startDistanceMax: Math.max(
-            num('cfg-start-min', cfg.simulation.startDistanceMin, 800, 8000),
-            num('cfg-start-max', cfg.simulation.startDistanceMax, 800, 8000)
-          ),
+          ...workingCfg.simulation,
+          maxShipsPerFleet: Math.round(num('cfg-max-ships', workingCfg.simulation.maxShipsPerFleet, 1, 15)),
+          weaponRangeScale: num('cfg-range-sc', workingCfg.simulation.weaponRangeScale, 0.5, 2.5),
+          aaRange: num('cfg-aa-range', workingCfg.simulation.aaRange, 300, 2500),
+          startDistanceMin: dMin,
+          startDistanceMax: dMax,
         },
         ai: {
-          ...cfg.ai,
-          arenaRadius: num('cfg-arena-r', cfg.ai.arenaRadius, 1500, 12000),
-          carrierStandoffRange: num('cfg-cv-standoff', cfg.ai.carrierStandoffRange, 1800, 6500),
+          ...workingCfg.ai,
+          arenaRadius: num('cfg-arena-r', workingCfg.ai.arenaRadius, 1500, 12000),
+          carrierStandoffRange: num('cfg-cv-standoff', workingCfg.ai.carrierStandoffRange, 1800, 6500),
         },
         damageRules: {
-          ...cfg.damageRules,
-          crewCasualtyScale: num('cfg-crew-sc', cfg.damageRules.crewCasualtyScale, 0.1, 3.0),
-          floodRatePerM2: num('cfg-flood-sc', cfg.damageRules.floodRatePerM2, 10, 120),
-          directMagazineDetonationChance: num('cfg-det-ch', cfg.damageRules.directMagazineDetonationChance, 0, 0.5),
+          ...workingCfg.damageRules,
+          crewCasualtyScale: num('cfg-crew-sc', workingCfg.damageRules.crewCasualtyScale, 0.1, 3.0),
+          floodRatePerM2: num('cfg-flood-sc', workingCfg.damageRules.floodRatePerM2, 10, 120),
+          directMagazineDetonationChance: num('cfg-det-ch', workingCfg.damageRules.directMagazineDetonationChance, 0, 0.5),
         },
         airOps: {
           airfieldLoadout: cleanedLoadout,
@@ -2192,24 +2223,280 @@ export class BattleHUD {
           airfieldFighters: sumF,
         },
         amphibious: {
-          landingWaveIntervalSec: num('cfg-wave-sec', cfg.amphibious.landingWaveIntervalSec, 5, 60),
-          captureSpeed: num('cfg-cap-spd', cfg.amphibious.captureSpeed, 0.2, 4.0),
-          defenderReserveUnits: Math.round(num('cfg-def-res', cfg.amphibious.defenderReserveUnits, 0, 60)),
+          landingWaveIntervalSec: num('cfg-wave-sec', workingCfg.amphibious.landingWaveIntervalSec, 5, 60),
+          captureSpeed: num('cfg-cap-spd', workingCfg.amphibious.captureSpeed, 0.2, 4.0),
+          defenderReserveUnits: Math.round(num('cfg-def-res', workingCfg.amphibious.defenderReserveUnits, 0, 60)),
         },
-        ships: { ...cfg.ships },
+        ships: { ...workingCfg.ships },
       };
-      this.hideModal();
-      onSave(updated);
-    });
+    };
 
-    this.modalEl.querySelector('#cfg-reset-btn')?.addEventListener('click', () => {
-      onResetDefaults();
-    });
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
-    this.modalEl.querySelector('#cfg-cancel-btn')?.addEventListener('click', () => {
-      this.hideModal();
-      onCancel();
-    });
+    const render = () => {
+      const localPresets = listLocalPresets();
+      const workingLoadout: AircraftLoadoutEntry[] = (workingCfg.airOps.airfieldLoadout ?? []).map((e) => ({
+        modelId: e.modelId,
+        count: e.count,
+      }));
+      workingCfg.airOps.airfieldLoadout = workingLoadout;
+
+      this.modalEl.innerHTML = `
+        <div class="modal-backdrop">
+          <div class="modal-card config-modal-card">
+            <div class="modal-title" style="color:#f8fafc">${opts.title ?? '⚙ 战场预设'}</div>
+            <div class="modal-subtitle">${opts.subtitle ?? '自定义机场机队、两栖节奏、火炮射程与毁伤参数，可保存为本地/云端预设或生成导出码分享'}</div>
+
+            ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}" style="margin-bottom:10px">${statusMsg}</div>` : ''}
+            ${
+              exportedCode
+                ? `<div class="online-banner ok" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center">
+                    <span>预设导出码：<strong style="font-size:15px;letter-spacing:1px;color:#fde68a">${exportedCode}</strong></span>
+                    <button class="ctrl-btn" id="preset-copy-code-btn">📋 复制</button>
+                  </div>`
+                : ''
+            }
+
+            <div class="distance-config-bar" style="margin-bottom:10px;gap:8px;flex-wrap:wrap">
+              <span class="preset-label">预设名称：</span>
+              <input id="preset-name-input" class="online-input" value="${esc(presetName)}" placeholder="如：高爆快节奏" style="width:170px;padding:4px 8px;font-size:12.5px" />
+              <select id="preset-load-sel" class="online-input" style="min-width:165px;padding:4px 8px;font-size:12px">
+                <option value="">载入已有预设...</option>
+                <option value="default">↺ 默认预设</option>
+                ${localPresets
+                  .map(
+                    (p) => `<option value="local:${p.id}">${p.isDedicatedPreset ? '⚙' : '💾'} ${esc(p.name)}</option>`
+                  )
+                  .join('')}
+              </select>
+              <button class="ctrl-btn" id="preset-load-btn">载入</button>
+              <input id="preset-import-code" class="online-input" placeholder="输入导出码导入" style="width:145px;padding:4px 8px;font-size:12px;text-transform:uppercase" />
+              <button class="ctrl-btn" id="preset-import-btn">导入</button>
+            </div>
+
+            <div class="config-sections-grid">
+              <div class="config-group">
+                <div class="config-group-title">🏝 岛屿机场默认机种与数量</div>
+                <div id="cfg-af-loadout-rows" class="cfg-af-rows"></div>
+                <div class="cfg-af-add">
+                  <select id="cfg-af-add-sel">
+                    ${AIRCRAFT_CATALOG.map(
+                      (m) => `<option value="${m.id}">[${m.nation}·${roleTagCn(m.role)}] ${m.nameCn}</option>`
+                    ).join('')}
+                  </select>
+                  <input type="number" id="cfg-af-add-cnt" min="1" max="120" step="1" value="12" />
+                  <button class="ctrl-btn" id="cfg-af-add-btn" style="padding:4px 8px;font-size:11.5px">+添加</button>
+                </div>
+              </div>
+
+              <div class="config-group">
+                <div class="config-group-title">🏝 两栖夺岛与陆战</div>
+                <label class="config-field"><span>登陆艇波次间隔 (秒)</span><input type="number" id="cfg-wave-sec" min="5" max="60" step="1" value="${workingCfg.amphibious.landingWaveIntervalSec}" /></label>
+                <label class="config-field"><span>据点占领速度倍率</span><input type="number" id="cfg-cap-spd" min="0.2" max="4.0" step="0.1" value="${workingCfg.amphibious.captureSpeed}" /></label>
+                <label class="config-field"><span>守岛增援预备队数</span><input type="number" id="cfg-def-res" min="0" max="60" step="1" value="${workingCfg.amphibious.defenderReserveUnits}" /></label>
+                <div class="config-group-title" style="margin-top:10px">🛡 物理毁伤与船员</div>
+                <label class="config-field"><span>船员伤亡倍率</span><input type="number" id="cfg-crew-sc" min="0.1" max="3.0" step="0.05" value="${workingCfg.damageRules.crewCasualtyScale}" /></label>
+                <label class="config-field"><span>破口进水速率 (m³/s·m²)</span><input type="number" id="cfg-flood-sc" min="10" max="120" step="2" value="${workingCfg.damageRules.floodRatePerM2}" /></label>
+                <label class="config-field"><span>直接殉爆概率</span><input type="number" id="cfg-det-ch" min="0" max="0.5" step="0.01" value="${workingCfg.damageRules.directMagazineDetonationChance}" /></label>
+              </div>
+
+              <div class="config-group">
+                <div class="config-group-title">⚔ 战区规模与火炮射程</div>
+                <label class="config-field"><span>单方最大舰船数</span><input type="number" id="cfg-max-ships" min="1" max="15" step="1" value="${workingCfg.simulation.maxShipsPerFleet}" /></label>
+                <label class="config-field"><span>全域射程倍率</span><input type="number" id="cfg-range-sc" min="0.5" max="2.5" step="0.05" value="${workingCfg.simulation.weaponRangeScale}" /></label>
+                <label class="config-field"><span>防空炮拦截半径 (m)</span><input type="number" id="cfg-aa-range" min="300" max="2500" step="50" value="${workingCfg.simulation.aaRange}" /></label>
+                <label class="config-field"><span>海域战区半径 (m)</span><input type="number" id="cfg-arena-r" min="1500" max="12000" step="100" value="${workingCfg.ai.arenaRadius}" /></label>
+                <label class="config-field"><span>航母防区外距离 (m)</span><input type="number" id="cfg-cv-standoff" min="1800" max="6500" step="100" value="${workingCfg.ai.carrierStandoffRange}" /></label>
+                <label class="config-field"><span>初始交战距离下限 (m)</span><input type="number" id="cfg-start-min" min="800" max="8000" step="100" value="${workingCfg.simulation.startDistanceMin}" /></label>
+                <label class="config-field"><span>初始交战距离上限 (m)</span><input type="number" id="cfg-start-max" min="800" max="8000" step="100" value="${workingCfg.simulation.startDistanceMax}" /></label>
+              </div>
+            </div>
+
+            <div class="modal-actions" style="flex-wrap:wrap">
+              <button class="primary-restart" id="cfg-save-btn">${opts.applyLabel ?? '✅ 应用预设'}</button>
+              <button class="ctrl-btn" style="padding:9px 13px;font-size:12.5px" id="preset-save-local-btn">💾 存为本地预设</button>
+              ${
+                opts.isLoggedIn && opts.onSaveToCloud
+                  ? `<button class="ctrl-btn" style="padding:9px 13px;font-size:12.5px" id="preset-save-cloud-btn">☁ 存为云端预设</button>`
+                  : ''
+              }
+              ${
+                opts.isLoggedIn && opts.onCreateExportCode
+                  ? `<button class="ctrl-btn" style="padding:9px 13px;font-size:12.5px" id="preset-export-code-btn">📤 生成导出码</button>`
+                  : ''
+              }
+              <button class="ctrl-btn" style="padding:9px 13px;font-size:12.5px" id="cfg-reset-btn">↺ 恢复默认</button>
+              <button class="ctrl-btn" style="padding:9px 13px;font-size:12.5px" id="cfg-cancel-btn">取消</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const renderAirfieldRows = () => {
+        const host = this.modalEl.querySelector('#cfg-af-loadout-rows');
+        if (!host) return;
+        if (workingLoadout.length === 0) {
+          host.innerHTML = '<div class="fleet-empty" style="padding:10px">暂无默认驻场机型，请在下方添加</div>';
+          return;
+        }
+        host.innerHTML = workingLoadout
+          .map((e, idx) => {
+            const m = getAircraftModel(e.modelId);
+            return `
+              <div class="cfg-af-row">
+                <span class="cfg-af-name" title="${m.summary}">${m.nameCn} <small>(${roleTagCn(m.role)})</small></span>
+                <div class="cfg-af-ctrl">
+                  <input type="number" data-gaf-idx="${idx}" min="0" max="200" step="1" value="${e.count}" />
+                  <button class="rm-btn" data-gaf-rm="${idx}" title="移除">×</button>
+                </div>
+              </div>`;
+          })
+          .join('');
+        host.querySelectorAll<HTMLInputElement>('[data-gaf-idx]').forEach((inp) => {
+          inp.addEventListener('input', () => {
+            const idx = Number(inp.dataset.gafIdx);
+            const v = Number(inp.value);
+            if (Number.isFinite(v) && workingLoadout[idx]) {
+              workingLoadout[idx].count = Math.max(0, Math.min(200, Math.round(v)));
+            }
+          });
+        });
+        host.querySelectorAll('[data-gaf-rm]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            workingLoadout.splice(Number((btn as HTMLElement).dataset.gafRm), 1);
+            renderAirfieldRows();
+          });
+        });
+      };
+
+      renderAirfieldRows();
+
+      const captureName = () => {
+        const inp = this.modalEl.querySelector('#preset-name-input') as HTMLInputElement | null;
+        if (inp) presetName = inp.value.trim() || '自定义预设';
+      };
+
+      this.modalEl.querySelector('#cfg-af-add-btn')?.addEventListener('click', () => {
+        const sel = this.modalEl.querySelector('#cfg-af-add-sel') as HTMLSelectElement | null;
+        const cntEl = this.modalEl.querySelector('#cfg-af-add-cnt') as HTMLInputElement | null;
+        if (!sel) return;
+        const modelId = sel.value as AircraftModelId;
+        const cnt = Math.max(1, Math.min(200, Math.round(Number(cntEl?.value ?? 12) || 12)));
+        const existing = workingLoadout.find((e) => e.modelId === modelId);
+        if (existing) existing.count = Math.min(200, existing.count + cnt);
+        else workingLoadout.push({ modelId, count: cnt });
+        renderAirfieldRows();
+      });
+
+      this.modalEl.querySelector('#preset-load-btn')?.addEventListener('click', () => {
+        const val = (this.modalEl.querySelector('#preset-load-sel') as HTMLSelectElement | null)?.value ?? '';
+        if (!val) return;
+        exportedCode = '';
+        if (val === 'default') {
+          workingCfg = JSON.parse(JSON.stringify(opts.defaultConfig));
+          presetName = '默认预设';
+          statusMsg = '已载入默认预设';
+          statusErr = false;
+        } else if (val.startsWith('local:')) {
+          const found = listLocalPresets().find((p) => p.id === val.slice(6));
+          if (found) {
+            workingCfg = JSON.parse(JSON.stringify(found.config));
+            presetName = found.name;
+            statusMsg = `已载入本地预设「${found.name}」`;
+            statusErr = false;
+          }
+        }
+        render();
+      });
+
+      this.modalEl.querySelector('#preset-import-btn')?.addEventListener('click', async () => {
+        const code = ((this.modalEl.querySelector('#preset-import-code') as HTMLInputElement | null)?.value ?? '').trim();
+        if (!code || !opts.onFetchExportCode) return;
+        try {
+          const res = await opts.onFetchExportCode(code);
+          workingCfg = JSON.parse(JSON.stringify(res.config));
+          presetName = res.name;
+          exportedCode = '';
+          statusMsg = `已导入导出码预设「${res.name}」`;
+          statusErr = false;
+        } catch (e: any) {
+          statusMsg = e.message || '导入失败';
+          statusErr = true;
+        }
+        render();
+      });
+
+      this.modalEl.querySelector('#preset-copy-code-btn')?.addEventListener('click', () => {
+        if (exportedCode) {
+          void navigator.clipboard?.writeText(exportedCode);
+          statusMsg = `已复制导出码 ${exportedCode}`;
+          statusErr = false;
+          render();
+        }
+      });
+
+      this.modalEl.querySelector('#preset-save-local-btn')?.addEventListener('click', () => {
+        captureName();
+        workingCfg = readFormConfig();
+        createLocalPreset(presetName, '', workingCfg);
+        statusMsg = `已保存为本地预设「${presetName}」`;
+        statusErr = false;
+        render();
+      });
+
+      this.modalEl.querySelector('#preset-save-cloud-btn')?.addEventListener('click', async () => {
+        captureName();
+        workingCfg = readFormConfig();
+        if (!opts.onSaveToCloud) return;
+        try {
+          await opts.onSaveToCloud(presetName, workingCfg);
+          statusMsg = `已保存为云端预设「${presetName}」`;
+          statusErr = false;
+        } catch (e: any) {
+          statusMsg = e.message || '保存失败';
+          statusErr = true;
+        }
+        render();
+      });
+
+      this.modalEl.querySelector('#preset-export-code-btn')?.addEventListener('click', async () => {
+        captureName();
+        workingCfg = readFormConfig();
+        if (!opts.onCreateExportCode) return;
+        try {
+          exportedCode = await opts.onCreateExportCode(presetName, workingCfg);
+          statusMsg = `预设导出码已生成`;
+          statusErr = false;
+        } catch (e: any) {
+          statusMsg = e.message || '生成导出码失败';
+          statusErr = true;
+        }
+        render();
+      });
+
+      this.modalEl.querySelector('#cfg-save-btn')?.addEventListener('click', () => {
+        captureName();
+        const updated = readFormConfig();
+        this.hideModal();
+        opts.onApply(presetName, updated);
+      });
+
+      this.modalEl.querySelector('#cfg-reset-btn')?.addEventListener('click', () => {
+        workingCfg = JSON.parse(JSON.stringify(opts.defaultConfig));
+        presetName = '默认预设';
+        exportedCode = '';
+        statusMsg = '已恢复为默认预设';
+        statusErr = false;
+        render();
+      });
+
+      this.modalEl.querySelector('#cfg-cancel-btn')?.addEventListener('click', () => {
+        this.hideModal();
+        opts.onCancel();
+      });
+    };
+
+    render();
   }
 
   /**

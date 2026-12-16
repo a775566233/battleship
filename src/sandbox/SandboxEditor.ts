@@ -221,11 +221,13 @@ export class SandboxEditor {
     this.rebuildSpawnMarkers();
   }
 
-  public setMap(customMap: MapConfig): void {
+  public setMap(customMap: MapConfig, persist = true): void {
     const cloned = JSON.parse(JSON.stringify(customMap)) as MapConfig;
     cloned.id = 'sandbox';
     this.map = cloned;
-    this.saveMap();
+    if (persist) {
+      this.saveMap();
+    }
     this.rebuildSpawnMarkers();
   }
 

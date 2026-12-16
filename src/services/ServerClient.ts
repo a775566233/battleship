@@ -6,6 +6,7 @@ import {
   PVPLimits,
   PVPRoomState,
   PVPRoomSummary,
+  SaveKind,
   SavedConfigPayload,
   ServerSaveSlot,
   ServerUser,
@@ -20,6 +21,10 @@ export interface RoomWSHandlers {
   onRoomState?: (state: PVPRoomState) => void;
   onBattleStart?: (msg: {
     mapId: MapId;
+    customMapName?: string;
+    customMapJson?: string;
+    presetName?: string;
+    presetJson?: string;
     battleSeed: number;
     teamARoster: ShipClassId[];
     teamBRoster: ShipClassId[];
@@ -93,7 +98,7 @@ export class ServerClient {
     try {
       res = await fetch(`${this.serverUrl}${path}`, { ...opts, headers });
     } catch {
-      throw new Error(`无法连接服务器 (${this.serverUrl})，请确认 BattleshipServer 已启动或检查地址`);
+      throw new Error('无法连接服务器，请检查网络或服务器地址');
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -102,7 +107,7 @@ export class ServerClient {
     return data as T;
   }
 
-  public async checkHealth(): Promise<{ ok: boolean; dbDriver: string; rooms: number; emailEnabled?: boolean }> {
+  public async checkHealth(): Promise<{ ok: boolean }> {
     return this.request('/api/health');
   }
 
@@ -188,7 +193,7 @@ export class ServerClient {
 
   public async createServerSave(
     name: string,
-    mode: GameMode,
+    mode: SaveKind,
     description: string,
     payload: SavedConfigPayload
   ): Promise<ServerSaveSlot> {
@@ -207,7 +212,7 @@ export class ServerClient {
   public async updateServerSave(
     slotId: number,
     name: string,
-    mode: GameMode,
+    mode: SaveKind,
     description: string,
     payload: SavedConfigPayload
   ): Promise<ServerSaveSlot> {
@@ -230,7 +235,7 @@ export class ServerClient {
   // ===== Export Codes (POST requires login; GET works for Guests & Users!) =====
   public async createExportCode(
     title: string,
-    mode: GameMode,
+    mode: SaveKind,
     description: string,
     payload: SavedConfigPayload
   ): Promise<ExportCodeRecord> {
@@ -274,6 +279,10 @@ export class ServerClient {
   public async createRoom(req: {
     name: string;
     mapId: MapId;
+    customMapName?: string;
+    customMapJson?: string;
+    presetName?: string;
+    presetJson?: string;
     password?: string;
     hidden: boolean;
     hostLimits?: Partial<PVPLimits>;

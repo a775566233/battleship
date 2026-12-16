@@ -12,7 +12,7 @@ import { AmphibiousManager } from './simulation/AmphibiousSystem';
 import { SandboxEditor } from './sandbox/SandboxEditor';
 import { RTSController } from './simulation/RTSController';
 import { ServerClient, RoomWSConnection } from './services/ServerClient';
-import { buildDefaultDeployments } from './services/StorageManager';
+import { buildDefaultDeployments, buildPresetPayload, extractPresetConfig } from './services/StorageManager';
 import { Projectile, setBallisticGravity, stepProjectile } from './simulation/Ballistics';
 import { EffectsManager } from './effects/EffectsManager';
 import { BattleHUD } from './ui/BattleHUD';
@@ -24,6 +24,7 @@ import {
   FleetRosterConfig,
   FleetSide,
   GameMode,
+  MapConfig,
   MapId,
   PVPSubMode,
   PVPRoomState,
@@ -67,6 +68,7 @@ class NavalBattleSimulation {
   private battleConfig: BattleConfig = DEFAULT_BATTLE_CONFIG;
   private defaultLoadedConfig: BattleConfig = DEFAULT_BATTLE_CONFIG;
   private userConfigOverride: BattleConfig | null = null;
+  private currentPresetName = '默认预设';
   private currentMapId: MapId = 'open_ocean';
   private currentRoster: FleetRosterConfig = {
     teamA: ['bismarck', 'prinz_eugen'],
@@ -225,6 +227,33 @@ class NavalBattleSimulation {
       onSandboxPlay: (openFleetSetup) => {
         this.exitSandboxMode(openFleetSetup);
       },
+      onSandboxEditPreset: () => {
+        const mapPreset = (this.sandbox.map.defaultPreset as BattleConfig | undefined) ?? this.battleConfig;
+        const mapPresetName = this.sandbox.map.defaultPresetName || this.currentPresetName || '默认预设';
+        this.openPresetEditor({
+          title: '⚙ 地图默认预设',
+          subtitle: '设置此自定义地图的默认战场预设；保存或生成导出码时将随地图一并附带',
+          initialName: mapPresetName,
+          initialConfig: mapPreset,
+          applyLabel: '✅ 绑定为地图默认预设',
+          onApply: (name, cfg) => {
+            this.sandbox.map.defaultPreset = JSON.parse(JSON.stringify(cfg));
+            this.sandbox.map.defaultPresetName = name;
+            this.sandbox.saveMap();
+            this.userConfigOverride = JSON.parse(JSON.stringify(cfg));
+            this.battleConfig = this.userConfigOverride!;
+            this.currentPresetName = name;
+            this.refreshSandboxScene(`✅ 已绑定地图默认预设「${name}」`);
+          },
+          onCancel: () => {},
+        });
+      },
+      onSandboxSaveOrExport: () => {
+        this.sandbox.saveMap();
+        this.currentMapId = 'sandbox';
+        this.currentGameMode = 'sandbox';
+        this.onlinePanels.openSavesModal('export', () => {}, '返回编辑器');
+      },
       onSandboxCancel: () => {
         this.sandbox.setActive(false);
         this.hud.hideSandboxPanel();
@@ -258,7 +287,7 @@ class NavalBattleSimulation {
       onOpenConfigModal: () => {
         this.openGlobalConfigModal(this.inSetupScreen ? 'setup' : 'battle');
       },
-      onStartWithRoster: (roster, mapId, startDistanceRange, shipOverrides, airfieldOverrides) => {
+      onStartWithRoster: (roster, mapId, startDistanceRange, shipOverrides, airfieldOverrides, preset) => {
         this.currentRoster = roster;
         this.currentMapId = mapId;
         this.currentShipOverrides = shipOverrides ? { ...shipOverrides } : {};
@@ -266,6 +295,11 @@ class NavalBattleSimulation {
         this.customDeployments = null;
         if (mapId !== 'sandbox' && this.currentGameMode === 'pvp') {
           this.setGameMode('demo');
+        }
+        if (preset) {
+          this.currentPresetName = preset.name;
+          this.userConfigOverride = JSON.parse(JSON.stringify(preset.config));
+          this.battleConfig = this.userConfigOverride!;
         }
         if (startDistanceRange) {
           const minD = Math.max(800, Math.min(8000, Math.round(startDistanceRange.min)));
@@ -304,6 +338,22 @@ class NavalBattleSimulation {
     this.onlinePanels = new OnlinePanels(hudRoot, this.serverClient, {
       getCurrentPayload: () => this.buildCurrentSavePayload(),
       getCurrentMode: () => this.currentGameMode,
+      getSandboxMap: () => this.sandbox.map,
+      getDefaultBattleConfig: () => this.defaultLoadedConfig,
+      getActivePreset: () => ({ name: this.currentPresetName, config: this.battleConfig }),
+      openCustomPresetEditor: (curName, curCfg, onDone, onCancel) => {
+        this.openPresetEditor({
+          initialName: curName,
+          initialConfig: curCfg,
+          onApply: (name, cfg) => {
+            this.currentPresetName = name;
+            this.userConfigOverride = JSON.parse(JSON.stringify(cfg));
+            this.battleConfig = this.userConfigOverride!;
+            onDone(name, cfg);
+          },
+          onCancel,
+        });
+      },
       applyLoadedPayload: (payload, sourceLabel) => this.applySavedPayload(payload, sourceLabel),
       onAuthChanged: () => this.syncAccountBadge(),
       onSelectMode: (mode) => this.setGameMode(mode),
@@ -313,26 +363,54 @@ class NavalBattleSimulation {
         if (mapId) this.currentMapId = mapId;
         this.openFleetSetupModal();
       },
-      onOpenSandboxTerrain: (baseMapId) => {
+      onOpenSandboxTerrain: (baseMapId, preset) => {
         this.setGameMode('sandbox');
         this.sandbox.loadBaseMap(baseMapId);
+        if (preset) {
+          this.currentPresetName = preset.name;
+          this.userConfigOverride = JSON.parse(JSON.stringify(preset.config));
+          this.battleConfig = this.userConfigOverride!;
+          if (preset.name !== '默认预设' && !this.sandbox.map.defaultPreset) {
+            this.sandbox.map.defaultPreset = JSON.parse(JSON.stringify(preset.config));
+            this.sandbox.map.defaultPresetName = preset.name;
+            this.sandbox.saveMap();
+          }
+        }
         this.enterSandboxMode();
       },
-      onOpenSandboxUnitDeploy: (baseMapId) => {
+      onOpenSandboxUnitDeploy: (baseMapId, preset) => {
         this.setGameMode('sandbox');
         if (baseMapId === 'sandbox') {
           this.currentMapId = 'sandbox';
         } else {
           this.currentMapId = baseMapId;
         }
+        if (preset) {
+          this.currentPresetName = preset.name;
+          this.userConfigOverride = JSON.parse(JSON.stringify(preset.config));
+          this.battleConfig = this.userConfigOverride!;
+        } else if (baseMapId === 'sandbox' && this.sandbox.map.defaultPreset) {
+          this.currentPresetName = this.sandbox.map.defaultPresetName || '地图默认预设';
+          this.userConfigOverride = JSON.parse(JSON.stringify(this.sandbox.map.defaultPreset)) as BattleConfig;
+          this.battleConfig = this.userConfigOverride;
+        }
         this.enterDeploymentPhase(false, 'teamA', this.currentRoster);
       },
-      onStartVsAIDeploy: (mapId, roster) => {
+      onStartVsAIDeploy: (mapId, roster, preset) => {
         this.setGameMode('pvp');
         this.pvpSubMode = 'vs_ai';
         this.pvpMyFleet = 'teamA';
         this.currentMapId = mapId;
         this.currentRoster = roster;
+        if (preset) {
+          this.currentPresetName = preset.name;
+          this.userConfigOverride = JSON.parse(JSON.stringify(preset.config));
+          this.battleConfig = this.userConfigOverride!;
+        } else if (mapId === 'sandbox' && this.sandbox.map.defaultPreset) {
+          this.currentPresetName = this.sandbox.map.defaultPresetName || '地图默认预设';
+          this.userConfigOverride = JSON.parse(JSON.stringify(this.sandbox.map.defaultPreset)) as BattleConfig;
+          this.battleConfig = this.userConfigOverride;
+        }
         this.enterDeploymentPhase(true, 'teamA', roster);
       },
       onJoinOnlineRoom: (roomSummary, myFleet) => {
@@ -492,6 +570,47 @@ class NavalBattleSimulation {
     this.onlinePanels.openMainMenu();
   }
 
+  private fetchPresetByCode = async (code: string): Promise<{ name: string; config: BattleConfig }> => {
+    const rec = await this.serverClient.fetchExportByCode(code);
+    const payload = JSON.parse(rec.payloadJson) as SavedConfigPayload;
+    const cfg = extractPresetConfig(payload);
+    if (!cfg) {
+      throw new Error('该导出码不包含战场预设');
+    }
+    return { name: rec.title || payload.presetName || rec.code, config: cfg };
+  };
+
+  private openPresetEditor(opts: {
+    title?: string;
+    subtitle?: string;
+    initialName: string;
+    initialConfig: BattleConfig;
+    applyLabel?: string;
+    onApply: (name: string, cfg: BattleConfig) => void;
+    onCancel: () => void;
+  }): void {
+    this.hud.showPresetModal({
+      title: opts.title,
+      subtitle: opts.subtitle,
+      initialName: opts.initialName,
+      initialConfig: opts.initialConfig,
+      defaultConfig: this.defaultLoadedConfig,
+      applyLabel: opts.applyLabel,
+      isLoggedIn: this.serverClient.isLoggedIn(),
+      onSaveToCloud: async (name, cfg) => {
+        await this.serverClient.createServerSave(name, 'preset', '', buildPresetPayload(name, cfg));
+        this.syncAccountBadge();
+      },
+      onCreateExportCode: async (name, cfg) => {
+        const rec = await this.serverClient.createExportCode(name, 'preset', '', buildPresetPayload(name, cfg));
+        return rec.code;
+      },
+      onFetchExportCode: this.fetchPresetByCode,
+      onApply: opts.onApply,
+      onCancel: opts.onCancel,
+    });
+  }
+
   private openGlobalConfigModal(returnTo: 'menu' | 'setup' | 'battle'): void {
     this.inSetupScreen = true;
     this.paused = true;
@@ -512,32 +631,33 @@ class NavalBattleSimulation {
       }
     };
 
-    const show = () => {
-      this.hud.showConfigModal(
-        this.battleConfig,
-        (updatedCfg) => {
-          this.userConfigOverride = updatedCfg;
-          this.battleConfig = updatedCfg;
-          if (returnTo === 'menu') {
-            this.onlinePanels.showToast('✅ 全局战场参数已保存');
-          }
-          finish(true);
-        },
-        () => {
-          this.userConfigOverride = null;
-          this.battleConfig = this.defaultLoadedConfig;
-          show();
-        },
-        () => {
-          finish(false);
+    this.openPresetEditor({
+      initialName: this.currentPresetName,
+      initialConfig: this.battleConfig,
+      applyLabel: returnTo === 'menu' ? '✅ 设为当前预设' : '✅ 应用预设',
+      onApply: (name, updatedCfg) => {
+        this.currentPresetName = name;
+        this.userConfigOverride = JSON.parse(JSON.stringify(updatedCfg));
+        this.battleConfig = this.userConfigOverride!;
+        if (returnTo === 'menu') {
+          this.onlinePanels.showToast(`✅ 已选中战场预设「${name}」`);
         }
-      );
-    };
-
-    show();
+        finish(true);
+      },
+      onCancel: () => {
+        finish(false);
+      },
+    });
   }
 
   private openFleetSetupModal(): void {
+    const sbPreset =
+      this.sandbox.map.defaultPreset && typeof this.sandbox.map.defaultPreset === 'object'
+        ? {
+            name: this.sandbox.map.defaultPresetName || `${this.sandbox.map.name || '自定义地图'}默认预设`,
+            config: JSON.parse(JSON.stringify(this.sandbox.map.defaultPreset)) as BattleConfig,
+          }
+        : null;
     this.hud.showFleetSetupModal(
       this.currentRoster,
       this.battleConfig.simulation.maxShipsPerFleet,
@@ -548,7 +668,26 @@ class NavalBattleSimulation {
       },
       this.battleConfig,
       this.currentShipOverrides,
-      this.currentAirfieldOverrides
+      this.currentAirfieldOverrides,
+      {
+        activePresetName: this.currentPresetName,
+        defaultConfig: this.defaultLoadedConfig,
+        sandboxMapPreset: sbPreset,
+        onFetchPresetByCode: this.fetchPresetByCode,
+        onOpenCustomPresetEditor: (curName, curCfg, onDone, onBack) => {
+          this.openPresetEditor({
+            initialName: curName,
+            initialConfig: curCfg,
+            onApply: (name, cfg) => {
+              this.currentPresetName = name;
+              this.userConfigOverride = JSON.parse(JSON.stringify(cfg));
+              this.battleConfig = this.userConfigOverride!;
+              onDone(name, cfg);
+            },
+            onCancel: onBack,
+          });
+        },
+      }
     );
   }
 
@@ -1613,7 +1752,12 @@ class NavalBattleSimulation {
     this.terrain.loadMap(this.sandbox.map);
     this.amphibious.loadMap(this.sandbox.map, this.battleConfig);
     this.sandbox.rebuildSpawnMarkers();
-    this.hud.showSandboxPanel(this.sandbox.brush, this.sandbox.getStatsSummary(), statusMsg);
+    this.hud.showSandboxPanel(
+      this.sandbox.brush,
+      this.sandbox.getStatsSummary(),
+      statusMsg,
+      this.sandbox.map.defaultPresetName
+    );
   }
 
   private exitSandboxMode(openFleetSetup: boolean): void {
@@ -1621,6 +1765,11 @@ class NavalBattleSimulation {
     this.sandbox.setActive(false);
     this.hud.hideSandboxPanel();
     this.currentMapId = 'sandbox';
+    if (this.sandbox.map.defaultPreset && typeof this.sandbox.map.defaultPreset === 'object') {
+      this.userConfigOverride = JSON.parse(JSON.stringify(this.sandbox.map.defaultPreset)) as BattleConfig;
+      this.battleConfig = this.userConfigOverride;
+      this.currentPresetName = this.sandbox.map.defaultPresetName || '地图默认预设';
+    }
     this.inSetupScreen = openFleetSetup;
     this.startNewBattle(openFleetSetup);
   }
@@ -1936,6 +2085,29 @@ class NavalBattleSimulation {
       onRoomState: (state) => {
         this.onlineRoomState = state;
         this.currentMapId = state.mapId;
+        if (state.mapId === 'sandbox' && state.customMapJson) {
+          try {
+            const parsedMap = JSON.parse(state.customMapJson) as MapConfig;
+            this.sandbox.setMap(parsedMap, false);
+            if (!state.presetJson && parsedMap.defaultPreset && typeof parsedMap.defaultPreset === 'object') {
+              this.userConfigOverride = JSON.parse(JSON.stringify(parsedMap.defaultPreset)) as BattleConfig;
+              this.battleConfig = this.userConfigOverride;
+              this.currentPresetName = parsedMap.defaultPresetName || '地图默认预设';
+            }
+          } catch {
+            // ignore malformed custom map JSON
+          }
+        }
+        if (state.presetJson) {
+          try {
+            const parsedPreset = JSON.parse(state.presetJson) as BattleConfig;
+            this.userConfigOverride = parsedPreset;
+            this.battleConfig = parsedPreset;
+            this.currentPresetName = state.presetName || '房间预设';
+          } catch {
+            // ignore malformed preset JSON
+          }
+        }
         if (state.status === 'waiting') {
           this.onlinePanels.renderOnlineRoomLobby(state, myFleet, this.onlineChatLines, {
             onUpdateRoster: (r: ShipClassId[]) => this.onlineWS?.sendRoster(r),
@@ -1960,6 +2132,29 @@ class NavalBattleSimulation {
       },
       onBattleStart: (msg) => {
         this.currentMapId = msg.mapId;
+        if (msg.mapId === 'sandbox' && msg.customMapJson) {
+          try {
+            const parsedMap = JSON.parse(msg.customMapJson) as MapConfig;
+            this.sandbox.setMap(parsedMap, false);
+            if (!msg.presetJson && parsedMap.defaultPreset && typeof parsedMap.defaultPreset === 'object') {
+              this.userConfigOverride = JSON.parse(JSON.stringify(parsedMap.defaultPreset)) as BattleConfig;
+              this.battleConfig = this.userConfigOverride;
+              this.currentPresetName = parsedMap.defaultPresetName || '地图默认预设';
+            }
+          } catch {
+            // ignore malformed custom map JSON
+          }
+        }
+        if (msg.presetJson) {
+          try {
+            const parsedPreset = JSON.parse(msg.presetJson) as BattleConfig;
+            this.userConfigOverride = parsedPreset;
+            this.battleConfig = parsedPreset;
+            this.currentPresetName = msg.presetName || '房间预设';
+          } catch {
+            // ignore malformed preset JSON
+          }
+        }
         this.currentRoster = { teamA: msg.teamARoster, teamB: msg.teamBRoster };
         this.customDeployments = {
           teamA: msg.teamADeployments,
@@ -2039,18 +2234,28 @@ class NavalBattleSimulation {
 
   // ===== Save & Export Code Payload Serialization =====
   private buildCurrentSavePayload(): SavedConfigPayload {
+    const isSandbox = this.sandbox.active || this.currentMapId === 'sandbox';
+    const effectiveCfg =
+      isSandbox && this.sandbox.map.defaultPreset && typeof this.sandbox.map.defaultPreset === 'object'
+        ? this.sandbox.map.defaultPreset
+        : this.battleConfig;
+    const effectivePresetName =
+      isSandbox && this.sandbox.map.defaultPresetName
+        ? this.sandbox.map.defaultPresetName
+        : this.currentPresetName;
     return {
       version: 1,
-      mode: this.currentGameMode,
-      mapId: this.currentMapId,
+      mode: isSandbox ? 'sandbox' : this.currentGameMode,
+      mapId: isSandbox ? 'sandbox' : this.currentMapId,
+      presetName: effectivePresetName,
       roster: {
         teamA: [...this.currentRoster.teamA],
         teamB: [...this.currentRoster.teamB],
       },
       shipOverrides: JSON.parse(JSON.stringify(this.currentShipOverrides)),
       airfieldOverrides: JSON.parse(JSON.stringify(this.currentAirfieldOverrides)),
-      battleConfig: JSON.parse(JSON.stringify(this.battleConfig)),
-      sandboxMap: this.currentMapId === 'sandbox' ? JSON.parse(JSON.stringify(this.sandbox.map)) : undefined,
+      battleConfig: JSON.parse(JSON.stringify(effectiveCfg)),
+      sandboxMap: isSandbox ? JSON.parse(JSON.stringify(this.sandbox.map)) : undefined,
       customDeployments: this.customDeployments
         ? JSON.parse(JSON.stringify(this.customDeployments))
         : undefined,
@@ -2058,6 +2263,25 @@ class NavalBattleSimulation {
   }
 
   private applySavedPayload(payload: SavedConfigPayload, sourceLabel: string): void {
+    // Dedicated Battle Preset save/export: apply as active preset without abruptly launching a battle!
+    if (payload.mode === 'preset') {
+      const cfg = extractPresetConfig(payload);
+      if (cfg) {
+        this.userConfigOverride = cfg;
+        this.battleConfig = cfg;
+        this.currentPresetName = payload.presetName || sourceLabel;
+        this.onlinePanels.showToast(`✅ 已应用战场预设「${this.currentPresetName}」`);
+        if (this.inMainMenu) {
+          this.onlinePanels.openMainMenu();
+        }
+      }
+      return;
+    }
+
+    if (this.sandbox.active) {
+      this.sandbox.setActive(false);
+      this.hud.hideSandboxPanel();
+    }
     if (payload.mode) this.setGameMode(payload.mode);
     if (payload.mapId) this.currentMapId = payload.mapId;
     if (payload.roster) {
@@ -2068,12 +2292,18 @@ class NavalBattleSimulation {
     }
     this.currentShipOverrides = payload.shipOverrides ? { ...payload.shipOverrides } : {};
     this.currentAirfieldOverrides = payload.airfieldOverrides ? { ...payload.airfieldOverrides } : {};
-    if (payload.battleConfig && typeof payload.battleConfig === 'object') {
-      this.userConfigOverride = payload.battleConfig as BattleConfig;
-      this.battleConfig = payload.battleConfig as BattleConfig;
-    }
     if (payload.sandboxMap) {
       this.sandbox.setMap(payload.sandboxMap);
+    }
+    const mapPreset = payload.sandboxMap?.defaultPreset as BattleConfig | undefined;
+    const loadedCfg = (mapPreset && typeof mapPreset === 'object' ? mapPreset : payload.battleConfig) as
+      | BattleConfig
+      | undefined;
+    if (loadedCfg && typeof loadedCfg === 'object') {
+      this.userConfigOverride = JSON.parse(JSON.stringify(loadedCfg)) as BattleConfig;
+      this.battleConfig = this.userConfigOverride;
+      this.currentPresetName =
+        payload.sandboxMap?.defaultPresetName || payload.presetName || sourceLabel;
     }
     this.customDeployments = payload.customDeployments ?? null;
     this.inSetupScreen = false;

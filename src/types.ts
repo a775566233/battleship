@@ -618,12 +618,17 @@ export interface MapConfig {
   /** Optional recommended initial engagement distance (m) for historic battle demos */
   recommendedStartDistance?: number;
   recommendedRoster?: FleetRosterConfig;
+  /** Optional map-bundled Battle Preset (used as default preset whenever this custom map is played or shared) */
+  defaultPreset?: unknown;
+  defaultPresetName?: string;
 }
 
 // =========================================================================
 // Game Modes, RTS Command, Custom Deployment, Cloud/Local Saves & PVP
 // =========================================================================
 export type GameMode = 'demo' | 'sandbox' | 'pvp';
+
+export type SaveKind = GameMode | 'preset';
 
 export type PVPSubMode = 'vs_ai' | 'vs_player';
 
@@ -643,8 +648,9 @@ export interface RTSOrder {
 
 export interface SavedConfigPayload {
   version: 1;
-  mode: GameMode;
+  mode: SaveKind;
   mapId: MapId;
+  presetName?: string;
   roster: FleetRosterConfig;
   shipOverrides: ShipOverrideMap;
   airfieldOverrides: AirfieldOverrideMap;
@@ -659,7 +665,7 @@ export interface SavedConfigPayload {
 export interface LocalSaveSlot {
   id: string;
   name: string;
-  mode: GameMode;
+  mode: SaveKind;
   description: string;
   payload: SavedConfigPayload;
   updatedAt: string;
@@ -681,7 +687,7 @@ export interface ServerSaveSlot {
   id: number;
   userId: number;
   name: string;
-  mode: GameMode;
+  mode: SaveKind;
   description: string;
   payloadJson: string;
   updatedAt: string;
@@ -691,7 +697,7 @@ export interface ExportCodeRecord {
   code: string;
   authorName: string;
   title: string;
-  mode: GameMode;
+  mode: SaveKind;
   description: string;
   payloadJson: string;
   downloads: number;
@@ -727,6 +733,9 @@ export interface PVPRoomSummary {
   code: string;
   name: string;
   mapId: MapId;
+  hasCustomMap?: boolean;
+  customMapName?: string;
+  presetName?: string;
   hasPassword: boolean;
   hidden: boolean;
   status: 'waiting' | 'deploying' | 'playing' | 'finished';
@@ -754,6 +763,11 @@ export interface PVPRoomState {
   code: string;
   name: string;
   mapId: MapId;
+  hasCustomMap?: boolean;
+  customMapName?: string;
+  customMapJson?: string;
+  presetName?: string;
+  presetJson?: string;
   hidden: boolean;
   status: 'waiting' | 'deploying' | 'playing' | 'finished';
   hostUserId: number;

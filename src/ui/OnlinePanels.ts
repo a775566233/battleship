@@ -3,11 +3,13 @@ import {
   FleetRosterConfig,
   FleetSide,
   GameMode,
+  MapConfig,
   MapId,
   PVPLimits,
   PVPExtraUnitType,
   PVPRoomState,
   PVPRoomSummary,
+  SaveKind,
   SavedConfigPayload,
   ShipCategory,
   ShipClassId,
@@ -18,26 +20,43 @@ import {
   createLocalSave,
   DEFAULT_PVP_LIMITS,
   deleteLocalSave,
+  extractPresetConfig,
   getShipCategory,
   getShipTons,
+  listLocalPresets,
   listLocalSaves,
   PVP_EXTRA_UNITS,
   updateLocalSave,
   validateRosterLimits,
 } from '../services/StorageManager';
+import { BattleConfig } from '../config/battleConfig';
 import { MAP_CATALOG } from '../config/maps';
 import { SHIP_CATALOG } from '../config/ships';
+
+export interface PresetSelection {
+  name: string;
+  config: BattleConfig;
+}
 
 export interface OnlinePanelsCallbacks {
   getCurrentPayload: () => SavedConfigPayload;
   getCurrentMode: () => GameMode;
+  getSandboxMap: () => MapConfig;
+  getDefaultBattleConfig: () => BattleConfig;
+  getActivePreset: () => PresetSelection;
+  openCustomPresetEditor: (
+    curName: string,
+    curCfg: BattleConfig,
+    onDone: (name: string, cfg: BattleConfig) => void,
+    onCancel: () => void
+  ) => void;
   applyLoadedPayload: (payload: SavedConfigPayload, sourceLabel: string) => void;
   onAuthChanged: () => void;
   onSelectMode: (mode: GameMode) => void;
   onStartDemoSetup: (mapId?: MapId) => void;
-  onOpenSandboxTerrain: (baseMapId: MapId) => void;
-  onOpenSandboxUnitDeploy: (baseMapId: MapId) => void;
-  onStartVsAIDeploy: (mapId: MapId, roster: FleetRosterConfig) => void;
+  onOpenSandboxTerrain: (baseMapId: MapId, preset?: PresetSelection) => void;
+  onOpenSandboxUnitDeploy: (baseMapId: MapId, preset?: PresetSelection) => void;
+  onStartVsAIDeploy: (mapId: MapId, roster: FleetRosterConfig, preset?: PresetSelection) => void;
   onJoinOnlineRoom: (room: PVPRoomSummary, myFleet: FleetSide) => void;
   onOpenConfigFromMenu: () => void;
 }
@@ -120,13 +139,13 @@ export class OnlinePanels {
           </div>
 
           <div class="title-topbar-actions">
-            <button class="title-pill-btn" id="menu-server-btn" title="点击修改后端服务器地址或测试连接">
+            <button class="title-pill-btn" id="menu-server-btn" title="设置服务器地址">
               🌐 <span class="title-srv-text">${shortSrv}</span>
             </button>
-            <button class="title-pill-btn ${user ? 'is-logged' : ''}" id="menu-account-btn" title="账号登录、注册、服务器设置与管理后台">
+            <button class="title-pill-btn ${user ? 'is-logged' : ''}" id="menu-account-btn" title="账号与设置">
               ${accountLabel}
             </button>
-            <button class="title-pill-btn" id="menu-saves-top-btn" title="本地无限存档、服务器云端存档与导出码">
+            <button class="title-pill-btn" id="menu-saves-top-btn" title="存档与导出码">
               💾 存档 / 导出码
             </button>
           </div>
@@ -134,47 +153,47 @@ export class OnlinePanels {
 
         <div class="title-center">
           <div class="title-hero">
-            <div class="title-kicker">ZERO-HP PHYSICAL NAVAL &amp; AMPHIBIOUS SIMULATOR</div>
+            <div class="title-kicker">FLEET SHOWDOWN</div>
             <h1 class="title-main-heading">舰 队 对 决</h1>
-            <p class="title-tagline">无血条水密舱物理海战 · 史实舰载机空战 · 两栖夺岛 · RTS 与联机 PVP</p>
+            <p class="title-tagline">3D 历史海空大战 · 两栖夺岛 · 自由沙盒 · 联机对决</p>
           </div>
 
           <div class="title-mode-grid">
             <button class="title-mode-card mode-demo" id="menu-mode-demo">
               <div class="tmc-head">
                 <span class="tmc-icon">🎬</span>
-                <span class="tmc-badge">历史战役演习</span>
+                <span class="tmc-badge">经典战役</span>
               </div>
               <div class="tmc-title">演示模式</div>
-              <div class="tmc-desc">选择纯海、中途岛、硫磺岛等经典地图，自由编配舰队、调校每舰属性与航母/机场机队，观赏全自动物理海战。</div>
-              <div class="tmc-cta">进入舰队与地图配置 →</div>
+              <div class="tmc-desc">选择经典历史海域与战役，自由编配舰队与航空力量，观赏海空与两栖演习。</div>
+              <div class="tmc-cta">进入配置 →</div>
             </button>
 
             <button class="title-mode-card mode-sandbox" id="menu-mode-sandbox">
               <div class="tmc-head">
                 <span class="tmc-icon">🛠</span>
-                <span class="tmc-badge">地形编辑 · RTS</span>
+                <span class="tmc-badge">自由创作</span>
               </div>
               <div class="tmc-title">沙盒模式</div>
-              <div class="tmc-desc">任选基础地图，自由建造岛屿、岸炮、机场与要塞，随心摆放红蓝双方初始阵位，开战后支持双阵营 RTS 即时指挥。</div>
-              <div class="tmc-cta">进入沙盒创作与部署 →</div>
+              <div class="tmc-desc">自由编辑岛屿、要塞与机场地形，自定义双方初始阵位，并实时指挥舰队作战。</div>
+              <div class="tmc-cta">进入沙盒 →</div>
             </button>
 
             <button class="title-mode-card mode-pvp" id="menu-mode-pvp">
               <div class="tmc-head">
                 <span class="tmc-icon">⚔</span>
-                <span class="tmc-badge">人机 AI · 联机 PVP</span>
+                <span class="tmc-badge">人机 · 联机</span>
               </div>
               <div class="tmc-title">对战模式</div>
-              <div class="tmc-desc">支持单人玩家 vs AI 人机对决，或连接服务器创建/加入联机 PVP 房间（密码/隐藏房间码），己方阵营部署 + RTS 对战。</div>
-              <div class="tmc-cta">进入人机 / 联机大厅 →</div>
+              <div class="tmc-desc">挑战人机对手，或加入联机对战房间，与好友展开实时舰队对决。</div>
+              <div class="tmc-cta">进入对战 →</div>
             </button>
           </div>
 
           <div class="title-secondary-bar">
             <button class="title-sec-btn" id="menu-saves-btn">💾 存档与导出码</button>
-            <button class="title-sec-btn" id="menu-config-btn">⚙ 全局战场参数</button>
-            <button class="title-sec-btn" id="menu-account-sec-btn">🌐 账号与服务器设置</button>
+            <button class="title-sec-btn" id="menu-config-btn">⚙ 战场预设</button>
+            <button class="title-sec-btn" id="menu-account-sec-btn">👤 账号与服务器</button>
           </div>
         </div>
 
@@ -270,12 +289,12 @@ export class OnlinePanels {
           const rb = this.hostEl.querySelector('#reg-send-code-btn') as HTMLButtonElement | null;
           if (rb) {
             rb.disabled = regCooldown > 0;
-            rb.textContent = regCooldown > 0 ? `重发 (${regCooldown}s)` : '📨 发送验证码';
+            rb.textContent = regCooldown > 0 ? `重发 (${regCooldown}s)` : '发送验证码';
           }
           const pb = this.hostEl.querySelector('#rst-send-code-btn') as HTMLButtonElement | null;
           if (pb) {
             pb.disabled = rstCooldown > 0;
-            pb.textContent = rstCooldown > 0 ? `重发 (${rstCooldown}s)` : '📨 发送重置码';
+            pb.textContent = rstCooldown > 0 ? `重发 (${rstCooldown}s)` : '发送验证码';
           }
         }
         if (regCooldown <= 0 && rstCooldown <= 0) {
@@ -321,92 +340,92 @@ export class OnlinePanels {
           guestFormHtml = `
             <div class="online-box">
               <div class="online-form-row">
-                <label>用户名或绑定邮箱</label>
-                <input id="auth-username" class="online-input" value="${esc(loginIdent)}" placeholder="输入用户名或注册邮箱" />
+                <label>用户名或邮箱</label>
+                <input id="auth-username" class="online-input" value="${esc(loginIdent)}" placeholder="输入用户名或邮箱" />
               </div>
               <div class="online-form-row">
                 <label>密码</label>
-                <input id="auth-password" type="password" class="online-input" value="${esc(loginPass)}" placeholder="输入登录密码" />
+                <input id="auth-password" type="password" class="online-input" value="${esc(loginPass)}" placeholder="输入密码" />
               </div>
-              <button class="primary-restart" id="auth-submit-btn" style="width:100%;margin-top:6px">🔐 登录服务器</button>
+              <button class="primary-restart" id="auth-submit-btn" style="width:100%;margin-top:6px">登录</button>
               <div style="text-align:right;margin-top:8px">
-                <button class="ctrl-btn" id="goto-reset-link" style="font-size:11.5px;padding:3px 9px">🔑 忘记密码？邮箱验证码重置</button>
+                <button class="ctrl-btn" id="goto-reset-link" style="font-size:11.5px;padding:3px 9px">忘记密码？</button>
               </div>
             </div>`;
         } else if (tab === 'register') {
           guestFormHtml = `
             <div class="online-box">
               <div class="online-form-row">
-                <label>用户名（2～32字符，不含 @）</label>
-                <input id="reg-username" class="online-input" value="${esc(regUser)}" placeholder="输入游戏昵称/用户名" />
+                <label>用户名</label>
+                <input id="reg-username" class="online-input" value="${esc(regUser)}" placeholder="2～32 个字符" />
               </div>
               <div class="online-form-row">
-                <label>绑定邮箱（用于接收验证码及找回密码）</label>
+                <label>邮箱</label>
                 <div style="display:flex;gap:8px;align-items:center">
-                  <input id="reg-email" type="email" class="online-input" value="${esc(regEmail)}" placeholder="如 captain@example.com" style="flex:1" />
+                  <input id="reg-email" type="email" class="online-input" value="${esc(regEmail)}" placeholder="输入邮箱地址" style="flex:1" />
                   <button class="ctrl-btn" id="reg-send-code-btn" ${regCooldown > 0 ? 'disabled' : ''}>
-                    ${regCooldown > 0 ? `重发 (${regCooldown}s)` : '📨 发送验证码'}
+                    ${regCooldown > 0 ? `重发 (${regCooldown}s)` : '发送验证码'}
                   </button>
                 </div>
               </div>
               <div class="online-form-row">
-                <label>邮箱 6 位验证码</label>
-                <input id="reg-code" class="online-input" maxlength="6" value="${esc(regCode)}" placeholder="输入邮箱收到的 6 位数字验证码" />
+                <label>验证码</label>
+                <input id="reg-code" class="online-input" maxlength="6" value="${esc(regCode)}" placeholder="输入 6 位验证码" />
               </div>
               <div class="online-form-row">
-                <label>设置登录密码（4～64字符）</label>
+                <label>密码</label>
                 <input id="reg-password" type="password" class="online-input" value="${esc(regPass)}" placeholder="输入密码" />
               </div>
-              <button class="primary-restart" id="reg-submit-btn" style="width:100%;margin-top:6px">📝 验证邮箱并注册</button>
+              <button class="primary-restart" id="reg-submit-btn" style="width:100%;margin-top:6px">注册</button>
             </div>`;
         } else {
           guestFormHtml = `
             <div class="online-box">
               <div class="online-form-row">
-                <label>已注册的绑定邮箱</label>
+                <label>邮箱</label>
                 <div style="display:flex;gap:8px;align-items:center">
-                  <input id="rst-email" type="email" class="online-input" value="${esc(rstEmail)}" placeholder="输入账号绑定的邮箱地址" style="flex:1" />
+                  <input id="rst-email" type="email" class="online-input" value="${esc(rstEmail)}" placeholder="输入注册邮箱" style="flex:1" />
                   <button class="ctrl-btn" id="rst-send-code-btn" ${rstCooldown > 0 ? 'disabled' : ''}>
-                    ${rstCooldown > 0 ? `重发 (${rstCooldown}s)` : '📨 发送重置码'}
+                    ${rstCooldown > 0 ? `重发 (${rstCooldown}s)` : '发送验证码'}
                   </button>
                 </div>
               </div>
               <div class="online-form-row">
-                <label>邮箱 6 位重置验证码</label>
-                <input id="rst-code" class="online-input" maxlength="6" value="${esc(rstCode)}" placeholder="输入邮箱收到的 6 位验证码" />
+                <label>验证码</label>
+                <input id="rst-code" class="online-input" maxlength="6" value="${esc(rstCode)}" placeholder="输入 6 位验证码" />
               </div>
               <div class="online-form-row">
-                <label>新密码（4～64字符）</label>
+                <label>新密码</label>
                 <input id="rst-password" type="password" class="online-input" value="${esc(rstPass)}" placeholder="输入新密码" />
               </div>
               <div class="online-form-row">
                 <label>确认新密码</label>
                 <input id="rst-password2" type="password" class="online-input" value="${esc(rstPass2)}" placeholder="再次输入新密码" />
               </div>
-              <button class="primary-restart" id="rst-submit-btn" style="width:100%;margin-top:6px">🔑 验证邮箱并重置密码</button>
+              <button class="primary-restart" id="rst-submit-btn" style="width:100%;margin-top:6px">重置密码</button>
             </div>`;
         }
       }
 
       this.hostEl.innerHTML = `
         <div class="modal-backdrop">
-          <div class="modal-card online-card" style="max-width:560px">
-            <div class="modal-title" style="color:#f8fafc">👤 账号中心与服务器连接</div>
+          <div class="modal-card online-card" style="max-width:540px">
+            <div class="modal-title" style="color:#f8fafc">👤 账号与服务器</div>
             <div class="modal-subtitle">
               ${
                 user
-                  ? `已登录 <strong>${user.username}</strong>（${user.role === 'admin' ? '管理员' : '注册玩家'} · 服务器存档栏位 ${user.usedSlots}/${user.effectiveMaxSlots}）`
-                  : '当前为【游客模式】：可使用本地无限栏位和导入导出码到本地，登录/注册（需邮箱验证）后可使用云端存档、生成导出码及联机 PVP'
+                  ? `已登录 <strong>${user.username}</strong> · 云端存档 ${user.usedSlots}/${user.effectiveMaxSlots}`
+                  : '登录后可使用云端存档、导出码分享与联机对战'
               }
             </div>
 
             ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}">${statusMsg}</div>` : ''}
 
             <div class="online-box">
-              <div class="online-box-title">🌐 后端服务器地址 (Go BattleshipServer)</div>
+              <div class="online-box-title">🌐 服务器地址</div>
               <div style="display:flex;gap:8px;align-items:center">
                 <input id="srv-url-input" class="online-input" value="${esc(srvUrl)}" placeholder="http://localhost:8080" style="flex:1" />
-                <button class="ctrl-btn" id="srv-save-btn">💾 保存地址</button>
+                <button class="ctrl-btn" id="srv-save-btn">保存</button>
                 <button class="ctrl-btn" id="srv-test-btn">测试连接</button>
               </div>
             </div>
@@ -415,27 +434,27 @@ export class OnlinePanels {
               user
                 ? `
               <div class="online-box" style="margin-top:10px">
-                <div class="online-box-title">⚓ 当前已登录账号</div>
+                <div class="online-box-title">⚓ 当前账号</div>
                 <div style="font-size:13px;line-height:1.85;color:#d6e7f7">
                   <div>用户名：<strong>${user.username}</strong> ${user.role === 'admin' ? '<span class="cat-pill" style="background:rgba(245,158,11,0.3);color:#fde68a">管理员</span>' : ''}</div>
-                  <div>绑定邮箱：${user.email ? `<strong>${user.email}</strong> ${user.emailVerified ? '<span class="cat-pill" style="background:rgba(34,197,94,0.28);color:#86efac">✓ 已验证</span>' : ''}` : '<span style="color:#8aa7c2">未绑定</span>'}</div>
-                  <div>服务器存档栏位：<strong>${user.usedSlots} / ${user.effectiveMaxSlots}</strong>（本地浏览器栏位无限）</div>
+                  ${user.email ? `<div>邮箱：<strong>${user.email}</strong></div>` : ''}
+                  <div>云端存档：<strong>${user.usedSlots} / ${user.effectiveMaxSlots}</strong></div>
                 </div>
                 <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
                   ${
                     user.role === 'admin'
-                      ? `<a class="ctrl-btn" href="${srvUrl}/admin" target="_blank" rel="noopener" style="text-decoration:none">🛠 打开服务器管理后台 Web</a>`
+                      ? `<a class="ctrl-btn" href="${srvUrl}/admin" target="_blank" rel="noopener" style="text-decoration:none">🛠 管理后台</a>`
                       : ''
                   }
-                  <button class="ctrl-btn" id="acct-open-saves-btn">💾 打开存档与导出码</button>
-                  <button class="ctrl-btn" id="acct-logout-btn" style="border-color:rgba(239,68,68,0.6);color:#fca5a5">退出登录（切换游客）</button>
+                  <button class="ctrl-btn" id="acct-open-saves-btn">💾 存档与导出码</button>
+                  <button class="ctrl-btn" id="acct-logout-btn" style="border-color:rgba(239,68,68,0.6);color:#fca5a5">退出登录</button>
                 </div>
               </div>`
                 : `
               <div class="online-tabs" style="margin-top:12px">
-                <button class="online-tab ${tab === 'login' ? 'active' : ''}" data-atab="login">🔐 登录账号</button>
-                <button class="online-tab ${tab === 'register' ? 'active' : ''}" data-atab="register">📝 邮箱注册</button>
-                <button class="online-tab ${tab === 'reset' ? 'active' : ''}" data-atab="reset">🔑 重置密码</button>
+                <button class="online-tab ${tab === 'login' ? 'active' : ''}" data-atab="login">🔐 登录</button>
+                <button class="online-tab ${tab === 'register' ? 'active' : ''}" data-atab="register">📝 注册</button>
+                <button class="online-tab ${tab === 'reset' ? 'active' : ''}" data-atab="reset">🔑 找回密码</button>
               </div>
               ${guestFormHtml}`
             }
@@ -463,8 +482,8 @@ export class OnlinePanels {
         captureInputs();
         if (urlInput) this.client.setServerUrl(urlInput.value);
         try {
-          const h = await this.client.checkHealth();
-          statusMsg = `连接成功！数据库引擎: ${h.dbDriver.toUpperCase()} · 在线 PVP 房间: ${h.rooms} · 邮箱SMTP: ${h.emailEnabled ? '已启用' : '开发演示模式'}`;
+          await this.client.checkHealth();
+          statusMsg = '连接成功！';
           statusErr = false;
         } catch (e: any) {
           statusMsg = e.message;
@@ -523,10 +542,10 @@ export class OnlinePanels {
           regCooldown = res.cooldownSec || 60;
           ensureTimer();
           statusMsg = res.devCode
-            ? `${res.message} ｜ 调试验证码：${res.devCode}`
+            ? `${res.message}（验证码：${res.devCode}）`
             : res.message;
           statusErr = false;
-          this.showToast('注册验证码已发送');
+          this.showToast('验证码已发送');
           render();
         } catch (e: any) {
           statusMsg = e.message;
@@ -541,7 +560,7 @@ export class OnlinePanels {
         if (urlInput) this.client.setServerUrl(urlInput.value);
         try {
           const u = await this.client.register(regUser.trim(), regEmail.trim(), regCode.trim(), regPass);
-          statusMsg = '邮箱验证通过，注册并登录成功！';
+          statusMsg = '注册成功！';
           statusErr = false;
           this.callbacks.onAuthChanged();
           this.showToast(`欢迎加入《舰队对决》，${u.username}！`);
@@ -568,10 +587,10 @@ export class OnlinePanels {
           rstCooldown = res.cooldownSec || 60;
           ensureTimer();
           statusMsg = res.devCode
-            ? `${res.message} ｜ 调试验证码：${res.devCode}`
+            ? `${res.message}（验证码：${res.devCode}）`
             : res.message;
           statusErr = false;
-          this.showToast('密码重置验证码已发送');
+          this.showToast('验证码已发送');
           render();
         } catch (e: any) {
           statusMsg = e.message;
@@ -643,7 +662,7 @@ export class OnlinePanels {
     let activeTab = initialTab;
     let statusMsg = '';
     let statusErr = false;
-    let serverSlots: Array<{ id: number; name: string; mode: GameMode; description: string; payloadJson: string; updatedAt: string }> = [];
+    let serverSlots: Array<{ id: number; name: string; mode: SaveKind; description: string; payloadJson: string; updatedAt: string }> = [];
     let serverUsed = 0;
     let serverMax = this.client.getUser()?.effectiveMaxSlots ?? 5;
     let serverLoaded = false;
@@ -667,7 +686,7 @@ export class OnlinePanels {
     };
 
     const modeBadge = (m: string) =>
-      m === 'sandbox' ? '🛠 沙盒' : m === 'pvp' ? '⚔ 对战' : '🎬 演示';
+      m === 'preset' ? '⚙ 预设' : m === 'sandbox' ? '🛠 沙盒' : m === 'pvp' ? '⚔ 对战' : '🎬 演示';
 
     const render = () => {
       const isLoggedIn = this.client.isLoggedIn();
@@ -677,17 +696,17 @@ export class OnlinePanels {
       if (activeTab === 'local') {
         bodyHtml = `
           <div class="online-box">
-            <div class="online-box-title">💻 保存当前配置到本地浏览器（无限栏位 · 游客与登录玩家皆可用）</div>
+            <div class="online-box-title">💻 本地存档</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <input id="loc-save-name" class="online-input" placeholder="输入存档名称（如：中途岛增强版）" style="flex:1;min-width:180px" />
-              <input id="loc-save-desc" class="online-input" placeholder="备注说明（可选）" style="flex:1;min-width:160px" />
-              <button class="primary-restart" id="loc-save-btn" style="padding:7px 14px;font-size:13px">💾 新建本地存档</button>
+              <input id="loc-save-name" class="online-input" placeholder="输入存档名称" style="flex:1;min-width:180px" />
+              <input id="loc-save-desc" class="online-input" placeholder="备注（可选）" style="flex:1;min-width:160px" />
+              <button class="primary-restart" id="loc-save-btn" style="padding:7px 14px;font-size:13px">💾 新建存档</button>
             </div>
           </div>
           <div class="online-list" style="margin-top:10px;max-height:300px;overflow-y:auto">
             ${
               localList.length === 0
-                ? '<div class="fleet-empty">本地浏览器暂无存档，点击上方即可无限新建</div>'
+                ? '<div class="fleet-empty">暂无本地存档</div>'
                 : localList
                     .map(
                       (s) => `
@@ -711,29 +730,29 @@ export class OnlinePanels {
         if (!isLoggedIn) {
           bodyHtml = `
             <div class="online-box" style="text-align:center;padding:24px">
-              <div style="font-size:15px;font-weight:700;color:#fde68a;margin-bottom:8px">🔒 游客模式无法使用服务器云端存储栏位</div>
-              <div style="font-size:12.5px;color:#9cb8d4;margin-bottom:14px">游客只能将配置保存到本地浏览器（无限栏位）或通过导出码导入到本地。请先登录/注册账号！</div>
-              <button class="primary-restart" id="srv-goto-login-btn">👤 登录 / 注册账号</button>
+              <div style="font-size:15px;font-weight:700;color:#fde68a;margin-bottom:8px">🔒 请先登录</div>
+              <div style="font-size:12.5px;color:#9cb8d4;margin-bottom:14px">登录后即可使用云端存档同步</div>
+              <button class="primary-restart" id="srv-goto-login-btn">👤 登录 / 注册</button>
             </div>`;
         } else {
           bodyHtml = `
             <div class="online-box">
               <div class="online-box-title">
-                <span>☁ 保存当前配置到服务器栏位</span>
+                <span>☁ 云端存档</span>
                 <span class="cat-pill" style="background:${serverUsed >= serverMax ? 'rgba(239,68,68,0.28);color:#fca5a5' : 'rgba(56,189,248,0.25);color:#99e2ff'}">
-                  已用 ${serverUsed} / 上限 ${serverMax} 栏位
+                  ${serverUsed} / ${serverMax}
                 </span>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <input id="srv-save-name" class="online-input" placeholder="输入服务器存档名" style="flex:1;min-width:180px" />
-                <input id="srv-save-desc" class="online-input" placeholder="备注说明（可选）" style="flex:1;min-width:160px" />
-                <button class="primary-restart" id="srv-save-btn" style="padding:7px 14px;font-size:13px" ${serverUsed >= serverMax ? 'disabled' : ''}>☁ 保存到服务器</button>
+                <input id="srv-save-name" class="online-input" placeholder="输入存档名称" style="flex:1;min-width:180px" />
+                <input id="srv-save-desc" class="online-input" placeholder="备注（可选）" style="flex:1;min-width:160px" />
+                <button class="primary-restart" id="srv-save-btn" style="padding:7px 14px;font-size:13px" ${serverUsed >= serverMax ? 'disabled' : ''}>☁ 保存到云端</button>
               </div>
             </div>
             <div class="online-list" style="margin-top:10px;max-height:300px;overflow-y:auto">
               ${
                 serverSlots.length === 0
-                  ? '<div class="fleet-empty">服务器云端暂无存档</div>'
+                  ? '<div class="fleet-empty">暂无云端存档</div>'
                   : serverSlots
                       .map(
                         (s) => `
@@ -758,32 +777,32 @@ export class OnlinePanels {
         // Export & Import Code Tab
         bodyHtml = `
           <div class="online-box">
-            <div class="online-box-title">📤 将当前沙盒/配置上传服务器并生成导出码</div>
+            <div class="online-box-title">📤 生成导出码</div>
             ${
               isLoggedIn
                 ? `
               <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <input id="exp-title" class="online-input" placeholder="分享标题（如：莱特湾巨舰沙盒）" style="flex:1;min-width:180px" />
-                <input id="exp-desc" class="online-input" placeholder="简介说明（可选）" style="flex:1;min-width:160px" />
+                <input id="exp-title" class="online-input" placeholder="分享标题" style="flex:1;min-width:180px" />
+                <input id="exp-desc" class="online-input" placeholder="简介（可选）" style="flex:1;min-width:160px" />
                 <button class="primary-restart" id="exp-create-btn" style="padding:7px 14px;font-size:13px">📤 生成导出码</button>
               </div>
               ${
                 generatedCode
                   ? `<div class="online-banner ok" style="margin-top:10px;display:flex;justify-content:space-between;align-items:center">
-                      <span>已生成导出码：<strong style="font-size:16px;letter-spacing:1px;color:#fde68a">${generatedCode.code}</strong>（${generatedCode.title}）</span>
-                      <button class="ctrl-btn" id="exp-copy-btn">📋 复制导出码</button>
+                      <span>导出码：<strong style="font-size:16px;letter-spacing:1px;color:#fde68a">${generatedCode.code}</strong>（${generatedCode.title}）</span>
+                      <button class="ctrl-btn" id="exp-copy-btn">📋 复制</button>
                     </div>`
                   : ''
               }`
-                : `<div style="font-size:12.5px;color:#fbbf24">🔒 游客无法上传配置到服务器生成导出码，请先登录/注册（下方仍可直接输入他人导出码并保存到本地）。</div>`
+                : `<div style="font-size:12.5px;color:#fbbf24">🔒 登录后可生成分享导出码。</div>`
             }
           </div>
 
           <div class="online-box" style="margin-top:12px">
-            <div class="online-box-title">📥 通过导出码导入他人分享的沙盒/配置（游客可导入本地，登录用户可导入本地或服务器）</div>
+            <div class="online-box-title">📥 导入导出码</div>
             <div style="display:flex;gap:8px;align-items:center">
-              <input id="imp-code-input" class="online-input" placeholder="输入导出码（例如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" value="${fetchedExport?.code ?? ''}" />
-              <button class="ctrl-btn" id="imp-fetch-btn" style="padding:8px 14px">🔍 查询导出码</button>
+              <input id="imp-code-input" class="online-input" placeholder="输入导出码（如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" value="${fetchedExport?.code ?? ''}" />
+              <button class="ctrl-btn" id="imp-fetch-btn" style="padding:8px 14px">🔍 查询</button>
             </div>
             ${
               fetchedExport
@@ -795,10 +814,10 @@ export class OnlinePanels {
                   <div style="font-size:11.5px;color:#9cb8d4;margin-top:3px">作者：${fetchedExport.authorName} · 导入次数：${fetchedExport.downloads} · ${fetchedExport.description || '无简介'}</div>
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
-                  <button class="primary-restart" id="imp-apply-now-btn" style="padding:6px 12px;font-size:12.5px">▶ 直接加载并应用</button>
-                  <button class="ctrl-btn" id="imp-save-local-btn">💻 保存到本地栏位（无限）</button>
-                  <button class="ctrl-btn" id="imp-save-server-btn" ${isLoggedIn ? '' : 'disabled title="游客模式不能导入到服务器，请先登录"'}>
-                    ☁ 导入到服务器栏位${isLoggedIn ? '' : ' (游客禁用)'}
+                  <button class="primary-restart" id="imp-apply-now-btn" style="padding:6px 12px;font-size:12.5px">▶ 直接加载</button>
+                  <button class="ctrl-btn" id="imp-save-local-btn">💻 保存到本地</button>
+                  <button class="ctrl-btn" id="imp-save-server-btn" ${isLoggedIn ? '' : 'disabled title="请先登录"'}>
+                    ☁ 保存到云端
                   </button>
                 </div>
               </div>`
@@ -810,15 +829,15 @@ export class OnlinePanels {
       this.hostEl.innerHTML = `
         <div class="modal-backdrop">
           <div class="modal-card online-card" style="max-width:780px">
-            <div class="modal-title" style="color:#f8fafc">💾 存档管理与导出码分享中心</div>
-            <div class="modal-subtitle">本地浏览器支持无限存档栏位；服务器云端栏位由管理员限制上限，支持导出码跨玩家分享</div>
+            <div class="modal-title" style="color:#f8fafc">💾 存档与导出码</div>
+            <div class="modal-subtitle">管理本地存档、云端存档与分享导出码</div>
 
             ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}">${statusMsg}</div>` : ''}
 
             <div class="online-tabs">
-              <button class="online-tab ${activeTab === 'local' ? 'active' : ''}" data-stab="local">💻 本地存档 (${localList.length}/∞)</button>
-              <button class="online-tab ${activeTab === 'server' ? 'active' : ''}" data-stab="server">☁ 服务器存档 ${isLoggedIn ? `(${serverUsed}/${serverMax})` : '(需登录)'}</button>
-              <button class="online-tab ${activeTab === 'export' ? 'active' : ''}" data-stab="export">📤 导出码 / 导入</button>
+              <button class="online-tab ${activeTab === 'local' ? 'active' : ''}" data-stab="local">💻 本地存档 (${localList.length})</button>
+              <button class="online-tab ${activeTab === 'server' ? 'active' : ''}" data-stab="server">☁ 云端存档 ${isLoggedIn ? `(${serverUsed}/${serverMax})` : ''}</button>
+              <button class="online-tab ${activeTab === 'export' ? 'active' : ''}" data-stab="export">📤 导出码</button>
             </div>
 
             ${bodyHtml}
@@ -1080,6 +1099,12 @@ export class OnlinePanels {
     let publicRooms: PVPRoomSummary[] = [];
     let serverLimits: PVPLimits = this.client.getCachedLimits() ?? DEFAULT_PVP_LIMITS;
     let foundRoomByCode: PVPRoomSummary | null = null;
+    let crMapChoice = 'open_ocean';
+    let importedPVPMap: { name: string; map: MapConfig } | null = null;
+    const initActive = this.callbacks.getActivePreset();
+    let chosenPresetKey = initActive.name === '默认预设' ? 'default' : 'custom';
+    let chosenPresetName = initActive.name || '默认预设';
+    let chosenPresetCfg: BattleConfig = JSON.parse(JSON.stringify(initActive.config));
     let aiRoster: FleetRosterConfig = {
       teamA: ['enterprise', 'iowa', 'helena', 'fletcher'],
       teamB: ['yamato', 'akagi', 'tone', 'yukikaze'],
@@ -1098,15 +1123,156 @@ export class OnlinePanels {
       render();
     };
 
+    const mapDisplayName = (mapId: MapId, hasCustom?: boolean, customName?: string): string => {
+      if (hasCustom || mapId === 'sandbox') {
+        return `🛠 ${customName || '自定义地图'}`;
+      }
+      return MAP_CATALOG.find((m) => m.id === mapId)?.name ?? mapId;
+    };
+
+    const getBundledPresetForMap = (choice: string): PresetSelection | null => {
+      let m: MapConfig | undefined;
+      if (choice === 'sandbox') {
+        m = this.callbacks.getSandboxMap();
+      } else if (choice.startsWith('local:')) {
+        m = listLocalSaves().find((s) => s.id === choice.slice(6))?.payload?.sandboxMap;
+      } else if (choice === 'export' && importedPVPMap) {
+        m = importedPVPMap.map;
+      }
+      if (m?.defaultPreset && typeof m.defaultPreset === 'object') {
+        return {
+          name: m.defaultPresetName || `${m.name || '自定义地图'}默认预设`,
+          config: JSON.parse(JSON.stringify(m.defaultPreset)) as BattleConfig,
+        };
+      }
+      return null;
+    };
+
+    const maybeAutoSelectMapPreset = (mapChoice: string) => {
+      const bundled = getBundledPresetForMap(mapChoice);
+      if (bundled) {
+        chosenPresetKey = 'map_bundled';
+        chosenPresetName = bundled.name;
+        chosenPresetCfg = JSON.parse(JSON.stringify(bundled.config));
+        statusMsg = `已自动选用地图附带预设「${bundled.name}」`;
+        statusErr = false;
+      }
+    };
+
+    const renderPresetBarHtml = (prefix: string, bundled: PresetSelection | null): string => {
+      const localPresets = listLocalPresets();
+      return `
+        <div class="online-box" style="margin-top:10px;padding:10px 12px">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <span style="font-size:12px;font-weight:700;color:#7dd3fc">⚙ 战场预设：</span>
+            <select id="${prefix}-preset-sel" class="online-input" style="min-width:185px;padding:4px 8px;font-size:12px">
+              <option value="default" ${chosenPresetKey === 'default' ? 'selected' : ''}>默认预设</option>
+              ${
+                bundled
+                  ? `<option value="map_bundled" ${chosenPresetKey === 'map_bundled' ? 'selected' : ''}>🗺 地图附带：${bundled.name}</option>`
+                  : ''
+              }
+              ${
+                chosenPresetKey === 'custom'
+                  ? `<option value="custom" selected>⚙ 当前：${chosenPresetName}</option>`
+                  : ''
+              }
+              ${localPresets
+                .map(
+                  (p) =>
+                    `<option value="local:${p.id}" ${chosenPresetKey === `local:${p.id}` ? 'selected' : ''}>${p.isDedicatedPreset ? '⚙' : '💾'} ${p.name}</option>`
+                )
+                .join('')}
+            </select>
+            <input id="${prefix}-preset-code" class="online-input" placeholder="导出码引用预设" style="width:140px;padding:4px 8px;font-size:12px;text-transform:uppercase" />
+            <button class="ctrl-btn" id="${prefix}-preset-code-btn">引用</button>
+            <button class="ctrl-btn" id="${prefix}-preset-edit-btn">✏ 自定义 / 新建</button>
+          </div>
+        </div>`;
+    };
+
+    const bindPresetBarHandlers = (prefix: string, bundled: PresetSelection | null) => {
+      this.hostEl.querySelector(`#${prefix}-preset-sel`)?.addEventListener('change', (e) => {
+        const val = (e.target as HTMLSelectElement).value;
+        chosenPresetKey = val;
+        if (val === 'default') {
+          chosenPresetName = '默认预设';
+          chosenPresetCfg = JSON.parse(JSON.stringify(this.callbacks.getDefaultBattleConfig()));
+          statusMsg = '已切换为默认预设';
+          statusErr = false;
+        } else if (val === 'map_bundled' && bundled) {
+          chosenPresetName = bundled.name;
+          chosenPresetCfg = JSON.parse(JSON.stringify(bundled.config));
+          statusMsg = `已切换为地图附带预设「${bundled.name}」`;
+          statusErr = false;
+        } else if (val.startsWith('local:')) {
+          const found = listLocalPresets().find((p) => p.id === val.slice(6));
+          if (found) {
+            chosenPresetName = found.name;
+            chosenPresetCfg = JSON.parse(JSON.stringify(found.config));
+            statusMsg = `已载入预设「${found.name}」`;
+            statusErr = false;
+          }
+        }
+        render();
+      });
+
+      this.hostEl.querySelector(`#${prefix}-preset-code-btn`)?.addEventListener('click', async () => {
+        const code = ((this.hostEl.querySelector(`#${prefix}-preset-code`) as HTMLInputElement | null)?.value ?? '').trim();
+        if (!code) return;
+        try {
+          const rec = await this.client.fetchExportByCode(code);
+          const payload = JSON.parse(rec.payloadJson) as SavedConfigPayload;
+          const cfg = extractPresetConfig(payload);
+          if (!cfg) {
+            statusMsg = '该导出码不包含战场预设';
+            statusErr = true;
+          } else {
+            chosenPresetKey = 'custom';
+            chosenPresetName = rec.title || payload.presetName || code.toUpperCase();
+            chosenPresetCfg = cfg;
+            statusMsg = `已引用导出码预设「${chosenPresetName}」`;
+            statusErr = false;
+          }
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+        }
+        render();
+      });
+
+      this.hostEl.querySelector(`#${prefix}-preset-edit-btn`)?.addEventListener('click', () => {
+        this.closeModal();
+        this.callbacks.openCustomPresetEditor(
+          chosenPresetName,
+          chosenPresetCfg,
+          (newName, newCfg) => {
+            chosenPresetKey = 'custom';
+            chosenPresetName = newName;
+            chosenPresetCfg = JSON.parse(JSON.stringify(newCfg));
+            statusMsg = `已应用预设「${newName}」`;
+            statusErr = false;
+            render();
+          },
+          () => render()
+        );
+      });
+    };
+
     const render = () => {
       const isLoggedIn = this.client.isLoggedIn();
       const nonSandboxMaps = MAP_CATALOG.filter((m) => m.id !== 'sandbox');
+      const localSandboxSaves = listLocalSaves().filter((s) => !!s.payload?.sandboxMap);
+      const curSbMap = this.callbacks.getSandboxMap();
+      const sbBundled = getBundledPresetForMap(sandboxBaseMap);
+      const aiBundled = getBundledPresetForMap(selectedMapId);
+      const crBundled = getBundledPresetForMap(crMapChoice);
 
       let contentHtml = '';
       if (mode === 'demo') {
         contentHtml = `
           <div class="online-box">
-            <div class="online-box-title">🎬 演示模式 · 选择经典历史地图（自动海空/两栖演习，支持自由调整配置数值与舰队参数）</div>
+            <div class="online-box-title">🎬 选择战役地图</div>
             <div class="map-selector-grid" style="margin-top:8px">
               ${nonSandboxMaps
                 .map(
@@ -1125,46 +1291,48 @@ export class OnlinePanels {
       } else if (mode === 'sandbox') {
         contentHtml = `
           <div class="online-box">
-            <div class="online-box-title">🛠 沙盒模式 · 选定任意地图、自由摆放双方单位初始点，开战后支持 RTS 即时战略指挥！</div>
+            <div class="online-box-title">🛠 选择沙盒地图</div>
             <div style="font-size:12px;color:#9bc0e0;margin-bottom:8px">选择沙盒基础地图：</div>
             <div class="map-selector-grid">
               ${MAP_CATALOG.map(
                 (m) => `
                 <button class="map-card ${sandboxBaseMap === m.id ? 'active' : ''}" data-sb-map="${m.id}">
-                  <div class="map-card-name">${m.name}</div>
+                  <div class="map-card-name">${m.id === 'sandbox' ? `🛠 ${curSbMap.name || m.name}` : m.name}</div>
                   <div class="map-card-sub">${m.subtitle}</div>
                 </button>`
               ).join('')}
             </div>
+            ${renderPresetBarHtml('sb', sbBundled)}
             <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end">
               <button class="ctrl-btn" id="hub-sb-terrain-btn" style="padding:9px 14px">🗺 编辑岛屿/岸炮/机场地形</button>
-              <button class="primary-restart" id="hub-sb-deploy-btn">⚓ 自由摆放单位初始点 → RTS 开战</button>
+              <button class="primary-restart" id="hub-sb-deploy-btn">⚓ 自由摆放单位初始点 → 开战</button>
             </div>
           </div>`;
       } else {
         // PVP Mode (vs AI or vs Player)
         contentHtml = `
           <div class="online-tabs" style="margin-bottom:10px">
-            <button class="online-tab ${pvpSub === 'vs_ai' ? 'active' : ''}" data-psub="vs_ai">🤖 玩家 vs AI（人机对战 · 阵营区部署 + RTS指挥）</button>
-            <button class="online-tab ${pvpSub === 'vs_player' ? 'active' : ''}" data-psub="vs_player">🌐 玩家 vs 玩家（联机 PVP 房间 · Go 后端）</button>
+            <button class="online-tab ${pvpSub === 'vs_ai' ? 'active' : ''}" data-psub="vs_ai">🤖 人机对战</button>
+            <button class="online-tab ${pvpSub === 'vs_player' ? 'active' : ''}" data-psub="vs_player">🌐 联机对战</button>
           </div>
           ${
             pvpSub === 'vs_ai'
               ? `
             <div class="online-box">
-              <div class="online-box-title">🤖 人机对战 · 玩家控制红方（西侧部署区），AI 控制蓝方（东侧部署区）</div>
+              <div class="online-box-title">🤖 人机对战 · 选择地图与双方舰队</div>
               <div class="map-selector-grid" style="margin-bottom:10px">
-                ${nonSandboxMaps
+                ${MAP_CATALOG
                   .map(
                     (m) => `
                   <button class="map-card ${selectedMapId === m.id ? 'active' : ''}" data-pvp-map="${m.id}">
-                    <div class="map-card-name">${m.name}</div>
+                    <div class="map-card-name">${m.id === 'sandbox' ? `🛠 ${curSbMap.name || m.name}` : m.name}</div>
                     <div class="map-card-sub">${m.subtitle}</div>
                   </button>`
                   )
                   .join('')}
               </div>
-              <div class="pvp-ai-rosters">
+              ${renderPresetBarHtml('ai', aiBundled)}
+              <div class="pvp-ai-rosters" style="margin-top:10px">
                 <div class="pvp-roster-col">
                   <div style="font-weight:700;color:#ff8a70;margin-bottom:6px">🔴 你的舰队（红方 ${aiRoster.teamA.length} 艘）</div>
                   <div style="display:flex;gap:6px;margin-bottom:6px">
@@ -1209,23 +1377,23 @@ export class OnlinePanels {
               : !isLoggedIn
               ? `
             <div class="online-box" style="text-align:center;padding:24px">
-              <div style="font-size:15px;font-weight:700;color:#fde68a;margin-bottom:8px">🌐 联机 PVP 对战需要登录服务器账号</div>
-              <div style="font-size:12.5px;color:#9cb8d4;margin-bottom:14px">登录后可创建公开/密码/隐藏 PVP 房间、通过房间码加入好友房间、并在各自阵营自由部署进行实时 RTS 对战！</div>
-              <button class="primary-restart" id="pvp-goto-login-btn">👤 登录 / 注册账号</button>
+              <div style="font-size:15px;font-weight:700;color:#fde68a;margin-bottom:8px">🌐 联机对战需要登录账号</div>
+              <div style="font-size:12.5px;color:#9cb8d4;margin-bottom:14px">登录后可创建或加入对战房间</div>
+              <button class="primary-restart" id="pvp-goto-login-btn">👤 登录 / 注册</button>
             </div>`
               : pvpSubView === 'lobby'
               ? `
             <div class="online-box">
               <div class="online-box-title">
-                <span>🌐 联机 PVP 房间大厅（服务器上限: ≤${serverLimits.maxShipsPerFleet}舰 / ≤${Math.round(serverLimits.maxTotalTons / 1000)}kt）</span>
+                <span>🌐 联机对战大厅</span>
                 <div style="display:flex;gap:6px">
-                  <button class="ctrl-btn" id="pvp-refresh-btn">🔄 刷新列表</button>
-                  <button class="primary-restart" id="pvp-open-create-btn" style="padding:5px 12px;font-size:12px">+ 创建 PVP 房间</button>
+                  <button class="ctrl-btn" id="pvp-refresh-btn">🔄 刷新</button>
+                  <button class="primary-restart" id="pvp-open-create-btn" style="padding:5px 12px;font-size:12px">+ 创建房间</button>
                 </div>
               </div>
               <div style="display:flex;gap:8px;margin-bottom:10px;align-items:center">
-                <input id="pvp-code-search" class="online-input" placeholder="输入房间码查找（支持隐藏房间，如 RM-7K2P9）" style="flex:1;text-transform:uppercase" />
-                <button class="ctrl-btn" id="pvp-code-find-btn">🔍 按房间码查找</button>
+                <input id="pvp-code-search" class="online-input" placeholder="输入房间码加入（如 RM-7K2P9）" style="flex:1;text-transform:uppercase" />
+                <button class="ctrl-btn" id="pvp-code-find-btn">🔍 查找房间</button>
               </div>
               ${
                 foundRoomByCode
@@ -1235,7 +1403,7 @@ export class OnlinePanels {
                     <strong style="color:#fde68a">[精准匹配] ${foundRoomByCode.code}</strong> · <strong>${foundRoomByCode.name}</strong>
                     ${foundRoomByCode.hidden ? '<span class="cat-pill" style="background:rgba(168,85,247,0.3);color:#e9d5ff">隐藏房</span>' : ''}
                     ${foundRoomByCode.hasPassword ? '🔒' : ''}
-                    <div style="font-size:11.5px;color:#9cb8d4">房主: ${foundRoomByCode.hostName} · 地图: ${foundRoomByCode.mapId} · ${foundRoomByCode.playerCount}/2 · ≤${foundRoomByCode.limits.maxShipsPerFleet}舰</div>
+                    <div style="font-size:11.5px;color:#9cb8d4">房主: ${foundRoomByCode.hostName} · 地图: ${mapDisplayName(foundRoomByCode.mapId, foundRoomByCode.hasCustomMap, foundRoomByCode.customMapName)}${foundRoomByCode.presetName ? ` · 预设: ${foundRoomByCode.presetName}` : ''} · ${foundRoomByCode.playerCount}/2 · ≤${foundRoomByCode.limits.maxShipsPerFleet}舰</div>
                   </div>
                   <button class="primary-restart" data-join-room="${foundRoomByCode.id}" data-need-pw="${foundRoomByCode.hasPassword ? '1' : '0'}" style="padding:6px 12px;font-size:12px">加入房间</button>
                 </div>`
@@ -1252,7 +1420,7 @@ export class OnlinePanels {
                         <div>
                           <code>${r.code}</code> <strong>${r.name}</strong> ${r.hasPassword ? '🔒' : ''}
                           <span class="cat-pill">${r.status}</span>
-                          <div style="font-size:11.5px;color:#8fb0cf">房主: ${r.hostName} · 地图: ${r.mapId} · ${r.playerCount}/${r.maxPlayers} · 限制: ≤${r.limits.maxShipsPerFleet}舰 / ≤${Math.round(r.limits.maxTotalTons / 1000)}kt</div>
+                          <div style="font-size:11.5px;color:#8fb0cf">房主: ${r.hostName} · 地图: ${mapDisplayName(r.mapId, r.hasCustomMap, r.customMapName)}${r.presetName ? ` · 预设: ${r.presetName}` : ''} · ${r.playerCount}/${r.maxPlayers} · 限制: ≤${r.limits.maxShipsPerFleet}舰 / ≤${Math.round(r.limits.maxTotalTons / 1000)}kt</div>
                         </div>
                         <button class="ctrl-btn" data-join-room="${r.id}" data-need-pw="${r.hasPassword ? '1' : '0'}" ${r.playerCount >= r.maxPlayers ? 'disabled' : ''}>
                           ${r.playerCount >= r.maxPlayers ? '已满' : '加入对战'}
@@ -1266,39 +1434,59 @@ export class OnlinePanels {
               : `
             <div class="online-box">
               <div class="online-box-title">
-                <span>➕ 创建联机 PVP 房间（房主限制不可超过服务器上限）</span>
-                <button class="ctrl-btn" id="pvp-back-lobby-btn">← 返回房间大厅</button>
+                <span>➕ 创建对战房间</span>
+                <button class="ctrl-btn" id="pvp-back-lobby-btn">← 返回大厅</button>
               </div>
               <div class="pvp-create-grid">
                 <div class="online-form-row">
                   <label>房间名称</label>
-                  <input id="cr-name" class="online-input" placeholder="如：中途岛1v1公平战" />
+                  <input id="cr-name" class="online-input" placeholder="输入房间名称" />
                 </div>
                 <div class="online-form-row">
                   <label>对战地图</label>
                   <select id="cr-map" class="online-input">
-                    ${nonSandboxMaps.map((m) => `<option value="${m.id}">${m.name}</option>`).join('')}
+                    ${nonSandboxMaps.map((m) => `<option value="${m.id}" ${crMapChoice === m.id ? 'selected' : ''}>${m.name}</option>`).join('')}
+                    <option value="sandbox" ${crMapChoice === 'sandbox' ? 'selected' : ''}>🛠 自定义地图：${curSbMap.name || '当前沙盒地图'}</option>
+                    ${localSandboxSaves
+                      .map(
+                        (s) =>
+                          `<option value="local:${s.id}" ${crMapChoice === `local:${s.id}` ? 'selected' : ''}>💾 存档地图：${s.name}</option>`
+                      )
+                      .join('')}
+                    ${
+                      importedPVPMap
+                        ? `<option value="export" ${crMapChoice === 'export' ? 'selected' : ''}>📤 导出码地图：${importedPVPMap.name}</option>`
+                        : ''
+                    }
                   </select>
                 </div>
                 <div class="online-form-row">
-                  <label>房间密码（留空则无密码）</label>
-                  <input id="cr-pass" type="password" class="online-input" placeholder="可选" />
+                  <label>从导出码载入自定义地图（可选）</label>
+                  <div style="display:flex;gap:6px">
+                    <input id="cr-export-code" class="online-input" placeholder="输入导出码（如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" />
+                    <button class="ctrl-btn" id="cr-load-export-btn">载入</button>
+                  </div>
+                </div>
+                <div class="online-form-row">
+                  <label>房间密码（可选）</label>
+                  <input id="cr-pass" type="password" class="online-input" placeholder="留空无密码" />
                 </div>
                 <div class="online-form-row" style="justify-content:flex-end">
                   <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:18px">
-                    <input type="checkbox" id="cr-hidden" /> 🙈 隐藏房间（不出现在列表，仅可通过房间码查找）
+                    <input type="checkbox" id="cr-hidden" /> 🙈 隐藏房间（仅房间码可见）
                   </label>
                 </div>
                 <div class="online-form-row">
-                  <label>单方最多舰船数（服务器上限 ${serverLimits.maxShipsPerFleet}）</label>
+                  <label>单方舰船上限（最大 ${serverLimits.maxShipsPerFleet}）</label>
                   <input id="cr-max-ships" type="number" class="online-input" min="1" max="${serverLimits.maxShipsPerFleet}" value="${Math.min(5, serverLimits.maxShipsPerFleet)}" />
                 </div>
                 <div class="online-form-row">
-                  <label>单方总吨位上限（服务器上限 ${serverLimits.maxTotalTons}t）</label>
+                  <label>总吨位上限（最大 ${serverLimits.maxTotalTons}t）</label>
                   <input id="cr-max-tons" type="number" class="online-input" min="5000" max="${serverLimits.maxTotalTons}" step="5000" value="${serverLimits.maxTotalTons}" />
                 </div>
               </div>
-              <div style="font-size:12px;color:#93c5fd;margin:8px 0 6px">⚓ 房主限制允许的舰种与数量上限（不可超过服务器限制）：</div>
+              ${renderPresetBarHtml('cr', crBundled)}
+              <div style="font-size:12px;color:#93c5fd;margin:8px 0 6px">⚓ 舰种限制：</div>
               <div class="pvp-cat-limits-row">
                 ${ALL_CATS.map((c) => {
                   const srvAllowed = serverLimits.allowedCategories.includes(c.id);
@@ -1310,7 +1498,7 @@ export class OnlinePanels {
                     </div>`;
                 }).join('')}
               </div>
-              <div style="font-size:12px;color:#fde68a;margin:10px 0 6px">🏝 两栖作战 · 防御工事、火炮、陆战与航空单位限制（不可超过服务器上限）：</div>
+              <div style="font-size:12px;color:#fde68a;margin:10px 0 6px">🏝 两栖与陆空单位限制：</div>
               <div class="pvp-cat-limits-row">
                 ${PVP_EXTRA_UNITS.map((u) => {
                   const srvList = serverLimits.allowedUnitTypes ?? PVP_EXTRA_UNITS.map((x) => x.id);
@@ -1333,15 +1521,15 @@ export class OnlinePanels {
       this.hostEl.innerHTML = `
         <div class="modal-backdrop">
           <div class="modal-card online-card" style="max-width:960px">
-            <div class="modal-title" style="color:#f8fafc">⚓ 战役模式选择大厅</div>
-            <div class="modal-subtitle">三大核心模式：演示模式（历史图推演）/ 沙盒模式（自由摆点 + RTS 指挥）/ 对战模式（人机或联机 PVP + 阵营区部署 + RTS）</div>
+            <div class="modal-title" style="color:#f8fafc">⚓ 选择游戏模式</div>
+            <div class="modal-subtitle">演示模式 · 沙盒模式 · 对战模式</div>
 
             ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}">${statusMsg}</div>` : ''}
 
             <div class="online-tabs">
               <button class="online-tab ${mode === 'demo' ? 'active' : ''}" data-gmode="demo">🎬 演示模式</button>
-              <button class="online-tab ${mode === 'sandbox' ? 'active' : ''}" data-gmode="sandbox">🛠 沙盒模式 (RTS)</button>
-              <button class="online-tab ${mode === 'pvp' ? 'active' : ''}" data-gmode="pvp">⚔ 对战模式 (AI / PVP)</button>
+              <button class="online-tab ${mode === 'sandbox' ? 'active' : ''}" data-gmode="sandbox">🛠 沙盒模式</button>
+              <button class="online-tab ${mode === 'pvp' ? 'active' : ''}" data-gmode="pvp">⚔ 对战模式</button>
             </div>
 
             ${contentHtml}
@@ -1374,19 +1562,28 @@ export class OnlinePanels {
         this.callbacks.onStartDemoSetup(selectedMapId);
       });
 
+      if (mode === 'sandbox') {
+        bindPresetBarHandlers('sb', sbBundled);
+      } else if (mode === 'pvp' && pvpSub === 'vs_ai') {
+        bindPresetBarHandlers('ai', aiBundled);
+      } else if (mode === 'pvp' && pvpSub === 'vs_player' && pvpSubView === 'create') {
+        bindPresetBarHandlers('cr', crBundled);
+      }
+
       this.hostEl.querySelectorAll('[data-sb-map]').forEach((b) => {
         b.addEventListener('click', () => {
           sandboxBaseMap = (b as HTMLElement).dataset.sbMap as MapId;
+          maybeAutoSelectMapPreset(sandboxBaseMap);
           render();
         });
       });
       this.hostEl.querySelector('#hub-sb-terrain-btn')?.addEventListener('click', () => {
         this.closeModal();
-        this.callbacks.onOpenSandboxTerrain(sandboxBaseMap);
+        this.callbacks.onOpenSandboxTerrain(sandboxBaseMap, { name: chosenPresetName, config: chosenPresetCfg });
       });
       this.hostEl.querySelector('#hub-sb-deploy-btn')?.addEventListener('click', () => {
         this.closeModal();
-        this.callbacks.onOpenSandboxUnitDeploy(sandboxBaseMap);
+        this.callbacks.onOpenSandboxUnitDeploy(sandboxBaseMap, { name: chosenPresetName, config: chosenPresetCfg });
       });
 
       this.hostEl.querySelectorAll('[data-psub]').forEach((b) => {
@@ -1402,6 +1599,7 @@ export class OnlinePanels {
       this.hostEl.querySelectorAll('[data-pvp-map]').forEach((b) => {
         b.addEventListener('click', () => {
           selectedMapId = (b as HTMLElement).dataset.pvpMap as MapId;
+          maybeAutoSelectMapPreset(selectedMapId);
           render();
         });
       });
@@ -1433,10 +1631,14 @@ export class OnlinePanels {
       });
       this.hostEl.querySelector('#hub-start-vs-ai-btn')?.addEventListener('click', () => {
         this.closeModal();
-        this.callbacks.onStartVsAIDeploy(selectedMapId, {
-          teamA: [...aiRoster.teamA],
-          teamB: [...aiRoster.teamB],
-        });
+        this.callbacks.onStartVsAIDeploy(
+          selectedMapId,
+          {
+            teamA: [...aiRoster.teamA],
+            teamB: [...aiRoster.teamB],
+          },
+          { name: chosenPresetName, config: chosenPresetCfg }
+        );
       });
 
       this.hostEl.querySelector('#pvp-goto-login-btn')?.addEventListener('click', () =>
@@ -1486,9 +1688,70 @@ export class OnlinePanels {
         });
       });
 
+      this.hostEl.querySelector('#cr-map')?.addEventListener('change', (e) => {
+        crMapChoice = (e.target as HTMLSelectElement).value;
+        maybeAutoSelectMapPreset(crMapChoice);
+        render();
+      });
+
+      this.hostEl.querySelector('#cr-load-export-btn')?.addEventListener('click', async () => {
+        const code = ((this.hostEl.querySelector('#cr-export-code') as HTMLInputElement | null)?.value ?? '').trim();
+        if (!code) return;
+        try {
+          const rec = await this.client.fetchExportByCode(code);
+          const payload = JSON.parse(rec.payloadJson) as SavedConfigPayload;
+          if (!payload.sandboxMap) {
+            statusMsg = '该导出码不包含自定义沙盒地图';
+            statusErr = true;
+          } else {
+            importedPVPMap = {
+              name: rec.title || payload.sandboxMap.name || code.toUpperCase(),
+              map: payload.sandboxMap,
+            };
+            crMapChoice = 'export';
+            const bundled = getBundledPresetForMap('export');
+            if (bundled) {
+              chosenPresetKey = 'map_bundled';
+              chosenPresetName = bundled.name;
+              chosenPresetCfg = JSON.parse(JSON.stringify(bundled.config));
+              statusMsg = `已载入自定义地图「${importedPVPMap.name}」及附带预设「${bundled.name}」`;
+            } else {
+              statusMsg = `已载入自定义地图「${importedPVPMap.name}」`;
+            }
+            statusErr = false;
+          }
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+        }
+        render();
+      });
+
       this.hostEl.querySelector('#cr-submit-btn')?.addEventListener('click', async () => {
         const name = (this.hostEl.querySelector('#cr-name') as HTMLInputElement).value.trim();
-        const mapId = (this.hostEl.querySelector('#cr-map') as HTMLSelectElement).value as MapId;
+        const rawMapChoice = (this.hostEl.querySelector('#cr-map') as HTMLSelectElement).value;
+        crMapChoice = rawMapChoice;
+        let mapId: MapId = rawMapChoice as MapId;
+        let customMapName: string | undefined;
+        let customMapJson: string | undefined;
+        if (rawMapChoice === 'sandbox') {
+          const sb = this.callbacks.getSandboxMap();
+          mapId = 'sandbox';
+          customMapName = sb.name || '自定义沙盒地图';
+          customMapJson = JSON.stringify(sb);
+        } else if (rawMapChoice.startsWith('local:')) {
+          const sid = rawMapChoice.slice(6);
+          const foundSave = listLocalSaves().find((s) => s.id === sid);
+          if (foundSave?.payload?.sandboxMap) {
+            mapId = 'sandbox';
+            customMapName = foundSave.name || foundSave.payload.sandboxMap.name || '自定义地图';
+            customMapJson = JSON.stringify(foundSave.payload.sandboxMap);
+          }
+        } else if (rawMapChoice === 'export' && importedPVPMap) {
+          mapId = 'sandbox';
+          customMapName = importedPVPMap.name;
+          customMapJson = JSON.stringify(importedPVPMap.map);
+        }
         const password = (this.hostEl.querySelector('#cr-pass') as HTMLInputElement).value;
         const hidden = (this.hostEl.querySelector('#cr-hidden') as HTMLInputElement).checked;
         const maxShipsPerFleet = Math.min(
@@ -1526,6 +1789,10 @@ export class OnlinePanels {
           const res = await this.client.createRoom({
             name,
             mapId,
+            customMapName,
+            customMapJson,
+            presetName: chosenPresetName,
+            presetJson: chosenPresetKey === 'default' ? undefined : JSON.stringify(chosenPresetCfg),
             password,
             hidden,
             hostLimits: {
@@ -1587,7 +1854,7 @@ export class OnlinePanels {
             ${state.hidden ? '<span class="cat-pill" style="background:rgba(168,85,247,0.3);color:#e9d5ff">隐藏房</span>' : ''}
           </div>
           <div class="modal-subtitle">
-            地图: ${state.mapId} · 舰队限制: ≤${lim.maxShipsPerFleet}艘 / ≤${Math.round(lim.maxTotalTons / 1000)}kt · 舰种: ${lim.allowedCategories.join('/')}
+            地图: ${state.hasCustomMap || state.mapId === 'sandbox' ? `🛠 ${state.customMapName || '自定义地图'}` : (MAP_CATALOG.find((m) => m.id === state.mapId)?.name ?? state.mapId)}${state.presetName ? ` · 预设: ${state.presetName}` : ''} · 舰队限制: ≤${lim.maxShipsPerFleet}艘 / ≤${Math.round(lim.maxTotalTons / 1000)}kt · 舰种: ${lim.allowedCategories.join('/')}
             <br />
             <span style="color:#fde68a">
               两栖/陆空限制: ${PVP_EXTRA_UNITS.map((u) => {

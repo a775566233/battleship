@@ -1,13 +1,14 @@
 import {
   FleetSide,
-  GameMode,
   LocalSaveSlot,
   PVPLimits,
+  SaveKind,
   SavedConfigPayload,
   ShipCategory,
   ShipClassId,
   ShipDeploymentPose,
 } from '../types';
+import { BattleConfig } from '../config/battleConfig';
 import { SHIP_CATALOG } from '../config/ships';
 
 const LOCAL_SAVES_KEY = 'battleship_local_saves_v1';
@@ -107,7 +108,7 @@ function persistLocalSaves(list: LocalSaveSlot[]): void {
 
 export function createLocalSave(
   name: string,
-  mode: GameMode,
+  mode: SaveKind,
   description: string,
   payload: SavedConfigPayload
 ): LocalSaveSlot {
@@ -128,7 +129,7 @@ export function createLocalSave(
 export function updateLocalSave(
   id: string,
   name: string,
-  mode: GameMode,
+  mode: SaveKind,
   description: string,
   payload: SavedConfigPayload
 ): LocalSaveSlot | null {
@@ -226,4 +227,64 @@ export function buildDefaultDeployments(fleet: FleetSide, roster: ShipClassId[])
       heading,
     };
   });
+}
+
+// ===== Battle Presets (Saved Locally, Cloud, or via Export Codes) =====
+export function buildPresetPayload(name: string, config: BattleConfig): SavedConfigPayload {
+  return {
+    version: 1,
+    mode: 'preset',
+    mapId: 'open_ocean',
+    presetName: name.trim() || '自定义预设',
+    roster: { teamA: [], teamB: [] },
+    shipOverrides: {},
+    airfieldOverrides: {},
+    battleConfig: JSON.parse(JSON.stringify(config)),
+  };
+}
+
+export function createLocalPreset(name: string, description: string, config: BattleConfig): LocalSaveSlot {
+  const cleanName = name.trim() || `战场预设 ${new Date().toLocaleTimeString()}`;
+  return createLocalSave(cleanName, 'preset', description, buildPresetPayload(cleanName, config));
+}
+
+/** Lists all local saves that carry a reusable BattleConfig preset (dedicated presets first). */
+export function listLocalPresets(): Array<{
+  id: string;
+  name: string;
+  isDedicatedPreset: boolean;
+  config: BattleConfig;
+  updatedAt: string;
+}> {
+  const all = listLocalSaves();
+  const presets: Array<{
+    id: string;
+    name: string;
+    isDedicatedPreset: boolean;
+    config: BattleConfig;
+    updatedAt: string;
+  }> = [];
+  for (const s of all) {
+    const cfg = extractPresetConfig(s.payload);
+    if (cfg) {
+      presets.push({
+        id: s.id,
+        name: s.name,
+        isDedicatedPreset: s.mode === 'preset',
+        config: cfg,
+        updatedAt: s.updatedAt,
+      });
+    }
+  }
+  presets.sort((a, b) => Number(b.isDedicatedPreset) - Number(a.isDedicatedPreset));
+  return presets;
+}
+
+export function extractPresetConfig(payload: SavedConfigPayload | null | undefined): BattleConfig | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const raw = (payload.battleConfig ?? payload.sandboxMap?.defaultPreset) as BattleConfig | undefined;
+  if (raw && typeof raw === 'object' && 'simulation' in raw && 'damageRules' in raw) {
+    return JSON.parse(JSON.stringify(raw)) as BattleConfig;
+  }
+  return null;
 }
