@@ -24,7 +24,7 @@ import { createShipConfig, SHIP_CATALOG } from '../config/ships';
 import { AIRCRAFT_CATALOG, getAircraftModel, getAircraftModelsByRole } from '../config/aircraft';
 import { getMapConfig, MAP_CATALOG } from '../config/maps';
 import { AmphibiousSummary } from '../simulation/AmphibiousSystem';
-import { BattleConfig, DEFAULT_BATTLE_CONFIG, isCustomAirfieldLoadout } from '../config/battleConfig';
+import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { SandboxBrushOptions, SandboxTool } from '../sandbox/SandboxEditor';
 import { createLocalPreset, listLocalPresets } from '../services/StorageManager';
 import { XRayPanel } from './XRayPanel';
@@ -1083,9 +1083,6 @@ export class BattleHUD {
     };
 
     const getDefaultAirfieldLoadout = (af: AirfieldSpec, fleet: FleetSide): AircraftLoadoutEntry[] => {
-      if (selectedMapId !== 'sandbox' && isCustomAirfieldLoadout(battleCfg)) {
-        return (battleCfg.airOps.airfieldLoadout ?? []).map((e) => ({ modelId: e.modelId, count: e.count }));
-      }
       if (af.aircraftLoadout && af.aircraftLoadout.length > 0) {
         return af.aircraftLoadout.map((e) => ({ modelId: e.modelId, count: e.count }));
       }
@@ -2178,23 +2175,12 @@ export class BattleHUD {
     let statusErr = false;
     let exportedCode = '';
 
-    const roleTagCn = (r: string) => (r === 'fighter' ? '制空' : r === 'dive_bomber' ? '俯冲' : '鱼雷');
-
     const readFormConfig = (): BattleConfig => {
       const num = (id: string, fallback: number, min: number, max: number) => {
         const el = this.modalEl.querySelector(`#${id}`) as HTMLInputElement | null;
         const v = el ? Number(el.value) : fallback;
         return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
       };
-      const cleanedLoadout = (workingCfg.airOps.airfieldLoadout ?? [])
-        .filter((e) => e.count > 0)
-        .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
-      let sumF = 0;
-      let sumB = 0;
-      for (const e of cleanedLoadout) {
-        if (getAircraftModel(e.modelId).role === 'fighter') sumF += e.count;
-        else sumB += e.count;
-      }
       const dMin = num('cfg-start-min', workingCfg.simulation.startDistanceMin, 800, 8000);
       const dMax = Math.max(dMin, num('cfg-start-max', workingCfg.simulation.startDistanceMax, 800, 8000));
       return {
@@ -2217,11 +2203,7 @@ export class BattleHUD {
           floodRatePerM2: num('cfg-flood-sc', workingCfg.damageRules.floodRatePerM2, 10, 120),
           directMagazineDetonationChance: num('cfg-det-ch', workingCfg.damageRules.directMagazineDetonationChance, 0, 0.5),
         },
-        airOps: {
-          airfieldLoadout: cleanedLoadout,
-          airfieldBombers: sumB,
-          airfieldFighters: sumF,
-        },
+        airOps: { ...workingCfg.airOps },
         amphibious: {
           landingWaveIntervalSec: num('cfg-wave-sec', workingCfg.amphibious.landingWaveIntervalSec, 5, 60),
           captureSpeed: num('cfg-cap-spd', workingCfg.amphibious.captureSpeed, 0.2, 4.0),
@@ -2235,17 +2217,12 @@ export class BattleHUD {
 
     const render = () => {
       const localPresets = listLocalPresets();
-      const workingLoadout: AircraftLoadoutEntry[] = (workingCfg.airOps.airfieldLoadout ?? []).map((e) => ({
-        modelId: e.modelId,
-        count: e.count,
-      }));
-      workingCfg.airOps.airfieldLoadout = workingLoadout;
 
       this.modalEl.innerHTML = `
         <div class="modal-backdrop">
           <div class="modal-card config-modal-card">
             <div class="modal-title" style="color:#f8fafc">${opts.title ?? '⚙ 战场预设'}</div>
-            <div class="modal-subtitle">${opts.subtitle ?? '自定义机场机队、两栖节奏、火炮射程与毁伤参数，可保存为本地/云端预设或生成导出码分享'}</div>
+            <div class="modal-subtitle">${opts.subtitle ?? '调整两栖节奏、物理毁伤、战区规模与火炮射程，可保存为预设或生成导出码分享'}</div>
 
             ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}" style="margin-bottom:10px">${statusMsg}</div>` : ''}
             ${
@@ -2276,25 +2253,14 @@ export class BattleHUD {
 
             <div class="config-sections-grid">
               <div class="config-group">
-                <div class="config-group-title">🏝 岛屿机场默认机种与数量</div>
-                <div id="cfg-af-loadout-rows" class="cfg-af-rows"></div>
-                <div class="cfg-af-add">
-                  <select id="cfg-af-add-sel">
-                    ${AIRCRAFT_CATALOG.map(
-                      (m) => `<option value="${m.id}">[${m.nation}·${roleTagCn(m.role)}] ${m.nameCn}</option>`
-                    ).join('')}
-                  </select>
-                  <input type="number" id="cfg-af-add-cnt" min="1" max="120" step="1" value="12" />
-                  <button class="ctrl-btn" id="cfg-af-add-btn" style="padding:4px 8px;font-size:11.5px">+添加</button>
-                </div>
-              </div>
-
-              <div class="config-group">
                 <div class="config-group-title">🏝 两栖夺岛与陆战</div>
                 <label class="config-field"><span>登陆艇波次间隔 (秒)</span><input type="number" id="cfg-wave-sec" min="5" max="60" step="1" value="${workingCfg.amphibious.landingWaveIntervalSec}" /></label>
                 <label class="config-field"><span>据点占领速度倍率</span><input type="number" id="cfg-cap-spd" min="0.2" max="4.0" step="0.1" value="${workingCfg.amphibious.captureSpeed}" /></label>
                 <label class="config-field"><span>守岛增援预备队数</span><input type="number" id="cfg-def-res" min="0" max="60" step="1" value="${workingCfg.amphibious.defenderReserveUnits}" /></label>
-                <div class="config-group-title" style="margin-top:10px">🛡 物理毁伤与船员</div>
+              </div>
+
+              <div class="config-group">
+                <div class="config-group-title">🛡 物理毁伤与船员</div>
                 <label class="config-field"><span>船员伤亡倍率</span><input type="number" id="cfg-crew-sc" min="0.1" max="3.0" step="0.05" value="${workingCfg.damageRules.crewCasualtyScale}" /></label>
                 <label class="config-field"><span>破口进水速率 (m³/s·m²)</span><input type="number" id="cfg-flood-sc" min="10" max="120" step="2" value="${workingCfg.damageRules.floodRatePerM2}" /></label>
                 <label class="config-field"><span>直接殉爆概率</span><input type="number" id="cfg-det-ch" min="0" max="0.5" step="0.01" value="${workingCfg.damageRules.directMagazineDetonationChance}" /></label>
@@ -2332,61 +2298,10 @@ export class BattleHUD {
         </div>
       `;
 
-      const renderAirfieldRows = () => {
-        const host = this.modalEl.querySelector('#cfg-af-loadout-rows');
-        if (!host) return;
-        if (workingLoadout.length === 0) {
-          host.innerHTML = '<div class="fleet-empty" style="padding:10px">暂无默认驻场机型，请在下方添加</div>';
-          return;
-        }
-        host.innerHTML = workingLoadout
-          .map((e, idx) => {
-            const m = getAircraftModel(e.modelId);
-            return `
-              <div class="cfg-af-row">
-                <span class="cfg-af-name" title="${m.summary}">${m.nameCn} <small>(${roleTagCn(m.role)})</small></span>
-                <div class="cfg-af-ctrl">
-                  <input type="number" data-gaf-idx="${idx}" min="0" max="200" step="1" value="${e.count}" />
-                  <button class="rm-btn" data-gaf-rm="${idx}" title="移除">×</button>
-                </div>
-              </div>`;
-          })
-          .join('');
-        host.querySelectorAll<HTMLInputElement>('[data-gaf-idx]').forEach((inp) => {
-          inp.addEventListener('input', () => {
-            const idx = Number(inp.dataset.gafIdx);
-            const v = Number(inp.value);
-            if (Number.isFinite(v) && workingLoadout[idx]) {
-              workingLoadout[idx].count = Math.max(0, Math.min(200, Math.round(v)));
-            }
-          });
-        });
-        host.querySelectorAll('[data-gaf-rm]').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            workingLoadout.splice(Number((btn as HTMLElement).dataset.gafRm), 1);
-            renderAirfieldRows();
-          });
-        });
-      };
-
-      renderAirfieldRows();
-
       const captureName = () => {
         const inp = this.modalEl.querySelector('#preset-name-input') as HTMLInputElement | null;
         if (inp) presetName = inp.value.trim() || '自定义预设';
       };
-
-      this.modalEl.querySelector('#cfg-af-add-btn')?.addEventListener('click', () => {
-        const sel = this.modalEl.querySelector('#cfg-af-add-sel') as HTMLSelectElement | null;
-        const cntEl = this.modalEl.querySelector('#cfg-af-add-cnt') as HTMLInputElement | null;
-        if (!sel) return;
-        const modelId = sel.value as AircraftModelId;
-        const cnt = Math.max(1, Math.min(200, Math.round(Number(cntEl?.value ?? 12) || 12)));
-        const existing = workingLoadout.find((e) => e.modelId === modelId);
-        if (existing) existing.count = Math.min(200, existing.count + cnt);
-        else workingLoadout.push({ modelId, count: cnt });
-        renderAirfieldRows();
-      });
 
       this.modalEl.querySelector('#preset-load-btn')?.addEventListener('click', () => {
         const val = (this.modalEl.querySelector('#preset-load-sel') as HTMLSelectElement | null)?.value ?? '';

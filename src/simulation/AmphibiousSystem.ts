@@ -19,7 +19,7 @@ import {
   TurretSpec,
 } from '../types';
 import { getAircraftModel } from '../config/aircraft';
-import { BattleConfig, DEFAULT_BATTLE_CONFIG, isCustomAirfieldLoadout } from '../config/battleConfig';
+import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { IslandTerrainManager } from '../scene/IslandTerrain';
 import { EffectsManager } from '../effects/EffectsManager';
 import { Battleship } from './Battleship';
@@ -568,19 +568,14 @@ export class AmphibiousManager {
     flagMesh.position.set(af.x + 44, y + 23, af.z - 5);
     this.root.add(flagMesh);
 
-    // Resolve concrete per-model aircraft stock:
-    // 1. Per-airfield override from pre-battle configurator
-    // 2. User-customized Global Config airfield loadout (when modified from default on non-sandbox maps)
-    // 3. Map's own historic airfield loadout (e.g. Midway Eastern Island F4F/SBD/TBF)
-    // 4. Global battleConfig.airOps.airfieldLoadout fallback
-    // 5. Legacy numeric fallback
+    // Resolve concrete per-model aircraft stock (single source of truth, no preset conflict!):
+    // 1. Per-airfield override from "配置舰船与机场机队"
+    // 2. Map's own airfield loadout (e.g. Midway Eastern Island F4F/SBD/TBF)
+    // 3. Fallback default airfield loadout
+    // 4. Legacy numeric fallback
     let stock: AircraftLoadoutEntry[] = [];
     if (customLoadout !== undefined) {
       stock = customLoadout
-        .filter((e) => e.count > 0)
-        .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
-    } else if (!useExactSpecCounts && isCustomAirfieldLoadout(this.battleConfig)) {
-      stock = (this.battleConfig.airOps.airfieldLoadout ?? [])
         .filter((e) => e.count > 0)
         .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
     } else if (af.aircraftLoadout && af.aircraftLoadout.length > 0) {
