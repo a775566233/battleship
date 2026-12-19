@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { FleetSide, RTSOrder, ShipClassId, ShipDeploymentPose } from '../types';
+import { FleetSide, RTSOrder, SelectableUnitInfo, ShipClassId, ShipDeploymentPose } from '../types';
 import { Battleship } from './Battleship';
 import { DEPLOY_ZONES, isInsideDeploymentZone } from '../services/StorageManager';
 import { SHIP_CATALOG } from '../config/ships';
@@ -16,9 +16,11 @@ export class RTSController {
   private rtsRoot = new THREE.Group();
   private deployRoot = new THREE.Group();
 
-  // Active RTS selection
+  // Active RTS selection (all unit kinds; selectedShipIds stays synced with selected ship IDs)
   public selectedShipIds = new Set<string>();
+  public selectedUnitIds = new Set<string>();
   private selectionRings = new Map<string, THREE.Mesh>();
+  private unitSelectionRings = new Map<string, THREE.Mesh>();
   private waypointMarkers = new Map<string, { ring: THREE.Mesh; line: THREE.Line }>();
   private targetReticles = new Map<string, THREE.Mesh>();
 
@@ -41,19 +43,63 @@ export class RTSController {
 
   public clearSelection(): void {
     this.selectedShipIds.clear();
+    this.selectedUnitIds.clear();
   }
 
   public selectShip(shipId: string, additive = false): void {
-    if (!additive) this.selectedShipIds.clear();
+    if (!additive) {
+      this.selectedShipIds.clear();
+      this.selectedUnitIds.clear();
+    }
     this.selectedShipIds.add(shipId);
+    this.selectedUnitIds.add(shipId);
+  }
+
+  public selectUnit(unit: SelectableUnitInfo, additive = false): void {
+    if (!additive) {
+      this.selectedShipIds.clear();
+      this.selectedUnitIds.clear();
+    }
+    this.selectedUnitIds.add(unit.id);
+    if (unit.kind === 'ship') {
+      this.selectedShipIds.add(unit.id);
+    }
+  }
+
+  public selectUnits(units: SelectableUnitInfo[], additive = false): void {
+    if (!additive) {
+      this.selectedShipIds.clear();
+      this.selectedUnitIds.clear();
+    }
+    for (const u of units) {
+      this.selectedUnitIds.add(u.id);
+      if (u.kind === 'ship') {
+        this.selectedShipIds.add(u.id);
+      }
+    }
   }
 
   public selectAllFleet(ships: Battleship[], fleet: FleetSide | 'both'): void {
     this.selectedShipIds.clear();
+    this.selectedUnitIds.clear();
     for (const s of ships) {
       if (s.isSinking()) continue;
       if (fleet === 'both' || s.config.fleet === fleet) {
         this.selectedShipIds.add(s.config.id);
+        this.selectedUnitIds.add(s.config.id);
+      }
+    }
+  }
+
+  public selectAllUnits(units: SelectableUnitInfo[], fleet: FleetSide | 'both'): void {
+    this.selectedShipIds.clear();
+    this.selectedUnitIds.clear();
+    for (const u of units) {
+      if (fleet === 'both' || u.fleet === fleet) {
+        this.selectedUnitIds.add(u.id);
+        if (u.kind === 'ship') {
+          this.selectedShipIds.add(u.id);
+        }
       }
     }
   }
@@ -112,7 +158,12 @@ export class RTSController {
     return 0;
   }
 
-  public updateRTSVisuals(allShips: Battleship[], battleTime: number, enabled: boolean): void {
+  public updateRTSVisuals(
+    allShips: Battleship[],
+    battleTime: number,
+    enabled: boolean,
+    allUnits: SelectableUnitInfo[] = []
+  ): void {
     this.rtsRoot.visible = enabled && !this.deploymentActive;
     if (!this.rtsRoot.visible) return;
 
@@ -124,9 +175,66 @@ export class RTSController {
       if (!s.isSinking()) aliveIds.add(s.config.id);
     }
 
-    // Prune dead selections
+    // Prune dead ship selections
     for (const id of Array.from(this.selectedShipIds)) {
-      if (!aliveIds.has(id)) this.selectedShipIds.delete(id);
+      if (!aliveIds.has(id)) {
+        this.selectedShipIds.delete(id);
+        this.selectedUnitIds.delete(id);
+      }
+    }
+
+    // Build lookup for non-ship selectable units (aircraft, ground, landing craft, batteries, etc.)
+    const nonShipMap = new Map<string, SelectableUnitInfo>();
+    for (const u of allUnits) {
+      if (u.kind !== 'ship') nonShipMap.set(u.id, u);
+    }
+    if (allUnits.length > 0) {
+      for (const id of Array.from(this.selectedUnitIds)) {
+        if (!aliveIds.has(id) && !nonShipMap.has(id)) {
+          this.selectedUnitIds.delete(id);
+        }
+      }
+    }
+
+    // 1b. Selection rings under selected non-ship units (aircraft, ground units, landing craft, fortifications)
+    for (const [id, mesh] of this.unitSelectionRings.entries()) {
+      if (!this.selectedUnitIds.has(id) || !nonShipMap.has(id)) {
+        this.rtsRoot.remove(mesh);
+        this.unitSelectionRings.delete(id);
+      }
+    }
+    for (const id of this.selectedUnitIds) {
+      const u = nonShipMap.get(id);
+      if (!u) continue;
+      let ring = this.unitSelectionRings.get(id);
+      if (!ring) {
+        const r =
+          u.kind === 'aircraft'
+            ? 22
+            : u.kind === 'airfield'
+            ? 85
+            : u.kind === 'battery'
+            ? 38
+            : u.kind === 'landing_craft'
+            ? 24
+            : 18;
+        const geo = new THREE.RingGeometry(r * 0.82, r, 24);
+        geo.rotateX(-Math.PI / 2);
+        const col = u.fleet === 'teamA' ? 0x34d399 : 0x38bdf8;
+        const mat = new THREE.MeshBasicMaterial({
+          color: col,
+          transparent: true,
+          opacity: 0.88,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        ring = new THREE.Mesh(geo, mat);
+        this.rtsRoot.add(ring);
+        this.unitSelectionRings.set(id, ring);
+      }
+      ring.position.set(u.position.x, u.kind === 'aircraft' ? u.position.y - 2 : u.position.y + 1.5, u.position.z);
+      const pulse = 1 + Math.sin(battleTime * 6) * 0.06;
+      ring.scale.set(pulse, 1, pulse);
     }
 
     // 1. Selection rings under selected ships

@@ -199,6 +199,7 @@ interface LandingCraftRuntime {
   wakeAccum: number;
   mesh: THREE.Group;
   hullMat: THREE.MeshStandardMaterial;
+  rtsMoveTarget?: THREE.Vector3 | null;
 }
 
 interface GroundUnitRuntime {
@@ -223,6 +224,7 @@ interface GroundUnitRuntime {
   turretGroup?: THREE.Group;
   hullMat?: THREE.MeshStandardMaterial;
   baseColorHex?: number;
+  rtsMoveTarget?: THREE.Vector3 | null;
 }
 
 export interface AmphibiousSummary {
@@ -1096,6 +1098,108 @@ export class AmphibiousManager {
     return best;
   }
 
+  /**
+   * Returns multiple distinct enemy ground targets sorted by proximity (and priority),
+   * so bomber squadrons can split into sub-flights and strike multiple targets instead of piling onto one dot.
+   */
+  public getEnemyGroundTargets(
+    attackerFleet: FleetSide,
+    fromPos: THREE.Vector3,
+    maxCount = 6
+  ): GroundTargetInfo[] {
+    const candidates: Array<{ info: GroundTargetInfo; score: number }> = [];
+
+    for (const cb of this.batteries) {
+      if (cb.destroyed || cb.fleet === attackerFleet) continue;
+      const d = fromPos.distanceTo(cb.position);
+      candidates.push({
+        info: { id: `cb-${cb.id}`, label: cb.label, fleet: cb.fleet, position: cb.position, radius: 22 },
+        score: d * 0.85,
+      });
+    }
+    for (const af of this.airfields) {
+      if (af.destroyed || af.fleet === attackerFleet) continue;
+      const d = fromPos.distanceTo(af.position);
+      candidates.push({
+        info: { id: `af-${af.id}`, label: af.label, fleet: af.fleet, position: af.position, radius: 40 },
+        score: d * 0.9,
+      });
+    }
+    for (const fort of this.fortifications) {
+      if (fort.destroyed || fort.fleet === attackerFleet) continue;
+      const d = fromPos.distanceTo(fort.position);
+      candidates.push({
+        info: { id: `fort-${fort.id}`, label: fort.label, fleet: fort.fleet, position: fort.position, radius: 18 },
+        score: d * 1.0,
+      });
+    }
+    for (const gu of this.groundUnits) {
+      if (!gu.alive || gu.fleet === attackerFleet) continue;
+      const d = fromPos.distanceTo(gu.position);
+      const mult = gu.type === 'tank' ? 0.92 : gu.type === 'artillery' ? 0.88 : 1.08;
+      candidates.push({
+        info: { id: `gu-${gu.id}`, label: gu.label, fleet: gu.fleet, position: gu.position, radius: 16 },
+        score: d * mult,
+      });
+    }
+
+    candidates.sort((a, b) => a.score - b.score);
+    return candidates.slice(0, Math.max(1, maxCount)).map((c) => c.info);
+  }
+
+  public applyRTSMoveToUnits(
+    unitIds: string[],
+    targetPos: THREE.Vector3,
+    allowedFleet: FleetSide | 'both'
+  ): number {
+    const idSet = new Set(unitIds);
+    const matchedGround = this.groundUnits.filter(
+      (g) => g.alive && idSet.has(`gu-${g.id}`) && (allowedFleet === 'both' || g.fleet === allowedFleet)
+    );
+    const matchedLC = this.landingCraft.filter(
+      (lc) => lc.alive && idSet.has(`lc-${lc.id}`) && (allowedFleet === 'both' || lc.fleet === allowedFleet)
+    );
+
+    const gSpacing = 42;
+    const gCols = Math.max(1, Math.ceil(Math.sqrt(matchedGround.length)));
+    matchedGround.forEach((g, i) => {
+      const col = i % gCols;
+      const row = Math.floor(i / gCols);
+      const ox = (col - (gCols - 1) * 0.5) * gSpacing;
+      const oz = (row - Math.floor((matchedGround.length - 1) / gCols) * 0.5) * gSpacing;
+      const tx = targetPos.x + ox;
+      const tz = targetPos.z + oz;
+      const th = this.terrain.getTerrainHeight(tx, tz);
+      g.rtsMoveTarget = new THREE.Vector3(tx, Math.max(0.5, th), tz);
+    });
+
+    const lcSpacing = 55;
+    matchedLC.forEach((lc, i) => {
+      const off = (i - (matchedLC.length - 1) * 0.5) * lcSpacing;
+      lc.rtsMoveTarget = new THREE.Vector3(targetPos.x + off, 0, targetPos.z);
+    });
+
+    return matchedGround.length + matchedLC.length;
+  }
+
+  public applyRTSStopToUnits(unitIds: string[], allowedFleet: FleetSide | 'both'): number {
+    const idSet = new Set(unitIds);
+    let count = 0;
+    for (const g of this.groundUnits) {
+      if (g.alive && idSet.has(`gu-${g.id}`) && (allowedFleet === 'both' || g.fleet === allowedFleet)) {
+        g.rtsMoveTarget = null;
+        count++;
+      }
+    }
+    for (const lc of this.landingCraft) {
+      if (lc.alive && idSet.has(`lc-${lc.id}`) && (allowedFleet === 'both' || lc.fleet === allowedFleet)) {
+        lc.rtsMoveTarget = null;
+        count++;
+      }
+    }
+    return count;
+  }
+
   public checkProjectileImpact(
     proj: Projectile,
     battleTime: number,
@@ -1556,8 +1660,9 @@ export class AmphibiousManager {
         this.effects.spawnFirePlume(lc.position);
       }
 
-      const dx = lc.targetBeach.x - lc.position.x;
-      const dz = lc.targetBeach.z - lc.position.z;
+      const lcGoal = lc.rtsMoveTarget ?? lc.targetBeach;
+      const dx = lcGoal.x - lc.position.x;
+      const dz = lcGoal.z - lc.position.z;
       const dist = Math.hypot(dx, dz);
       const heading = Math.atan2(dx, dz);
       const effSpeed = lc.speed * (0.25 + 0.75 * lc.damage.engine);
@@ -2055,9 +2160,16 @@ export class AmphibiousManager {
         }
       }
 
-      // B. Choose Strategic Movement Goal (BFV Sector-by-Sector Push & Garrison Defense!)
+      // B. Choose Strategic Movement Goal (RTS manual waypoint overrides AI sector push!)
       let moveTarget: THREE.Vector3 | null = null;
-      if (gu.speed > 0 && this.capturePoints.length > 0) {
+      if (gu.rtsMoveTarget) {
+        if (gu.position.distanceTo(gu.rtsMoveTarget) < 30) {
+          gu.rtsMoveTarget = null;
+        } else {
+          moveTarget = gu.rtsMoveTarget;
+        }
+      }
+      if (!moveTarget && gu.speed > 0 && this.capturePoints.length > 0) {
         // Priority 1: nearest Capture Point NOT securely owned by my fleet (or contested!)
         let bestCP: CapturePointRuntime | null = null;
         let bestCPDist = Infinity;
@@ -2080,7 +2192,7 @@ export class AmphibiousManager {
       const engageClose =
         targetPos !== null &&
         combatDist <= (isSectorDefender ? 580 : Math.max(gu.range * 0.95, 240));
-      const navTarget = engageClose ? targetPos : moveTarget;
+      const navTarget = gu.rtsMoveTarget ? moveTarget : engageClose ? targetPos : moveTarget;
 
       const effGroundSpeed = gu.tankDamage ? gu.speed * getTankSpeedFactor(gu.tankDamage) : gu.speed;
       if (navTarget && effGroundSpeed > 0) {

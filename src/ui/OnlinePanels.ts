@@ -77,6 +77,16 @@ export class OnlinePanels {
   private callbacks: OnlinePanelsCallbacks;
   private deployPanelEl: HTMLElement;
   private rtsBarEl: HTMLElement;
+  private rtsBarInitialized = false;
+  private rtsModePillEl: HTMLElement | null = null;
+  private rtsSelInfoEl: HTMLElement | null = null;
+  private rtsAiBtnEl: HTMLButtonElement | null = null;
+  private rtsClrBtnEl: HTMLButtonElement | null = null;
+  private rtsCallbacks: {
+    onSelectAll: () => void;
+    onResumeAI: () => void;
+    onClearSelect: () => void;
+  } | null = null;
   private toastEl: HTMLElement;
   private toastTimer: number | null = null;
 
@@ -2048,29 +2058,68 @@ export class OnlinePanels {
     onResumeAI: () => void;
     onClearSelect: () => void;
   }): void {
+    this.rtsCallbacks = {
+      onSelectAll: opts.onSelectAll,
+      onResumeAI: opts.onResumeAI,
+      onClearSelect: opts.onClearSelect,
+    };
+
     if (!opts.visible) {
-      this.rtsBarEl.style.display = 'none';
+      if (this.rtsBarEl.style.display !== 'none') {
+        this.rtsBarEl.style.display = 'none';
+      }
       return;
     }
-    this.rtsBarEl.style.display = 'flex';
+
+    if (!this.rtsBarInitialized) {
+      this.rtsBarInitialized = true;
+      this.rtsBarEl.innerHTML = `
+        <span class="rts-mode-pill" id="rts-mode-pill"></span>
+        <span class="rts-sel-info" id="rts-sel-info"></span>
+        <span class="rts-hint">左键拖拽框选 · 右键移动/集火/空袭 · 拖动右键旋转视角</span>
+        <div style="display:flex;gap:6px">
+          <button class="ctrl-btn" id="rts-all-btn" style="padding:3px 8px;font-size:11.5px">全选 (A)</button>
+          <button class="ctrl-btn" id="rts-ai-btn" style="padding:3px 8px;font-size:11.5px">恢复AI (S)</button>
+          <button class="ctrl-btn" id="rts-clr-btn" style="padding:3px 8px;font-size:11.5px">取消 (Esc)</button>
+        </div>
+      `;
+      this.rtsModePillEl = this.rtsBarEl.querySelector('#rts-mode-pill');
+      this.rtsSelInfoEl = this.rtsBarEl.querySelector('#rts-sel-info');
+      this.rtsAiBtnEl = this.rtsBarEl.querySelector('#rts-ai-btn');
+      this.rtsClrBtnEl = this.rtsBarEl.querySelector('#rts-clr-btn');
+
+      this.rtsBarEl.querySelector('#rts-all-btn')?.addEventListener('click', () => {
+        this.rtsCallbacks?.onSelectAll();
+      });
+      this.rtsAiBtnEl?.addEventListener('click', () => {
+        this.rtsCallbacks?.onResumeAI();
+      });
+      this.rtsClrBtnEl?.addEventListener('click', () => {
+        this.rtsCallbacks?.onClearSelect();
+      });
+    }
+
+    if (this.rtsBarEl.style.display !== 'flex') {
+      this.rtsBarEl.style.display = 'flex';
+    }
+    if (this.rtsModePillEl && this.rtsModePillEl.textContent !== opts.modeLabel) {
+      this.rtsModePillEl.textContent = opts.modeLabel;
+    }
+
     const selTxt =
       opts.selectedCount > 0
         ? `已选 <strong>${opts.selectedCount}</strong> 艘（${opts.selectedNames.slice(0, 3).join('、')}${opts.selectedNames.length > 3 ? '...' : ''}）`
         : '左键点击己方战舰选中（Shift多选）';
+    if (this.rtsSelInfoEl && this.rtsSelInfoEl.innerHTML !== selTxt) {
+      this.rtsSelInfoEl.innerHTML = selTxt;
+    }
 
-    this.rtsBarEl.innerHTML = `
-      <span class="rts-mode-pill">${opts.modeLabel}</span>
-      <span class="rts-sel-info">${selTxt}</span>
-      <span class="rts-hint">右键海面：航路点移动 · 右键敌舰：集火/航母空袭</span>
-      <div style="display:flex;gap:6px">
-        <button class="ctrl-btn" id="rts-all-btn" style="padding:3px 8px;font-size:11.5px">全选 (A)</button>
-        <button class="ctrl-btn" id="rts-ai-btn" style="padding:3px 8px;font-size:11.5px" ${opts.selectedCount === 0 ? 'disabled' : ''}>恢复AI (S)</button>
-        <button class="ctrl-btn" id="rts-clr-btn" style="padding:3px 8px;font-size:11.5px" ${opts.selectedCount === 0 ? 'disabled' : ''}>取消 (Esc)</button>
-      </div>
-    `;
-
-    this.rtsBarEl.querySelector('#rts-all-btn')?.addEventListener('click', () => opts.onSelectAll());
-    this.rtsBarEl.querySelector('#rts-ai-btn')?.addEventListener('click', () => opts.onResumeAI());
-    this.rtsBarEl.querySelector('#rts-clr-btn')?.addEventListener('click', () => opts.onClearSelect());
+    const disabled = opts.selectedCount === 0;
+    if (this.rtsAiBtnEl && this.rtsAiBtnEl.disabled !== disabled) {
+      this.rtsAiBtnEl.disabled = disabled;
+    }
+    if (this.rtsClrBtnEl && this.rtsClrBtnEl.disabled !== disabled) {
+      this.rtsClrBtnEl.disabled = disabled;
+    }
   }
 }

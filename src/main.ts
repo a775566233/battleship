@@ -85,6 +85,11 @@ class NavalBattleSimulation {
   private focusedUnitId: string | null = null;
   private lastFocusedPos = new THREE.Vector3();
   private pointerDownClient = { x: 0, y: 0, button: -1 };
+  private rtsMarqueeEl: HTMLDivElement;
+  private rtsBoxSelecting = false;
+  private rtsBoxMoved = false;
+  private rtsBoxShift = false;
+  private rtsBoxStart = { x: 0, y: 0 };
   private commanderA = new FleetCommander('teamA');
   private commanderB = new FleetCommander('teamB');
   private tacticTextA = '战列线机动';
@@ -424,6 +429,10 @@ class NavalBattleSimulation {
     // Restore server login session if token exists (silently falls back to Guest mode if offline!)
     this.serverClient.tryRestoreSession().then(() => this.syncAccountBadge());
 
+    this.rtsMarqueeEl = document.createElement('div');
+    this.rtsMarqueeEl.className = 'rts-marquee-box';
+    document.body.appendChild(this.rtsMarqueeEl);
+
     window.addEventListener('resize', () => this.onResize());
     this.renderer.domElement.addEventListener('contextmenu', (e) => {
       if (this.isRTSEnabled() || this.rts.deploymentActive) {
@@ -432,10 +441,33 @@ class NavalBattleSimulation {
     });
     this.renderer.domElement.addEventListener('pointerdown', (e) => {
       this.pointerDownClient = { x: e.clientX, y: e.clientY, button: e.button };
+      if (!this.inSetupScreen && this.isRTSEnabled() && e.button === 0 && !e.altKey) {
+        this.rtsBoxSelecting = true;
+        this.rtsBoxMoved = false;
+        this.rtsBoxShift = e.shiftKey;
+        this.rtsBoxStart = { x: e.clientX, y: e.clientY };
+        this.controls.enabled = false;
+      }
+    });
+    window.addEventListener('pointerup', (e) => {
+      if (this.rtsBoxSelecting) {
+        const wasMoved = this.rtsBoxMoved;
+        const startX = this.rtsBoxStart.x;
+        const startY = this.rtsBoxStart.y;
+        const additive = this.rtsBoxShift;
+        this.rtsBoxSelecting = false;
+        this.rtsBoxMoved = false;
+        this.rtsMarqueeEl.style.display = 'none';
+        this.controls.enabled = true;
+        if (wasMoved && this.isRTSEnabled() && !this.inSetupScreen) {
+          this.selectUnitsInScreenBox(startX, startY, e.clientX, e.clientY, additive);
+          return;
+        }
+      }
     });
     this.renderer.domElement.addEventListener('pointerup', (e) => {
       const moveDist = Math.hypot(e.clientX - this.pointerDownClient.x, e.clientY - this.pointerDownClient.y);
-      if (moveDist > 6) return; // User was orbiting/dragging camera, not clicking!
+      if (moveDist > 6) return; // User was orbiting/dragging camera or box-selecting, not clicking!
 
       // 1. Deployment Phase: Left-click ocean to place selected ship inside allowed zone!
       if (this.rts.deploymentActive && e.button === 0 && this.pointerDownClient.button === 0) {
@@ -461,9 +493,9 @@ class NavalBattleSimulation {
         return;
       }
 
-      // 3. RTS Mode Right-Click Command (Move to sea point OR Focus-fire / Air-strike enemy ship!)
+      // 3. RTS Mode Right-Click Command (Rusted Warfare-style: Move / Focus-fire / Multi-target Bombing!)
       if (!this.inSetupScreen && this.isRTSEnabled() && e.button === 2 && this.pointerDownClient.button === 2) {
-        if (this.rts.selectedShipIds.size > 0) {
+        if (this.rts.selectedUnitIds.size > 0) {
           this.handleRTSRightClick(e.clientX, e.clientY);
         }
         return;
@@ -472,17 +504,44 @@ class NavalBattleSimulation {
       // 4. Normal Left-Click: RTS selection (when RTS enabled) + Unit Focus Follow
       if (e.button === 0 && this.pointerDownClient.button === 0 && !this.inSetupScreen) {
         if (this.isRTSEnabled()) {
-          const clickedShip = this.pickShipAtScreen(e.clientX, e.clientY);
           const allowed = this.getRTSAllowedFleet();
-          if (clickedShip && (allowed === 'both' || clickedShip.config.fleet === allowed)) {
-            this.rts.selectShip(clickedShip.config.id, e.shiftKey);
-            this.rtsBarDirty = true;
-            this.focusedShipId = clickedShip.config.id;
-            this.focusedUnitId = clickedShip.config.id;
+          const clickedUnit = this.pickSelectableUnitAtScreen(e.clientX, e.clientY, allowed);
+          if (clickedUnit) {
+            this.rts.selectUnit(clickedUnit, e.shiftKey);
+            this.rtsBarDirty = false;
+            this.refreshRTSBar();
+            if (clickedUnit.kind === 'ship') {
+              this.focusedShipId = clickedUnit.id;
+            }
+            this.focusedUnitId = clickedUnit.id;
             return;
+          }
+          if (!e.shiftKey) {
+            this.rts.clearSelection();
+            this.rtsBarDirty = false;
+            this.refreshRTSBar();
           }
         }
         this.pick3DUnitAtScreen(e.clientX, e.clientY);
+      }
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (!this.rtsBoxSelecting) return;
+      const dx = e.clientX - this.rtsBoxStart.x;
+      const dy = e.clientY - this.rtsBoxStart.y;
+      if (!this.rtsBoxMoved && Math.hypot(dx, dy) > 6) {
+        this.rtsBoxMoved = true;
+      }
+      if (this.rtsBoxMoved) {
+        const left = Math.min(this.rtsBoxStart.x, e.clientX);
+        const top = Math.min(this.rtsBoxStart.y, e.clientY);
+        const width = Math.abs(dx);
+        const height = Math.abs(dy);
+        this.rtsMarqueeEl.style.display = 'block';
+        this.rtsMarqueeEl.style.left = `${left}px`;
+        this.rtsMarqueeEl.style.top = `${top}px`;
+        this.rtsMarqueeEl.style.width = `${width}px`;
+        this.rtsMarqueeEl.style.height = `${height}px`;
       }
     });
     this.renderer.domElement.addEventListener('pointermove', (e) => {
@@ -525,13 +584,15 @@ class NavalBattleSimulation {
       } else if (e.key === 'h' || e.key === 'H') {
         this.hud.toggleUIHidden();
       } else if ((e.key === 'a' || e.key === 'A') && this.isRTSEnabled()) {
-        this.rts.selectAllFleet(this.allShips, this.getRTSAllowedFleet());
-        this.rtsBarDirty = true;
+        this.rts.selectAllUnits(this.getAllSelectableUnits(), this.getRTSAllowedFleet());
+        this.rtsBarDirty = false;
+        this.refreshRTSBar();
       } else if ((e.key === 's' || e.key === 'S') && this.isRTSEnabled()) {
         this.issueRTSOrder({ kind: 'stop' });
       } else if (e.key === 'Escape' && this.isRTSEnabled()) {
         this.rts.clearSelection();
-        this.rtsBarDirty = true;
+        this.rtsBarDirty = false;
+        this.refreshRTSBar();
       } else if (e.key === ' ') {
         e.preventDefault();
         this.paused = !this.paused;
@@ -1092,6 +1153,13 @@ class NavalBattleSimulation {
             activeStrike
           );
           if (wave) {
+            const groundTargets = target
+              ? []
+              : this.amphibious.getEnemyGroundTargets(
+                  ship.config.fleet,
+                  ship.position,
+                  Math.max(2, Math.ceil(wave.count / 2))
+                );
             const strikeSquadId = this.airWing.launchSquadron(
               ship,
               target,
@@ -1100,7 +1168,10 @@ class NavalBattleSimulation {
               this.battleTime,
               this.addLog,
               target ? null : groundTarget?.position ?? null,
-              { mission: 'strike' }
+              {
+                mission: 'strike',
+                groundTargetPositions: groundTargets.map((t) => t.position),
+              }
             );
             // Launch coordinated escort fighters with the strike package (protect bombers & suppress target AA!)
             const curFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
@@ -1607,7 +1678,12 @@ class NavalBattleSimulation {
 
     this.updateCamera(realDt);
     this.updateRangeRingHover();
-    this.rts.updateRTSVisuals(this.allShips, this.battleTime, this.isRTSEnabled() && !this.inSetupScreen);
+    this.rts.updateRTSVisuals(
+      this.allShips,
+      this.battleTime,
+      this.isRTSEnabled() && !this.inSetupScreen,
+      this.isRTSEnabled() && !this.inSetupScreen ? this.getAllSelectableUnits() : []
+    );
 
     // Online PVP Host periodically sends lightweight position/heading sync snapshot to Guest
     if (
@@ -1874,63 +1950,170 @@ class NavalBattleSimulation {
     return best;
   }
 
+  private pickSelectableUnitAtScreen(
+    clientX: number,
+    clientY: number,
+    allowed: FleetSide | 'both'
+  ): SelectableUnitInfo | null {
+    const units = this.getAllSelectableUnits();
+    let best: SelectableUnitInfo | null = null;
+    let bestPx = 46;
+    const proj = new THREE.Vector3();
+    for (const u of units) {
+      if (allowed !== 'both' && u.fleet !== allowed) continue;
+      proj.copy(u.position).project(this.camera);
+      if (proj.z < -1 || proj.z > 1) continue;
+      const sx = (proj.x * 0.5 + 0.5) * window.innerWidth;
+      const sy = (-proj.y * 0.5 + 0.5) * window.innerHeight;
+      const px = Math.hypot(sx - clientX, sy - clientY);
+      if (px < bestPx) {
+        bestPx = px;
+        best = u;
+      }
+    }
+    return best;
+  }
+
+  private selectUnitsInScreenBox(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    additive: boolean
+  ): void {
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
+    const allowed = this.getRTSAllowedFleet();
+    const units = this.getAllSelectableUnits();
+    const matched: SelectableUnitInfo[] = [];
+    const proj = new THREE.Vector3();
+
+    for (const u of units) {
+      if (allowed !== 'both' && u.fleet !== allowed) continue;
+      proj.copy(u.position).project(this.camera);
+      if (proj.z < -1 || proj.z > 1) continue;
+      const sx = (proj.x * 0.5 + 0.5) * window.innerWidth;
+      const sy = (-proj.y * 0.5 + 0.5) * window.innerHeight;
+      if (sx >= minX && sx <= maxX && sy >= minY && sy <= maxY) {
+        matched.push(u);
+      }
+    }
+
+    if (matched.length > 0 || !additive) {
+      this.rts.selectUnits(matched, additive);
+      this.rtsBarDirty = false;
+      this.refreshRTSBar();
+    }
+  }
+
   private handleRTSRightClick(clientX: number, clientY: number): void {
     const clickedShip = this.pickShipAtScreen(clientX, clientY);
     const allowed = this.getRTSAllowedFleet();
+    const selAllIds = Array.from(this.rts.selectedUnitIds);
+    const selAirIds = selAllIds.filter((id) => id.startsWith('air-'));
+    const selGroundIds = selAllIds.filter((id) => id.startsWith('gu-') || id.startsWith('lc-'));
 
-    // Right-clicking an enemy ship orders focus fire / carrier strike on that target!
+    // 1. Right-clicking an enemy ship orders focus fire / carrier air-strike on that target!
     if (clickedShip) {
       const selShips = Array.from(this.rts.selectedShipIds)
         .map((id) => this.shipById.get(id))
         .filter((s): s is Battleship => !!s && !s.isSinking());
-      const anyEnemy = selShips.some((s) => s.config.fleet !== clickedShip.config.fleet);
-      if (anyEnemy) {
-        this.issueRTSOrder({ kind: 'attack_ship', targetShipId: clickedShip.config.id });
+      const anyEnemyShip = selShips.some((s) => s.config.fleet !== clickedShip.config.fleet);
+      const airCount = this.airWing.applyRTSAttackShip(selAirIds, clickedShip, allowed);
+
+      if (anyEnemyShip || airCount > 0) {
+        if (anyEnemyShip) {
+          this.issueRTSOrder({ kind: 'attack_ship', targetShipId: clickedShip.config.id });
+        }
         this.addLog({
           time: this.battleTime,
           fleet: allowed === 'both' ? undefined : allowed,
           severity: 'info',
-          text: `🎯 [RTS指令] 已命令 ${selShips.length} 艘战舰/航母集中火力打击 ${clickedShip.config.nameCn}！`,
+          text: `🎯 [RTS指令] 已命令 ${selShips.length} 艘战舰${airCount > 0 ? `与 ${airCount} 架战机` : ''}集火打击 ${clickedShip.config.nameCn}！`,
         });
         return;
       }
     }
 
-    // Otherwise right-clicking the sea sets a tactical waypoint!
+    // 2. Otherwise right-clicking sea/terrain moves units OR orders aircraft to split into sub-flights to bomb shore targets!
     const hit = this.raycastSeaOrTerrain(clientX, clientY);
-    if (hit) {
+    if (!hit) return;
+
+    const shipCount = this.rts.selectedShipIds.size;
+    if (shipCount > 0) {
       this.issueRTSOrder({ kind: 'move', targetPos: { x: Math.round(hit.x), z: Math.round(hit.z) } });
+    }
+
+    const groundMoved = this.amphibious.applyRTSMoveToUnits(selGroundIds, hit, allowed);
+
+    let airOrdered = 0;
+    if (selAirIds.length > 0) {
+      // Check if user clicked near enemy ground targets -> split into sub-flights bombing multiple targets!
+      const refFleet: FleetSide = allowed === 'both' ? 'teamA' : allowed;
+      const nearbyTargets = this.amphibious
+        .getEnemyGroundTargets(refFleet, hit, Math.max(2, Math.ceil(selAirIds.length / 2)))
+        .filter((t) => t.position.distanceTo(hit) < 650);
+      if (nearbyTargets.length > 0) {
+        airOrdered = this.airWing.applyRTSAttackGroundTargets(
+          selAirIds,
+          nearbyTargets.map((t) => t.position),
+          allowed
+        );
+      } else {
+        airOrdered = this.airWing.applyRTSMoveToAircraft(selAirIds, hit, allowed);
+      }
+    }
+
+    const parts: string[] = [];
+    if (shipCount > 0) parts.push(`${shipCount} 艘战舰`);
+    if (groundMoved > 0) parts.push(`${groundMoved} 支地面/登陆单位`);
+    if (airOrdered > 0) parts.push(`${airOrdered} 架战机`);
+    if (parts.length > 0) {
       this.addLog({
         time: this.battleTime,
         fleet: allowed === 'both' ? undefined : allowed,
         severity: 'info',
-        text: `🧭 [RTS指令] 已命令 ${this.rts.selectedShipIds.size} 艘战舰驶向坐标 (${Math.round(hit.x)}, ${Math.round(hit.z)})！`,
+        text: `🧭 [RTS指令] 已命令 ${parts.join('、')} 前往目标区域 (${Math.round(hit.x)}, ${Math.round(hit.z)})！`,
       });
     }
   }
 
   private issueRTSOrder(order: RTSOrder): void {
-    const shipIds = Array.from(this.rts.selectedShipIds);
-    if (shipIds.length === 0) return;
     const allowed = this.getRTSAllowedFleet();
-    this.rts.applyOrderToShips(shipIds, order, this.allShips, allowed);
-    if (this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_player' && this.onlineWS) {
-      this.onlineWS.sendRTSCommand({ shipIds, order });
+    const shipIds = Array.from(this.rts.selectedShipIds);
+    if (shipIds.length > 0) {
+      this.rts.applyOrderToShips(shipIds, order, this.allShips, allowed);
+      if (this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_player' && this.onlineWS) {
+        this.onlineWS.sendRTSCommand({ shipIds, order });
+      }
+    }
+    if (order.kind === 'stop') {
+      const allIds = Array.from(this.rts.selectedUnitIds);
+      this.amphibious.applyRTSStopToUnits(allIds, allowed);
+      this.airWing.applyRTSStopToAircraft(allIds, allowed);
     }
     this.rtsBarDirty = true;
   }
 
   private refreshRTSBar(): void {
     const visible = this.isRTSEnabled() && !this.inSetupScreen;
-    const selNames = Array.from(this.rts.selectedShipIds)
-      .map((id) => this.shipById.get(id)?.config.nameCn)
+    const allUnits = visible ? this.getAllSelectableUnits() : [];
+    const unitMap = new Map(allUnits.map((u) => [u.id, u]));
+    const selNames = Array.from(this.rts.selectedUnitIds)
+      .map((id) => {
+        const sh = this.shipById.get(id);
+        if (sh) return sh.config.nameCn;
+        return unitMap.get(id)?.label;
+      })
       .filter((x): x is string => !!x);
     const modeLabel =
       this.currentGameMode === 'sandbox'
-        ? '🛠 沙盒模式 · 双阵营 RTS 指挥'
+        ? '🛠 沙盒模式 · 全单位 RTS 指挥'
         : this.pvpSubMode === 'vs_player'
-        ? `🌐 联机 PVP · ${this.pvpMyFleet === 'teamA' ? '红方' : '蓝方'} RTS 指挥`
-        : '⚔ 人机对战 · 红方 RTS 指挥';
+        ? `🌐 联机 PVP · ${this.pvpMyFleet === 'teamA' ? '红方' : '蓝方'}全单位指挥`
+        : '⚔ 人机对战 · 红方全单位指挥';
 
     this.onlinePanels.updateRTSBar({
       visible,
@@ -1938,8 +2121,9 @@ class NavalBattleSimulation {
       selectedCount: selNames.length,
       selectedNames: selNames,
       onSelectAll: () => {
-        this.rts.selectAllFleet(this.allShips, this.getRTSAllowedFleet());
-        this.rtsBarDirty = true;
+        this.rts.selectAllUnits(this.getAllSelectableUnits(), this.getRTSAllowedFleet());
+        this.rtsBarDirty = false;
+        this.refreshRTSBar();
       },
       onResumeAI: () => {
         this.issueRTSOrder({ kind: 'stop' });
@@ -1947,7 +2131,8 @@ class NavalBattleSimulation {
       },
       onClearSelect: () => {
         this.rts.clearSelection();
-        this.rtsBarDirty = true;
+        this.rtsBarDirty = false;
+        this.refreshRTSBar();
       },
     });
   }

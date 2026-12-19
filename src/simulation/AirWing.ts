@@ -520,7 +520,11 @@ export class AirWingManager {
     battleTime: number,
     onLog: (entry: BattleLogEntry) => void,
     groundTargetPos: THREE.Vector3 | null = null,
-    options?: { mission?: 'strike' | 'cap' | 'escort'; escortSquadronId?: number | null }
+    options?: {
+      mission?: 'strike' | 'cap' | 'escort';
+      escortSquadronId?: number | null;
+      groundTargetPositions?: THREE.Vector3[];
+    }
   ): number {
     const spec = carrier.config.airWing;
     if (!spec) return -1;
@@ -573,6 +577,14 @@ export class AirWingManager {
           ? sideSign * (0.28 + Math.min(3, rank) * 0.14)
           : sideSign * (0.08 + Math.min(3, rank) * 0.06);
 
+      const groundTargetsList = options?.groundTargetPositions;
+      const assignedGroundTarget =
+        !target && groundTargetsList && groundTargetsList.length > 0
+          ? groundTargetsList[Math.floor(i / 2) % groundTargetsList.length].clone()
+          : groundTargetPos
+          ? groundTargetPos.clone()
+          : null;
+
       const unit: AircraftUnit = {
         id: this.nextId++,
         squadronId,
@@ -586,7 +598,7 @@ export class AirWingManager {
         modelName: planeLabel,
         modelSpec: planeModel,
         targetShip: target,
-        targetGroundPos: groundTargetPos ? groundTargetPos.clone() : null,
+        targetGroundPos: assignedGroundTarget,
         targetPlaneId: null,
         state: i === 0 ? 'takeoff' : 'queued',
         launchDelay: i * 0.55,
@@ -644,7 +656,11 @@ export class AirWingManager {
     battleTime: number,
     onLog: (entry: BattleLogEntry) => void,
     modelId?: AircraftModelId,
-    options?: { mission?: 'strike' | 'cap' | 'escort'; escortSquadronId?: number | null }
+    options?: {
+      mission?: 'strike' | 'cap' | 'escort';
+      escortSquadronId?: number | null;
+      groundTargetPositions?: THREE.Vector3[];
+    }
   ): number {
     const squadronId = this.nextSquadronId++;
     const fwd = new THREE.Vector3(Math.sin(heading), 0, Math.cos(heading));
@@ -689,6 +705,12 @@ export class AirWingManager {
           ? sideSign * (0.28 + Math.min(3, rank) * 0.14)
           : sideSign * (0.08 + Math.min(3, rank) * 0.06);
 
+      const groundTargetsList = options?.groundTargetPositions;
+      const assignedGroundTarget =
+        !target && groundTargetsList && groundTargetsList.length > 0
+          ? groundTargetsList[Math.floor(i / 2) % groundTargetsList.length].clone()
+          : null;
+
       const unit: AircraftUnit = {
         id: this.nextId++,
         squadronId,
@@ -702,7 +724,7 @@ export class AirWingManager {
         modelName: model.nameCn,
         modelSpec: model,
         targetShip: target,
-        targetGroundPos: null,
+        targetGroundPos: assignedGroundTarget,
         targetPlaneId: null,
         state: i === 0 ? 'takeoff' : 'queued',
         launchDelay: i * 0.6,
@@ -2078,6 +2100,89 @@ export class AirWingManager {
     const u = this.units[index];
     this.scene.remove(u.mesh);
     this.units.splice(index, 1);
+  }
+
+  public applyRTSAttackShip(
+    unitIds: string[],
+    targetShip: Battleship,
+    allowedFleet: FleetSide | 'both'
+  ): number {
+    const idSet = new Set(unitIds);
+    let count = 0;
+    for (const u of this.units) {
+      if (u.state === 'queued' || u.state === 'crashing') continue;
+      if (!idSet.has(`air-${u.id}`)) continue;
+      if (allowedFleet !== 'both' && u.fleet !== allowedFleet) continue;
+      if (u.fleet === targetShip.config.fleet) continue;
+      u.targetShip = targetShip;
+      u.targetGroundPos = null;
+      u.targetPlaneId = null;
+      u.state = u.role === 'fighter' ? 'flak_suppress' : 'approach';
+      count++;
+    }
+    return count;
+  }
+
+  public applyRTSAttackGroundTargets(
+    unitIds: string[],
+    groundTargets: THREE.Vector3[],
+    allowedFleet: FleetSide | 'both'
+  ): number {
+    if (groundTargets.length === 0) return 0;
+    const idSet = new Set(unitIds);
+    const matched = this.units.filter(
+      (u) =>
+        u.state !== 'queued' &&
+        u.state !== 'crashing' &&
+        idSet.has(`air-${u.id}`) &&
+        (allowedFleet === 'both' || u.fleet === allowedFleet)
+    );
+    matched.forEach((u, i) => {
+      u.targetShip = null;
+      u.targetPlaneId = null;
+      u.targetGroundPos = groundTargets[Math.floor(i / 2) % groundTargets.length].clone();
+      u.state = 'approach';
+      u.droppedOrdnance = false;
+    });
+    return matched.length;
+  }
+
+  public applyRTSMoveToAircraft(
+    unitIds: string[],
+    targetPos: THREE.Vector3,
+    allowedFleet: FleetSide | 'both'
+  ): number {
+    const idSet = new Set(unitIds);
+    const matched = this.units.filter(
+      (u) =>
+        u.state !== 'queued' &&
+        u.state !== 'crashing' &&
+        idSet.has(`air-${u.id}`) &&
+        (allowedFleet === 'both' || u.fleet === allowedFleet)
+    );
+    matched.forEach((u, i) => {
+      const offX = ((i % 4) - 1.5) * 35;
+      const offZ = Math.floor(i / 4) * 35;
+      u.targetShip = null;
+      u.targetPlaneId = null;
+      u.targetGroundPos = new THREE.Vector3(targetPos.x + offX, Math.max(0, targetPos.y), targetPos.z + offZ);
+      u.state = 'approach';
+    });
+    return matched.length;
+  }
+
+  public applyRTSStopToAircraft(unitIds: string[], allowedFleet: FleetSide | 'both'): number {
+    const idSet = new Set(unitIds);
+    let count = 0;
+    for (const u of this.units) {
+      if (u.state === 'queued' || u.state === 'crashing') continue;
+      if (!idSet.has(`air-${u.id}`)) continue;
+      if (allowedFleet !== 'both' && u.fleet !== allowedFleet) continue;
+      u.targetGroundPos = null;
+      u.state = u.role === 'fighter' ? 'cap' : 'rtb';
+      count++;
+    }
+    return count;
   }
 
   public clear(): void {
