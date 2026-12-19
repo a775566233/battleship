@@ -59,6 +59,50 @@ function simulate2DRange(
 }
 
 /**
+ * Computes projectile vertical height relative to muzzle when passing horizontal distance targetDist.
+ * Works accurately whether the shell is still ascending (close-range elevated shore target) or descending!
+ */
+function simulate2DHeightAtDist(
+  v0: number,
+  pitch: number,
+  drag: number,
+  targetDist: number
+): { y: number; time: number; reached: boolean } {
+  let vx = Math.cos(pitch) * v0;
+  let vy = Math.sin(pitch) * v0;
+  let x = 0;
+  let y = 0;
+  let t = 0;
+  const dt = 0.06;
+  const maxT = 20;
+
+  while (t < maxT) {
+    const speed = Math.hypot(vx, vy);
+    const ax = -drag * speed * vx;
+    const ay = -BALLISTIC_GRAVITY - drag * speed * vy;
+    const nx = x + vx * dt + 0.5 * ax * dt * dt;
+    const ny = y + vy * dt + 0.5 * ay * dt * dt;
+    vx += ax * dt;
+    vy += ay * dt;
+    t += dt;
+
+    if (nx >= targetDist) {
+      const frac = nx !== x ? (targetDist - x) / (nx - x) : 0;
+      return {
+        y: y + (ny - y) * frac,
+        time: t - dt + dt * frac,
+        reached: true,
+      };
+    }
+    if (ny < -40 && vy < 0) break;
+    x = nx;
+    y = ny;
+  }
+
+  return { y, time: t, reached: false };
+}
+
+/**
  * Solves realistic naval ballistic fire-control solution:
  * - Predicts moving target lead point iteratively
  * - Solves true barrel elevation angle with gravity + quadratic air drag
@@ -136,15 +180,38 @@ export function solveBallisticSolution(
 
   let bestPitch = lo;
   let bestTime = flightTime;
-  for (let i = 0; i < 10; i++) {
-    const mid = (lo + hi) * 0.5;
-    const sim = simulate2DRange(spec.muzzleVelocity, mid, spec.dragCoeff, dy);
-    bestPitch = mid;
-    bestTime = sim.time;
-    if (sim.range < horizDist) {
-      lo = mid;
-    } else {
-      hi = mid;
+
+  // For elevated shore targets (dy > 2m), solve pitch by height at exact target horizontal distance
+  // so fast guns don't miss the ascending crossing and slam flat into the shoreline hillside!
+  if (dy > 2.0) {
+    const maxAngle = Math.min(spec.maxElevation, 0.72);
+    // Find minimum pitch whose arc actually passes over/through (horizDist, dy)
+    let found = false;
+    for (let i = 0; i < 12; i++) {
+      const mid = (lo + hi) * 0.5;
+      const sim = simulate2DHeightAtDist(spec.muzzleVelocity, mid, spec.dragCoeff, horizDist);
+      bestPitch = mid;
+      bestTime = sim.time;
+      if (!sim.reached || sim.y < dy) {
+        lo = mid;
+      } else {
+        found = true;
+        hi = mid;
+      }
+    }
+    // Slight loft margin so shells arc cleanly onto hilltop batteries instead of clipping the beach slope
+    bestPitch = Math.min(maxAngle, bestPitch + (found ? 0.018 : 0.0));
+  } else {
+    for (let i = 0; i < 10; i++) {
+      const mid = (lo + hi) * 0.5;
+      const sim = simulate2DRange(spec.muzzleVelocity, mid, spec.dragCoeff, dy);
+      bestPitch = mid;
+      bestTime = sim.time;
+      if (sim.range < horizDist) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
     }
   }
 

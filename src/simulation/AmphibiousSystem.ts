@@ -19,6 +19,26 @@ import {
   TurretSpec,
 } from '../types';
 import { getAircraftModel } from '../config/aircraft';
+import { DeployedLandEntry } from '../config/economy';
+import {
+  AAGunModelSpec,
+  ArtilleryModelSpec,
+  TankModelSpec,
+  resolveAAGunModel,
+  resolveArtilleryModel,
+  resolveTankModel,
+} from '../config/landUnits';
+import {
+  buildAAGunFortModel,
+  buildATBunkerModel,
+  buildArtilleryModel,
+  buildCoastalBatteryModel,
+  buildInfantrySquadModel,
+  buildLandingCraftModel,
+  buildPillboxModel,
+  buildTankModel,
+  buildTrenchModel,
+} from '../models/LandUnitModelBuilder';
 import { ShoreTargetSnapshot } from './CarrierTaskAllocator';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { IslandTerrainManager } from '../scene/IslandTerrain';
@@ -44,6 +64,7 @@ import {
   createFortificationDamage,
   createLandingCraftDamage,
   createTankDamage,
+  createTankDamageFromProfile,
   formatAirfieldDamageSummary,
   formatArtilleryDamageSummary,
   formatCoastalBatterySummary,
@@ -170,6 +191,7 @@ interface FortificationRuntime {
   turretGroup?: THREE.Group;
   primaryMat: THREE.MeshStandardMaterial;
   baseColorHex: number;
+  aaSpec?: AAGunModelSpec;
 }
 
 interface CapturePointRuntime {
@@ -226,6 +248,8 @@ interface GroundUnitRuntime {
   hullMat?: THREE.MeshStandardMaterial;
   baseColorHex?: number;
   rtsMoveTarget?: THREE.Vector3 | null;
+  tankSpec?: TankModelSpec;
+  artSpec?: ArtilleryModelSpec;
 }
 
 export interface AmphibiousSummary {
@@ -393,7 +417,7 @@ export class AmphibiousManager {
       }
       for (const g of isl.initialGarrison) {
         if (!canSpawn(g.type as PVPExtraUnitType)) continue;
-        this.spawnGroundUnit(g.type, g.fleet ?? isl.owner, g.x, g.z, g.label, g.weapon);
+        this.spawnGroundUnit(g.type, g.fleet ?? isl.owner, g.x, g.z, g.label, g.weapon, g.modelId);
       }
     }
 
@@ -478,42 +502,9 @@ export class AmphibiousManager {
     fleet: FleetSide
   ): void {
     const y = Math.max(2, this.terrain.getTerrainHeight(cb.x, cb.z));
-    const g = new THREE.Group();
+    const built = buildCoastalBatteryModel(cb.caliberMm, fleet);
+    const g = built.group;
     g.position.set(cb.x, y, cb.z);
-
-    const concreteMat = new THREE.MeshStandardMaterial({ color: 0x6f7370, roughness: 0.92 });
-    const steelMat = new THREE.MeshStandardMaterial({ color: 0x3b4046, roughness: 0.55, metalness: 0.45 });
-    const accentMat = new THREE.MeshBasicMaterial({ color: fleet === 'teamA' ? 0xff6b4a : 0x38bdf8 });
-
-    const bunker = new THREE.Mesh(new THREE.CylinderGeometry(12.5, 15.5, 6.8, 8), concreteMat);
-    bunker.position.y = 2.8;
-    bunker.castShadow = true;
-    bunker.receiveShadow = true;
-    g.add(bunker);
-
-    const turretGroup = new THREE.Group();
-    turretGroup.position.y = 6.6;
-    const gunHouse = new THREE.Mesh(new THREE.BoxGeometry(9.2, 4.0, 11.2), steelMat);
-    gunHouse.position.y = 2.0;
-    gunHouse.castShadow = true;
-    turretGroup.add(gunHouse);
-
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(7.8, 0.35, 7.8), accentMat);
-    stripe.position.y = 4.15;
-    turretGroup.add(stripe);
-
-    const barrelGroup = new THREE.Group();
-    barrelGroup.position.set(0, 2.3, 5.2);
-    const barrelLen = cb.caliberMm >= 200 ? 15.5 : 11.5;
-    for (const ox of [-1.5, 1.5]) {
-      const bGeo = new THREE.CylinderGeometry(0.38, 0.55, barrelLen, 8);
-      bGeo.rotateX(Math.PI / 2);
-      const bMesh = new THREE.Mesh(bGeo, steelMat);
-      bMesh.position.set(ox, 0, barrelLen * 0.5);
-      barrelGroup.add(bMesh);
-    }
-    turretGroup.add(barrelGroup);
-    g.add(turretGroup);
 
     this.root.add(g);
     this.batteries.push({
@@ -528,10 +519,10 @@ export class AmphibiousManager {
       damage: createCoastalBatteryDamage(),
       destroyed: false,
       mesh: g,
-      turretGroup,
-      barrelGroup,
-      concreteMat,
-      steelMat,
+      turretGroup: built.turretGroup,
+      barrelGroup: built.barrelGroup,
+      concreteMat: built.concreteMat,
+      steelMat: built.steelMat,
     });
   }
 
@@ -629,123 +620,120 @@ export class AmphibiousManager {
     this.airfields.push(runtime);
   }
 
+  /**
+   * Spawns a player- or AI-deployed land unit, fortification, coastal battery, or airfield
+   * purchased during the pre-battle economy deployment phase (with exact aircraft loadout!).
+   */
+  public spawnDeployedLandUnit(entry: DeployedLandEntry, fleet: FleetSide): void {
+    if (entry.kind === 'tank' || entry.kind === 'artillery' || entry.kind === 'infantry') {
+      this.spawnGroundUnit(entry.kind, fleet, entry.x, entry.z, entry.label, entry.weapon, entry.modelId);
+      return;
+    }
+    if (entry.kind === 'coastal_battery') {
+      const cal = entry.caliberMm ?? 203;
+      this.spawnCoastalBattery(
+        {
+          id: entry.id,
+          label: entry.label,
+          x: entry.x,
+          z: entry.z,
+          caliberMm: cal,
+          range: cal >= 305 ? 3550 : cal >= 203 ? 3300 : 2950,
+          reloadTime: cal >= 305 ? 12.8 : cal >= 203 ? 9.5 : 7.5,
+          fleet,
+        },
+        fleet
+      );
+      return;
+    }
+    if (entry.kind === 'airfield') {
+      this.spawnAirfield(
+        {
+          id: entry.id,
+          label: entry.label,
+          x: entry.x,
+          z: entry.z,
+          heading: entry.heading,
+          length: 280,
+          aircraftLoadout: entry.aircraftLoadout ?? [],
+          aircraftReserve: 0,
+          fighterReserve: 0,
+          fleet,
+        },
+        fleet,
+        true,
+        entry.aircraftLoadout ?? []
+      );
+      return;
+    }
+    // Fortifications: aa_fort, pillbox, at_bunker, trench
+    this.spawnFortification(
+      {
+        id: entry.id,
+        label: entry.label,
+        type: entry.kind,
+        modelId: entry.modelId,
+        x: entry.x,
+        z: entry.z,
+        heading: entry.heading,
+        length: 70,
+        fleet,
+      },
+      fleet
+    );
+  }
+
   private spawnFortification(fort: FortificationSpec, fleet: FleetSide): void {
     const y = Math.max(1.0, this.terrain.getTerrainHeight(fort.x, fort.z));
     const heading = fort.heading ?? 0;
     const len = fort.length ?? 62;
-    const g = new THREE.Group();
-    g.position.set(fort.x, y, fort.z);
-    g.rotation.y = heading;
 
-    const concreteMat = new THREE.MeshStandardMaterial({ color: 0x6b6f6a, roughness: 0.94 });
-    const sandbagMat = new THREE.MeshStandardMaterial({ color: 0x8b7e62, roughness: 0.95 });
-    const earthMat = new THREE.MeshStandardMaterial({ color: 0x453d34, roughness: 0.96 });
-    const steelMat = new THREE.MeshStandardMaterial({ color: 0x2f343a, metalness: 0.5, roughness: 0.5 });
-    const accentMat = new THREE.MeshBasicMaterial({ color: fleet === 'teamA' ? 0xff6b4a : 0x38bdf8 });
-
+    let g: THREE.Group;
     let turretGroup: THREE.Group | undefined;
+    let primaryMat: THREE.MeshStandardMaterial;
+    let aaSpec: AAGunModelSpec | undefined;
     let range = 420;
     let reloadTime = 1.0;
 
     if (fort.type === 'pillbox') {
-      // Octagonal reinforced concrete machine-gun pillbox with firing embrasure!
-      const base = new THREE.Mesh(new THREE.CylinderGeometry(8.5, 10.2, 4.6, 8), concreteMat);
-      base.position.y = 2.0;
-      base.castShadow = true;
-      base.receiveShadow = true;
-      g.add(base);
-      const slit = new THREE.Mesh(new THREE.CylinderGeometry(8.7, 8.7, 0.9, 8), steelMat);
-      slit.position.y = 3.1;
-      g.add(slit);
-      const roof = new THREE.Mesh(new THREE.CylinderGeometry(9.2, 9.6, 1.3, 8), concreteMat);
-      roof.position.y = 4.6;
-      g.add(roof);
-      const mark = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.35, 3.6), accentMat);
-      mark.position.y = 5.4;
-      g.add(mark);
+      const built = buildPillboxModel(fleet);
+      g = built.group;
+      primaryMat = built.primaryMat;
       range = 430;
       reloadTime = 0.72;
     } else if (fort.type === 'at_bunker') {
-      // Low-profile armored anti-tank casemate with 75mm/88mm long barrel!
-      const hull = new THREE.Mesh(new THREE.BoxGeometry(14.5, 4.8, 12.5), concreteMat);
-      hull.position.y = 2.2;
-      hull.castShadow = true;
-      g.add(hull);
-      const berm = new THREE.Mesh(new THREE.BoxGeometry(17.5, 2.2, 15.2), earthMat);
-      berm.position.y = 0.9;
-      g.add(berm);
-      turretGroup = new THREE.Group();
-      turretGroup.position.set(0, 3.4, 0);
-      const shield = new THREE.Mesh(new THREE.BoxGeometry(4.8, 2.8, 4.2), steelMat);
-      turretGroup.add(shield);
-      const bGeo = new THREE.CylinderGeometry(0.28, 0.38, 11.5, 7);
-      bGeo.rotateX(Math.PI / 2);
-      const barrel = new THREE.Mesh(bGeo, steelMat);
-      barrel.position.set(0, 0.2, 6.2);
-      turretGroup.add(barrel);
-      const mark = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.35, 3.8), accentMat);
-      mark.position.set(0, 2.1, 0);
-      turretGroup.add(mark);
-      g.add(turretGroup);
-      range = 760;
-      reloadTime = 4.2;
+      const built = buildATBunkerModel(fleet);
+      g = built.group;
+      turretGroup = built.turretGroup;
+      primaryMat = built.primaryMat;
+      range = 780;
+      reloadTime = 4.0;
     } else if (fort.type === 'aa_fort') {
-      // Sandbagged circular AA Flak Pit with rotating twin heavy AA barrels!
-      const pit = new THREE.Mesh(new THREE.CylinderGeometry(11.5, 13.0, 3.2, 12, 1, true), sandbagMat);
-      pit.position.y = 1.6;
-      g.add(pit);
-      const floor = new THREE.Mesh(new THREE.CylinderGeometry(11.2, 11.2, 0.6, 12), concreteMat);
-      floor.position.y = 0.4;
-      g.add(floor);
-      turretGroup = new THREE.Group();
-      turretGroup.position.set(0, 2.4, 0);
-      const mount = new THREE.Mesh(new THREE.BoxGeometry(4.4, 2.6, 4.8), steelMat);
-      turretGroup.add(mount);
-      for (const ox of [-0.9, 0.9]) {
-        const bGeo = new THREE.CylinderGeometry(0.22, 0.32, 9.8, 6);
-        bGeo.rotateX(Math.PI / 2 - 0.55);
-        const barrel = new THREE.Mesh(bGeo, steelMat);
-        barrel.position.set(ox, 2.6, 3.5);
-        turretGroup.add(barrel);
-      }
-      const mark = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.35, 3.2), accentMat);
-      mark.position.set(0, 1.5, 0);
-      turretGroup.add(mark);
-      g.add(turretGroup);
-      range = 1420;
-      reloadTime = 2.4;
+      aaSpec = resolveAAGunModel(fort.modelId, fleet);
+      const built = buildAAGunFortModel(aaSpec, fleet);
+      g = built.group;
+      turretGroup = built.turretGroup;
+      primaryMat = built.primaryMat;
+      range = aaSpec.range;
+      reloadTime = aaSpec.reloadTime;
     } else {
-      // Zig-zag Defensive Trench Line with sandbag parapets (provides 50% cover to friendly infantry!)
-      const segs = 3;
-      const segL = len / segs;
-      for (let s = 0; s < segs; s++) {
-        const zOff = (s - 1) * segL * 0.92;
-        const xOff = s % 2 === 0 ? -3.5 : 3.5;
-        const ditch = new THREE.Mesh(new THREE.BoxGeometry(5.6, 1.2, segL), earthMat);
-        ditch.position.set(xOff, 0.4, zOff);
-        g.add(ditch);
-        for (const side of [-3.4, 3.4]) {
-          const parapet = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.3, segL + 1.2), sandbagMat);
-          parapet.position.set(xOff + side, 1.2, zOff);
-          parapet.castShadow = true;
-          g.add(parapet);
-        }
-      }
-      const mark = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.6, 0.4), accentMat);
-      mark.position.set(0, 3.8, 0);
-      g.add(mark);
+      const built = buildTrenchModel(len, fleet);
+      g = built.group;
+      primaryMat = built.primaryMat;
       range = 340;
       reloadTime = 1.25;
     }
 
+    g.position.set(fort.x, y, fort.z);
+    g.rotation.y = heading;
+
     const isTrench = fort.type === 'trench';
-    const primaryMat = isTrench || fort.type === 'aa_fort' ? sandbagMat : concreteMat;
     const baseColorHex = isTrench || fort.type === 'aa_fort' ? 0x8b7e62 : 0x6b6f6a;
 
     this.root.add(g);
     this.fortifications.push({
       id: fort.id,
-      label: fort.label,
+      label: aaSpec ? `${fort.label} (${aaSpec.nameCn})` : fort.label,
       type: fort.type,
       fleet,
       position: new THREE.Vector3(fort.x, y + 3.0, fort.z),
@@ -760,6 +748,7 @@ export class AmphibiousManager {
       turretGroup,
       primaryMat,
       baseColorHex,
+      aaSpec,
     });
   }
 
@@ -771,23 +760,8 @@ export class AmphibiousManager {
     cargo: GroundUnitType,
     infantryWeapon?: InfantryWeaponType
   ): void {
-    const g = new THREE.Group();
-    const hullMat = new THREE.MeshStandardMaterial({ color: 0x5c665d, roughness: 0.8 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x2a2e33, roughness: 0.7 });
-    const accentMat = new THREE.MeshBasicMaterial({ color: fleet === 'teamA' ? 0xff6b4a : 0x38bdf8 });
-
-    const hull = new THREE.Mesh(new THREE.BoxGeometry(6.2, 2.4, 17.5), hullMat);
-    hull.position.y = 1.2;
-    hull.castShadow = true;
-    g.add(hull);
-    const ramp = new THREE.Mesh(new THREE.BoxGeometry(5.6, 3.2, 0.7), darkMat);
-    ramp.position.set(0, 1.7, 9.0);
-    ramp.rotation.x = 0.18;
-    g.add(ramp);
-    const marker = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.3, 4.4), accentMat);
-    marker.position.set(0, 2.4, -1.5);
-    g.add(marker);
-
+    const built = buildLandingCraftModel(fleet, cargo);
+    const g = built.group;
     g.position.set(spawnX, 0.4, spawnZ);
     this.root.add(g);
 
@@ -803,7 +777,7 @@ export class AmphibiousManager {
       alive: true,
       wakeAccum: 0,
       mesh: g,
-      hullMat,
+      hullMat: built.hullMat,
     });
   }
 
@@ -813,111 +787,21 @@ export class AmphibiousManager {
     x: number,
     z: number,
     label: string,
-    weapon?: InfantryWeaponType
+    weapon?: InfantryWeaponType,
+    modelId?: string
   ): void {
     const y = Math.max(0.5, this.terrain.getTerrainHeight(x, z));
-    const g = new THREE.Group();
-    g.position.set(x, y, z);
-
     const isRed = fleet === 'teamA';
-    const armorMat = new THREE.MeshStandardMaterial({
-      color: isRed ? 0x4f6142 : 0x73694f,
-      roughness: 0.82,
-    });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x26292d, roughness: 0.75 });
-    const accentMat = new THREE.MeshBasicMaterial({ color: isRed ? 0xff6b4a : 0x38bdf8 });
 
+    let g: THREE.Group;
     let turretGroup: THREE.Group | undefined;
+    let hullMat: THREE.MeshStandardMaterial | undefined;
+    let baseColorHex = isRed ? 0x4f6142 : 0x73694f;
+    let tankSpec: TankModelSpec | undefined;
+    let artSpec: ArtilleryModelSpec | undefined;
+
     const infWeapon: InfantryWeaponType | undefined =
       type === 'infantry' ? weapon ?? INFANTRY_WEAPON_ROTATION[this.nextId % INFANTRY_WEAPON_ROTATION.length] : undefined;
-
-    if (type === 'tank') {
-      const body = new THREE.Mesh(new THREE.BoxGeometry(6.0, 2.7, 10.8), armorMat);
-      body.position.y = 1.8;
-      body.castShadow = true;
-      g.add(body);
-      for (const tx of [-3.2, 3.2]) {
-        const track = new THREE.Mesh(new THREE.BoxGeometry(1.25, 2.0, 11.0), darkMat);
-        track.position.set(tx, 1.0, 0);
-        g.add(track);
-      }
-      turretGroup = new THREE.Group();
-      turretGroup.position.set(0, 3.4, 0.4);
-      const tHead = new THREE.Mesh(new THREE.BoxGeometry(4.1, 2.0, 5.0), armorMat);
-      tHead.position.y = 1.0;
-      turretGroup.add(tHead);
-      const tMark = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.28, 2.7), accentMat);
-      tMark.position.y = 2.1;
-      turretGroup.add(tMark);
-      const barrelGeo = new THREE.CylinderGeometry(0.28, 0.34, 7.0, 6);
-      barrelGeo.rotateX(Math.PI / 2);
-      const barrel = new THREE.Mesh(barrelGeo, darkMat);
-      barrel.position.set(0, 1.05, 5.1);
-      turretGroup.add(barrel);
-      g.add(turretGroup);
-    } else if (type === 'artillery') {
-      turretGroup = new THREE.Group();
-      const shield = new THREE.Mesh(new THREE.BoxGeometry(5.6, 3.6, 0.7), armorMat);
-      shield.position.set(0, 2.2, 1.3);
-      turretGroup.add(shield);
-      const trail = new THREE.Mesh(new THREE.BoxGeometry(1.8, 1.0, 8.0), darkMat);
-      trail.position.set(0, 0.8, -2.8);
-      turretGroup.add(trail);
-      const bGeo = new THREE.CylinderGeometry(0.32, 0.46, 9.0, 7);
-      bGeo.rotateX(Math.PI / 2 - 0.35);
-      const barrel = new THREE.Mesh(bGeo, darkMat);
-      barrel.position.set(0, 3.6, 3.9);
-      turretGroup.add(barrel);
-      const mark = new THREE.Mesh(new THREE.SphereGeometry(0.95, 6, 6), accentMat);
-      mark.position.set(0, 4.7, 0);
-      turretGroup.add(mark);
-      g.add(turretGroup);
-    } else {
-      // 3D Infantry Squad with weapon-specific visual gear!
-      const offsets: Array<[number, number]> = [
-        [-3.6, -2.0],
-        [3.6, -2.0],
-        [-2.0, 2.8],
-        [2.4, 2.6],
-      ];
-      for (const [ox, oz] of offsets) {
-        const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.9, 2.8, 6), armorMat);
-        torso.position.set(ox, 1.5, oz);
-        g.add(torso);
-        const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.75, 6, 6), darkMat);
-        helmet.position.set(ox, 3.2, oz);
-        g.add(helmet);
-      }
-
-      // Weapon specialist prop in squad center
-      if (infWeapon === 'flamethrower') {
-        const tankMat = new THREE.MeshBasicMaterial({ color: 0xf97316 });
-        const fuelPack = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 2.2, 6), tankMat);
-        fuelPack.position.set(0, 2.1, 0);
-        g.add(fuelPack);
-      } else if (infWeapon === 'mortar') {
-        const tubeGeo = new THREE.CylinderGeometry(0.38, 0.45, 3.6, 6);
-        tubeGeo.rotateX(0.45);
-        const tube = new THREE.Mesh(tubeGeo, darkMat);
-        tube.position.set(0, 1.8, 0.4);
-        g.add(tube);
-      } else if (infWeapon === 'mg') {
-        const tripod = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.0, 3.2), darkMat);
-        tripod.position.set(0, 1.4, 1.2);
-        g.add(tripod);
-      } else if (infWeapon === 'grenade') {
-        const satchel = new THREE.Mesh(new THREE.SphereGeometry(0.85, 6, 6), new THREE.MeshBasicMaterial({ color: 0xfacc15 }));
-        satchel.position.set(0, 2.6, 0.8);
-        g.add(satchel);
-      }
-
-      // Color-coded squad marker pip above squad
-      const pip = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.3, 0.3), accentMat);
-      pip.position.set(0, 6.2, 0);
-      g.add(pip);
-    }
-
-    this.root.add(g);
 
     let maxHp = 110;
     let speed = 0;
@@ -925,16 +809,29 @@ export class AmphibiousManager {
     let reloadTime = 1.0;
 
     if (type === 'tank') {
-      maxHp = isRed ? 275 : 210;
-      speed = 25;
-      range = 520;
-      reloadTime = 3.8;
+      tankSpec = resolveTankModel(modelId, fleet);
+      const built = buildTankModel(tankSpec, fleet);
+      g = built.group;
+      turretGroup = built.turretGroup;
+      hullMat = built.hullMat;
+      baseColorHex = tankSpec.hullColor;
+      maxHp = Math.round(tankSpec.frontArmorMm * 3.4);
+      speed = tankSpec.speed;
+      range = tankSpec.range;
+      reloadTime = tankSpec.reloadTime;
     } else if (type === 'artillery') {
-      maxHp = 135;
+      artSpec = resolveArtilleryModel(modelId, fleet);
+      const built = buildArtilleryModel(artSpec, fleet);
+      g = built.group;
+      turretGroup = built.turretGroup;
+      hullMat = built.hullMat;
+      baseColorHex = artSpec.paintColor;
+      maxHp = artSpec.caliberMm >= 150 ? 155 : 128;
       speed = 0;
-      range = 1750;
-      reloadTime = 6.5;
+      range = artSpec.range;
+      reloadTime = artSpec.reloadTime;
     } else {
+      g = buildInfantrySquadModel(fleet, infWeapon!);
       const baseInfHp = infWeapon === 'flamethrower' ? 135 : 115;
       maxHp = isRed ? Math.round(baseInfHp * 1.35) : baseInfHp;
       speed = infWeapon === 'mortar' ? 12.5 : 16.5;
@@ -948,11 +845,22 @@ export class AmphibiousManager {
         range = 190;
         reloadTime = 2.4;
       } else {
-        // flamethrower
         range = 145;
         reloadTime = 0.72;
       }
     }
+
+    g.position.set(x, y, z);
+    this.root.add(g);
+
+    const tankDmg = tankSpec
+      ? createTankDamageFromProfile(
+          tankSpec.frontArmorMm,
+          tankSpec.sideArmorMm,
+          tankSpec.rearArmorMm,
+          tankSpec.crew
+        )
+      : undefined;
 
     this.groundUnits.push({
       id: this.nextId++,
@@ -968,13 +876,15 @@ export class AmphibiousManager {
       reloadTimer: 0.8 + Math.random() * 1.8,
       hp: maxHp,
       maxHp,
-      tankDamage: type === 'tank' ? createTankDamage(isRed) : undefined,
+      tankDamage: tankDmg,
       artDamage: type === 'artillery' ? createArtilleryDamage() : undefined,
       alive: true,
       mesh: g,
       turretGroup,
-      hullMat: type !== 'infantry' ? armorMat : undefined,
-      baseColorHex: isRed ? 0x4f6142 : 0x73694f,
+      hullMat,
+      baseColorHex,
+      tankSpec,
+      artSpec,
     });
   }
 
@@ -1061,10 +971,18 @@ export class AmphibiousManager {
           bestSupInRange = { id: af.id, label: af.label, fleet: af.fleet, position: af.position, radius: 40 };
         }
       }
+      for (const fort of this.fortifications) {
+        if (fort.destroyed || fort.fleet === attackerFleet) continue;
+        const d = fromPos.distanceTo(fort.position);
+        if (d < bestSupDist) {
+          bestSupDist = d;
+          bestSupInRange = { id: fort.id, label: fort.label, fleet: fort.fleet, position: fort.position, radius: fort.type === 'trench' ? 28 : 18 };
+        }
+      }
       if (bestSupInRange) return bestSupInRange;
     }
 
-    // 3. Fallback (nothing in range yet): guide ship toward nearest active Coastal Battery, then Airfield, then Ground Unit!
+    // 3. Fallback (nothing in range yet): guide ship toward nearest active Coastal Battery, then Airfield, then Fortification, then Ground Unit!
     let best: GroundTargetInfo | null = null;
     let bestDist = Infinity;
 
@@ -1077,6 +995,15 @@ export class AmphibiousManager {
       }
     }
     if (best) return best;
+
+    for (const fort of this.fortifications) {
+      if (fort.destroyed || fort.fleet === attackerFleet) continue;
+      const d = fromPos.distanceTo(fort.position);
+      if (d < bestDist) {
+        bestDist = d;
+        best = { id: fort.id, label: fort.label, fleet: fort.fleet, position: fort.position, radius: fort.type === 'trench' ? 28 : 18 };
+      }
+    }
 
     for (const af of this.airfields) {
       if (af.destroyed || af.fleet === attackerFleet) continue;
@@ -2058,13 +1985,16 @@ export class AmphibiousManager {
             }
             if (fort.reloadTimer <= 0) {
               fort.reloadTimer = fort.reloadTime * (0.85 + Math.random() * 0.3);
-              aaFires.push({
-                fleet: fort.fleet,
-                label: fort.label,
-                origin: fort.position.clone().add(new THREE.Vector3(0, 3.5, 0)),
-                targetPos: plane.position,
-                targetVel: plane.velocity,
-              });
+              const bursts = fort.aaSpec?.burstCount ?? 1;
+              for (let b = 0; b < bursts; b++) {
+                aaFires.push({
+                  fleet: fort.fleet,
+                  label: fort.label,
+                  origin: fort.position.clone().add(new THREE.Vector3((b - (bursts - 1) * 0.5) * 0.8, 3.5, 0)),
+                  targetPos: plane.position,
+                  targetVel: plane.velocity,
+                });
+              }
             }
           }
         }
@@ -2328,32 +2258,33 @@ export class AmphibiousManager {
         const dir = targetPos.clone().sub(fireOrigin).normalize();
 
         if (gu.type === 'artillery' || gu.weapon === 'mortar') {
-          // Real parabolic artillery or 60mm/81mm mortar shells!
+          // Real parabolic artillery, direct-fire AT guns (PaK 40 / 88mm), or 60mm/81mm mortar shells!
           const isMortar = gu.weapon === 'mortar';
+          const as = gu.artSpec;
           const shellSpec: TurretSpec = {
             id: `land-${gu.id}`,
             label: gu.label,
             category: 'secondary',
-            caliberMm: isMortar ? 81 : 120,
+            caliberMm: isMortar ? 81 : as?.caliberMm ?? 120,
             barrels: 1,
-            shellType: 'HE',
+            shellType: isMortar ? 'HE' : as?.shellType ?? 'HE',
             position: [0, 0, 0],
             restYaw: 0,
             arcHalfWidth: Math.PI,
-            minRange: 65,
+            minRange: as?.directFire ? 20 : 65,
             maxRange: gu.range,
             reloadTime: gu.reloadTime,
-            muzzleVelocity: isMortar ? 235 : 390,
-            dragCoeff: 0.00028,
-            damage: isMortar ? 0.32 : 0.40,
-            penetrationMm: isMortar ? 25 : 65,
-            fireChance: 0.14,
+            muzzleVelocity: isMortar ? 235 : as?.muzzleVelocity ?? 390,
+            dragCoeff: as?.directFire ? 0.00012 : 0.00028,
+            damage: isMortar ? 0.32 : as?.damage ?? 0.40,
+            penetrationMm: isMortar ? 25 : as?.penetrationMm ?? 65,
+            fireChance: as?.shellType === 'AP' ? 0.10 : 0.16,
             floodChance: 0.02,
-            dispersionRad: isMortar ? 0.045 : 0.032,
+            dispersionRad: isMortar ? 0.045 : as?.dispersionRad ?? 0.032,
             traverseSpeed: 0.8,
             elevationSpeed: 0.8,
             maxElevation: 0.78,
-            barrelLength: 5,
+            barrelLength: as?.barrelLength ?? 5,
             turretScale: 1,
           };
           const sol = solveBallisticSolution(fireOrigin, targetPos, new THREE.Vector3(), shellSpec);
@@ -2438,6 +2369,7 @@ export class AmphibiousManager {
           }
 
           const isTank = gu.type === 'tank';
+          const ts = gu.tankSpec;
           if (targetUnit) {
             this.damageGroundUnit(
               targetUnit,
@@ -2445,11 +2377,11 @@ export class AmphibiousManager {
                 attackerFleet: gu.fleet,
                 attackerLabel: gu.label,
                 attackerPos: gu.position,
-                penetrationMm: isTank ? (gu.fleet === 'teamA' ? 92 : 68) : 14,
-                explosivePower: isTank ? 0.88 : 0.18,
-                infantryDmg: (isTank ? 46 : 19) * (0.78 + Math.random() * 0.45),
+                penetrationMm: isTank ? (ts?.penetrationMm ?? (gu.fleet === 'teamA' ? 92 : 68)) : 14,
+                explosivePower: isTank ? (ts?.explosivePower ?? 0.88) : 0.18,
+                infantryDmg: (isTank ? (ts?.infantryDmg ?? 46) : 19) * (0.78 + Math.random() * 0.45),
                 isSplash: false,
-                caliberMm: isTank ? 75 : 13,
+                caliberMm: isTank ? (ts?.caliberMm ?? 75) : 13,
               },
               battleTime,
               onLog

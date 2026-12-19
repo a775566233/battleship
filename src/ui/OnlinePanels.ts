@@ -17,6 +17,34 @@ import {
 } from '../types';
 import { ServerClient } from '../services/ServerClient';
 import {
+  AIR_WING_PACKAGES,
+  AIRFIELD_BASE_COST,
+  BattleEconomyConfig,
+  DeployableLandKind,
+  DeployedLandEntry,
+  DeployedShipEntry,
+  FactionPool,
+  SideDeploymentPlan,
+  getAAGunCost,
+  getAircraftCost,
+  getAllowedAAGunsForSide,
+  getAllowedAircraftForSide,
+  getAllowedArtilleryForSide,
+  getAllowedShipsForSide,
+  getAllowedTanksForSide,
+  getArtilleryCost,
+  getCoastalBatteryCost,
+  getEconomyForMap,
+  getFortCost,
+  getInfantryCost,
+  getLoadoutCost,
+  getShipCost,
+  getSidePlanCost,
+  getTankCost,
+} from '../config/economy';
+import { AA_GUN_CATALOG, ARTILLERY_CATALOG, TANK_CATALOG } from '../config/landUnits';
+import { getAircraftModel } from '../config/aircraft';
+import {
   createLocalSave,
   DEFAULT_PVP_LIMITS,
   deleteLocalSave,
@@ -1342,45 +1370,21 @@ export class OnlinePanels {
                   .join('')}
               </div>
               ${renderPresetBarHtml('ai', aiBundled)}
-              <div class="pvp-ai-rosters" style="margin-top:10px">
-                <div class="pvp-roster-col">
-                  <div style="font-weight:700;color:#ff8a70;margin-bottom:6px">🔴 你的舰队（红方 ${aiRoster.teamA.length} 艘）</div>
-                  <div style="display:flex;gap:6px;margin-bottom:6px">
-                    <select id="ai-add-a" class="online-input" style="flex:1">
-                      ${SHIP_CATALOG.map((s) => `<option value="${s.classId}">[${s.category}] ${s.nameCn}</option>`).join('')}
-                    </select>
-                    <button class="ctrl-btn" id="ai-add-a-btn">+加入</button>
+              ${(() => {
+                const chosenMap = selectedMapId === 'sandbox' ? curSbMap : (MAP_CATALOG.find((m) => m.id === selectedMapId) ?? MAP_CATALOG[0]);
+                const eco = getEconomyForMap(chosenMap);
+                const fLbl = (f: FactionPool) => (f === 'allies' ? '同盟国' : f === 'axis' ? '轴心国' : '不限');
+                return `
+                  <div class="online-box" style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;padding:10px 14px;font-size:12.5px">
+                    <span>红方：<strong style="color:#fbbf24">$${eco.budgetA}</strong>（${fLbl(eco.allowedFactions.teamA)}）</span>
+                    <span>蓝方：<strong style="color:#fbbf24">$${eco.budgetB}</strong>（${fLbl(eco.allowedFactions.teamB)}）</span>
+                    <span>部署时限：<strong style="color:#34d399">${eco.deployTimeSec}s</strong></span>
                   </div>
-                  <div class="pvp-chips">
-                    ${aiRoster.teamA
-                      .map(
-                        (cid, idx) =>
-                          `<span class="pvp-chip red">${SHIP_CATALOG.find((s) => s.classId === cid)?.nameCn ?? cid} <button data-ai-rm-a="${idx}">×</button></span>`
-                      )
-                      .join('')}
-                  </div>
-                </div>
-                <div class="pvp-roster-col">
-                  <div style="font-weight:700;color:#7dd3fc;margin-bottom:6px">🔵 AI 对手舰队（蓝方 ${aiRoster.teamB.length} 艘）</div>
-                  <div style="display:flex;gap:6px;margin-bottom:6px">
-                    <select id="ai-add-b" class="online-input" style="flex:1">
-                      ${SHIP_CATALOG.map((s) => `<option value="${s.classId}">[${s.category}] ${s.nameCn}</option>`).join('')}
-                    </select>
-                    <button class="ctrl-btn" id="ai-add-b-btn">+加入</button>
-                  </div>
-                  <div class="pvp-chips">
-                    ${aiRoster.teamB
-                      .map(
-                        (cid, idx) =>
-                          `<span class="pvp-chip blue">${SHIP_CATALOG.find((s) => s.classId === cid)?.nameCn ?? cid} <button data-ai-rm-b="${idx}">×</button></span>`
-                      )
-                      .join('')}
-                  </div>
-                </div>
-              </div>
+                `;
+              })()}
               <div style="margin-top:12px;display:flex;justify-content:flex-end">
-                <button class="primary-restart" id="hub-start-vs-ai-btn" ${aiRoster.teamA.length > 0 && aiRoster.teamB.length > 0 ? '' : 'disabled'}>
-                  🚩 进入己方阵营自由部署 → RTS 开战
+                <button class="primary-restart" id="hub-start-vs-ai-btn">
+                  进入部署
                 </button>
               </div>
             </div>`
@@ -1493,6 +1497,34 @@ export class OnlinePanels {
                 <div class="online-form-row">
                   <label>总吨位上限（最大 ${serverLimits.maxTotalTons}t）</label>
                   <input id="cr-max-tons" type="number" class="online-input" min="5000" max="${serverLimits.maxTotalTons}" step="5000" value="${serverLimits.maxTotalTons}" />
+                </div>
+                <div class="online-form-row">
+                  <label>红方经费</label>
+                  <input id="cr-eco-ba" type="number" class="online-input" min="500" step="200" value="6000" />
+                </div>
+                <div class="online-form-row">
+                  <label>蓝方经费</label>
+                  <input id="cr-eco-bb" type="number" class="online-input" min="500" step="200" value="6000" />
+                </div>
+                <div class="online-form-row">
+                  <label>红方阵营</label>
+                  <select id="cr-eco-fa" class="online-input">
+                    <option value="allies" selected>同盟国</option>
+                    <option value="axis">轴心国</option>
+                    <option value="both">不限</option>
+                  </select>
+                </div>
+                <div class="online-form-row">
+                  <label>蓝方阵营</label>
+                  <select id="cr-eco-fb" class="online-input">
+                    <option value="axis" selected>轴心国</option>
+                    <option value="allies">同盟国</option>
+                    <option value="both">不限</option>
+                  </select>
+                </div>
+                <div class="online-form-row">
+                  <label>部署时间（秒）</label>
+                  <input id="cr-eco-dt" type="number" class="online-input" min="30" max="600" step="10" value="120" />
                 </div>
               </div>
               ${renderPresetBarHtml('cr', crBundled)}
@@ -1795,6 +1827,25 @@ export class OnlinePanels {
           }
           maxPerUnitType[u.id] = Math.min(srvMax, Math.max(0, Number(inp?.value ?? srvMax)));
         }
+        const ecoBudgetA = Math.max(500, Number((this.hostEl.querySelector('#cr-eco-ba') as HTMLInputElement | null)?.value) || 6000);
+        const ecoBudgetB = Math.max(500, Number((this.hostEl.querySelector('#cr-eco-bb') as HTMLInputElement | null)?.value) || 6000);
+        const ecoDeploySec = Math.max(30, Math.min(600, Number((this.hostEl.querySelector('#cr-eco-dt') as HTMLInputElement | null)?.value) || 120));
+        const ecoFactionA = ((this.hostEl.querySelector('#cr-eco-fa') as HTMLSelectElement | null)?.value || 'allies') as FactionPool;
+        const ecoFactionB = ((this.hostEl.querySelector('#cr-eco-fb') as HTMLSelectElement | null)?.value || 'axis') as FactionPool;
+        const baseMapForEco =
+          rawMapChoice === 'sandbox'
+            ? this.callbacks.getSandboxMap()
+            : rawMapChoice === 'export' && importedPVPMap
+            ? importedPVPMap.map
+            : MAP_CATALOG.find((m) => m.id === rawMapChoice) ?? MAP_CATALOG[0];
+        const baseEco = getEconomyForMap(baseMapForEco);
+        const ecoCfg: BattleEconomyConfig = {
+          ...baseEco,
+          budgetA: ecoBudgetA,
+          budgetB: ecoBudgetB,
+          deployTimeSec: ecoDeploySec,
+          allowedFactions: { teamA: ecoFactionA, teamB: ecoFactionB },
+        };
         try {
           const res = await this.client.createRoom({
             name,
@@ -1813,6 +1864,7 @@ export class OnlinePanels {
               allowedShipIds: [],
               allowedUnitTypes,
               maxPerUnitType,
+              economyConfigJson: JSON.stringify(ecoCfg),
             },
           });
           this.closeModal();
@@ -2044,6 +2096,290 @@ export class OnlinePanels {
 
   public hideDeploymentPanel(): void {
     this.deployPanelEl.style.display = 'none';
+  }
+
+  public updateDeploymentTimer(timeLeftSec: number): void {
+    const el = this.deployPanelEl.querySelector('#dep-timer-txt') as HTMLElement | null;
+    if (!el) return;
+    const mins = Math.floor(Math.max(0, timeLeftSec) / 60);
+    const secs = Math.floor(Math.max(0, timeLeftSec) % 60);
+    el.textContent = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    el.style.color = timeLeftSec <= 20 ? '#f87171' : '#34d399';
+  }
+
+  public showEconomyDeploymentPanel(opts: {
+    myFleet: FleetSide;
+    economy: BattleEconomyConfig;
+    plan: SideDeploymentPlan;
+    activeTab: 'sea' | 'land' | 'air' | 'deployed';
+    pendingBuyLabel: string | null;
+    selectedUnitId: string | null;
+    timeLeftSec: number;
+    waitingOpponent: boolean;
+    onTab: (tab: 'sea' | 'land' | 'air' | 'deployed') => void;
+    onStartBuyShip: (classId: ShipClassId) => void;
+    onStartBuyLand: (kind: DeployableLandKind, opts?: { modelId?: string; weapon?: 'mg' | 'mortar' | 'grenade' | 'flamethrower'; caliberMm?: 150 | 203 | 305; label: string; cost: number }) => void;
+    onSelectUnit: (id: string) => void;
+    onRefundUnit: (id: string) => void;
+    onRotate: (deltaRad: number) => void;
+    onApplyPackage: (pkgId: string) => void;
+    onAdjustAircraft: (modelId: string, delta: number) => void;
+    onAutoDeploy: () => void;
+    onConfirm: () => void;
+    onCancel: () => void;
+  }): void {
+    this.deployPanelEl.style.display = 'flex';
+    const budgetTotal = opts.myFleet === 'teamA' ? opts.economy.budgetA : opts.economy.budgetB;
+    const spent = getSidePlanCost(opts.plan);
+    const remaining = budgetTotal - spent;
+    const mins = Math.floor(Math.max(0, opts.timeLeftSec) / 60);
+    const secs = Math.floor(Math.max(0, opts.timeLeftSec) % 60);
+    const timerTxt = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    const factionPool = opts.economy.allowedFactions[opts.myFleet];
+    const factionLabel = factionPool === 'allies' ? '同盟国' : factionPool === 'axis' ? '轴心国' : '不限';
+
+    let bodyHtml = '';
+
+    if (opts.activeTab === 'sea') {
+      const shipIds = getAllowedShipsForSide(opts.economy, opts.myFleet);
+      bodyHtml = shipIds
+        .map((id) => {
+          const meta = SHIP_CATALOG.find((s) => s.classId === id)!;
+          const cost = getShipCost(id);
+          const canBuy = remaining >= cost;
+          return `
+            <button class="dep-item" data-buy-ship="${id}" ${canBuy ? '' : 'disabled'} style="opacity:${canBuy ? 1 : 0.45}">
+              <span><strong>${meta.nameCn}</strong> <small>${meta.categoryCn}</small></span>
+              <span style="color:#fbbf24">$${cost}</span>
+            </button>
+          `;
+        })
+        .join('');
+    } else if (opts.activeTab === 'land') {
+      if (!opts.economy.allowLandUnits) {
+        bodyHtml = `<div class="dep-sub">当前地图仅限海上单位</div>`;
+      } else {
+        const items: Array<{ key: string; label: string; tag: string; cost: number; kind: DeployableLandKind; modelId?: string; weapon?: string; caliberMm?: number }> = [];
+        for (const tId of getAllowedTanksForSide(opts.economy, opts.myFleet)) {
+          items.push({ key: `tank:${tId}`, label: TANK_CATALOG[tId].nameCn, tag: '坦克', cost: getTankCost(tId), kind: 'tank', modelId: tId });
+        }
+        for (const aId of getAllowedArtilleryForSide(opts.economy, opts.myFleet)) {
+          items.push({ key: `art:${aId}`, label: ARTILLERY_CATALOG[aId].nameCn, tag: '火炮', cost: getArtilleryCost(aId), kind: 'artillery', modelId: aId });
+        }
+        for (const aaId of getAllowedAAGunsForSide(opts.economy, opts.myFleet)) {
+          items.push({ key: `aa:${aaId}`, label: AA_GUN_CATALOG[aaId].nameCn, tag: '防空', cost: getAAGunCost(aaId), kind: 'aa_fort', modelId: aaId });
+        }
+        items.push({ key: 'inf:mg', label: '重机枪班', tag: '步兵', cost: getInfantryCost('mg'), kind: 'infantry', weapon: 'mg' });
+        items.push({ key: 'inf:mortar', label: '迫击炮班', tag: '步兵', cost: getInfantryCost('mortar'), kind: 'infantry', weapon: 'mortar' });
+        items.push({ key: 'inf:flamethrower', label: '喷火工兵班', tag: '步兵', cost: getInfantryCost('flamethrower'), kind: 'infantry', weapon: 'flamethrower' });
+        items.push({ key: 'inf:grenade', label: '手榴弹班', tag: '步兵', cost: getInfantryCost('grenade'), kind: 'infantry', weapon: 'grenade' });
+        items.push({ key: 'fort:trench', label: '防御战壕', tag: '工事', cost: getFortCost('trench'), kind: 'trench' });
+        items.push({ key: 'fort:pillbox', label: '机枪碉堡', tag: '工事', cost: getFortCost('pillbox'), kind: 'pillbox' });
+        items.push({ key: 'fort:at_bunker', label: '反坦克碉堡', tag: '工事', cost: getFortCost('at_bunker'), kind: 'at_bunker' });
+        items.push({ key: 'cb:150', label: '150mm 岸防炮', tag: '岸防', cost: getCoastalBatteryCost(150), kind: 'coastal_battery', caliberMm: 150 });
+        items.push({ key: 'cb:203', label: '203mm 岸防炮', tag: '岸防', cost: getCoastalBatteryCost(203), kind: 'coastal_battery', caliberMm: 203 });
+        items.push({ key: 'cb:305', label: '305mm 岸防炮', tag: '岸防', cost: getCoastalBatteryCost(305), kind: 'coastal_battery', caliberMm: 305 });
+        if (opts.economy.allowAirfields) {
+          items.push({ key: 'af', label: '野战机场', tag: '机场', cost: AIRFIELD_BASE_COST, kind: 'airfield' });
+        }
+        bodyHtml = items
+          .map((it) => {
+            const canBuy = remaining >= it.cost;
+            return `
+              <button class="dep-item" data-buy-land="${it.key}" ${canBuy ? '' : 'disabled'} style="opacity:${canBuy ? 1 : 0.45}">
+                <span><strong>${it.label}</strong> <small>${it.tag}</small></span>
+                <span style="color:#fbbf24">$${it.cost}</span>
+              </button>
+            `;
+          })
+          .join('');
+      }
+    } else if (opts.activeTab === 'air') {
+      const carriers = opts.plan.ships.filter((s) => SHIP_CATALOG.find((m) => m.classId === s.classId)?.category === 'CV');
+      const airfields = opts.plan.landUnits.filter((l) => l.kind === 'airfield');
+      const bases: Array<{ id: string; label: string; kind: 'carrier' | 'airfield'; loadout: Array<{ modelId: any; count: number }>; activePackageId?: string }> = [
+        ...carriers.map((c) => ({
+          id: c.id,
+          label: SHIP_CATALOG.find((m) => m.classId === c.classId)?.nameCn || c.classId,
+          kind: 'carrier' as const,
+          loadout: c.aircraftLoadout ?? [],
+          activePackageId: c.activePackageId,
+        })),
+        ...airfields.map((a) => ({
+          id: a.id,
+          label: a.label,
+          kind: 'airfield' as const,
+          loadout: a.aircraftLoadout ?? [],
+          activePackageId: a.activePackageId,
+        })),
+      ];
+      if (bases.length === 0) {
+        bodyHtml = `<div class="dep-sub">请先部署航母或机场</div>`;
+      } else {
+        const curBase = bases.find((b) => b.id === opts.selectedUnitId) ?? bases[0];
+        const curLoadoutCost = getLoadoutCost(curBase.loadout);
+        const availWithRefund = remaining + curLoadoutCost;
+        const pkgs = AIR_WING_PACKAGES.filter(
+          (p) => (p.target === 'both' || p.target === curBase.kind) && (factionPool === 'both' || p.faction === factionPool)
+        );
+        const aircraftIds = getAllowedAircraftForSide(opts.economy, opts.myFleet);
+        bodyHtml = `
+          <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px">
+            ${bases.map((b) => `<button class="ctrl-btn ${b.id === curBase.id ? 'active' : ''}" data-air-base="${b.id}" style="padding:3px 7px;font-size:11px">${b.label}</button>`).join('')}
+          </div>
+          <div style="font-size:11px;color:#93c5fd;margin:4px 0">历史编队套餐</div>
+          <div style="display:flex;flex-direction:column;gap:4px;margin-bottom:8px">
+            ${pkgs
+              .map((p) => {
+                const c = getLoadoutCost(p.entries);
+                const isActive = curBase.activePackageId === p.id;
+                const canBuy = !isActive && availWithRefund >= c;
+                return `<button class="dep-item ${isActive ? 'selected' : ''}" data-air-pkg="${p.id}" ${isActive || !canBuy ? 'disabled' : ''} style="opacity:${isActive || canBuy ? 1 : 0.45}"><span>${p.name}${isActive ? ' <small>已选</small>' : ''}</span><span style="color:#fbbf24">$${c}</span></button>`;
+              })
+              .join('')}
+          </div>
+          <div style="font-size:11px;color:#93c5fd;margin:4px 0">单机增减</div>
+          ${aircraftIds
+            .map((mid) => {
+              const m = getAircraftModel(mid);
+              const cost = getAircraftCost(mid);
+              const cur = curBase.loadout.find((e) => e.modelId === mid)?.count ?? 0;
+              return `
+                <div class="dep-item" style="cursor:default">
+                  <span><strong>${m.nameCn}</strong> <small style="color:#fbbf24">$${cost}</small></span>
+                  <span style="display:flex;align-items:center;gap:4px">
+                    <button class="ctrl-btn" data-ac-adj="${mid}" data-ac-d="-1" style="padding:1px 6px;font-size:11px">-</button>
+                    <span style="min-width:18px;text-align:center">${cur}</span>
+                    <button class="ctrl-btn" data-ac-adj="${mid}" data-ac-d="1" style="padding:1px 6px;font-size:11px" ${remaining >= cost ? '' : 'disabled'}>+</button>
+                  </span>
+                </div>
+              `;
+            })
+            .join('')}
+        `;
+      }
+    } else {
+      const all: Array<{ id: string; label: string; cost: number; tag: string }> = [
+        ...opts.plan.ships.map((s: DeployedShipEntry) => ({
+          id: s.id,
+          label: SHIP_CATALOG.find((m) => m.classId === s.classId)?.nameCn || s.classId,
+          cost: s.cost + getLoadoutCost(s.aircraftLoadout),
+          tag: '海上',
+        })),
+        ...opts.plan.landUnits.map((l: DeployedLandEntry) => ({
+          id: l.id,
+          label: l.label,
+          cost: l.cost + getLoadoutCost(l.aircraftLoadout),
+          tag: '陆地',
+        })),
+      ];
+      bodyHtml =
+        all.length === 0
+          ? `<div class="dep-sub">暂未部署单位</div>`
+          : all
+              .map(
+                (u) => `
+                  <div class="dep-item ${opts.selectedUnitId === u.id ? 'selected' : ''}" data-sel-dep="${u.id}">
+                    <span><strong>${u.label}</strong> <small>${u.tag} · $${u.cost}</small></span>
+                    <button class="ctrl-btn" data-del-dep="${u.id}" style="padding:1px 6px;font-size:10.5px">退还</button>
+                  </div>
+                `
+              )
+              .join('');
+    }
+
+    this.deployPanelEl.innerHTML = `
+      <div class="dep-title" style="display:flex;justify-content:space-between;align-items:center">
+        <span>${opts.myFleet === 'teamA' ? '红方' : '蓝方'}部署 · ${factionLabel}</span>
+        <span id="dep-timer-txt" style="color:${opts.timeLeftSec <= 20 ? '#f87171' : '#34d399'};font-size:13px">${timerTxt}</span>
+      </div>
+      <div class="dep-sub" style="display:flex;justify-content:space-between">
+        <span>经费：<strong style="color:#fbbf24">$${remaining}</strong> / $${budgetTotal}</span>
+        <span>${opts.pendingBuyLabel ? `点击放置：${opts.pendingBuyLabel}` : '选择单位或点击移动'}</span>
+      </div>
+      <div class="dep-tools" style="margin-bottom:6px">
+        <button class="ctrl-btn ${opts.activeTab === 'sea' ? 'active' : ''}" data-eco-tab="sea">海上单位</button>
+        <button class="ctrl-btn ${opts.activeTab === 'land' ? 'active' : ''}" data-eco-tab="land">陆地单位</button>
+        <button class="ctrl-btn ${opts.activeTab === 'air' ? 'active' : ''}" data-eco-tab="air">机队整备</button>
+        <button class="ctrl-btn ${opts.activeTab === 'deployed' ? 'active' : ''}" data-eco-tab="deployed">已部署(${opts.plan.ships.length + opts.plan.landUnits.length})</button>
+      </div>
+      <div class="dep-list">${bodyHtml}</div>
+      <div class="dep-tools">
+        <button class="ctrl-btn" id="dep-rot-l">↺ 左转</button>
+        <button class="ctrl-btn" id="dep-rot-r">↻ 右转</button>
+        <button class="ctrl-btn" id="dep-auto">自动部署</button>
+      </div>
+      <div class="dep-actions">
+        <button class="primary-restart" id="dep-confirm" style="flex:1;padding:8px 12px;font-size:13px" ${opts.waitingOpponent ? 'disabled' : ''}>
+          ${opts.waitingOpponent ? '等待对手确认...' : '确认部署'}
+        </button>
+        <button class="ctrl-btn" id="dep-cancel">取消</button>
+      </div>
+    `;
+
+    this.deployPanelEl.querySelectorAll('[data-eco-tab]').forEach((b) =>
+      b.addEventListener('click', () => opts.onTab((b as HTMLElement).dataset.ecoTab as 'sea' | 'land' | 'air' | 'deployed'))
+    );
+    this.deployPanelEl.querySelectorAll('[data-buy-ship]').forEach((b) =>
+      b.addEventListener('click', () => opts.onStartBuyShip((b as HTMLElement).dataset.buyShip as ShipClassId))
+    );
+    this.deployPanelEl.querySelectorAll('[data-buy-land]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const key = (b as HTMLElement).dataset.buyLand!;
+        if (key.startsWith('tank:')) {
+          const id = key.slice(5);
+          opts.onStartBuyLand('tank', { modelId: id, label: TANK_CATALOG[id as keyof typeof TANK_CATALOG].nameCn, cost: getTankCost(id) });
+        } else if (key.startsWith('art:')) {
+          const id = key.slice(4);
+          opts.onStartBuyLand('artillery', { modelId: id, label: ARTILLERY_CATALOG[id as keyof typeof ARTILLERY_CATALOG].nameCn, cost: getArtilleryCost(id) });
+        } else if (key.startsWith('aa:')) {
+          const id = key.slice(3);
+          opts.onStartBuyLand('aa_fort', { modelId: id, label: AA_GUN_CATALOG[id as keyof typeof AA_GUN_CATALOG].nameCn, cost: getAAGunCost(id) });
+        } else if (key.startsWith('inf:')) {
+          const w = key.slice(4) as 'mg' | 'mortar' | 'grenade' | 'flamethrower';
+          const names = { mg: '重机枪班', mortar: '迫击炮班', grenade: '手榴弹班', flamethrower: '喷火工兵班' };
+          opts.onStartBuyLand('infantry', { weapon: w, label: names[w], cost: getInfantryCost(w) });
+        } else if (key.startsWith('fort:')) {
+          const f = key.slice(5) as 'trench' | 'pillbox' | 'at_bunker';
+          const names = { trench: '防御战壕', pillbox: '机枪碉堡', at_bunker: '反坦克碉堡' };
+          opts.onStartBuyLand(f, { label: names[f], cost: getFortCost(f) });
+        } else if (key.startsWith('cb:')) {
+          const cal = Number(key.slice(3)) as 150 | 203 | 305;
+          opts.onStartBuyLand('coastal_battery', { caliberMm: cal, label: `${cal}mm 岸防炮`, cost: getCoastalBatteryCost(cal) });
+        } else if (key === 'af') {
+          opts.onStartBuyLand('airfield', { label: '野战机场', cost: AIRFIELD_BASE_COST });
+        }
+      })
+    );
+    this.deployPanelEl.querySelectorAll('[data-air-base]').forEach((b) =>
+      b.addEventListener('click', () => opts.onSelectUnit((b as HTMLElement).dataset.airBase!))
+    );
+    this.deployPanelEl.querySelectorAll('[data-air-pkg]').forEach((b) =>
+      b.addEventListener('click', () => opts.onApplyPackage((b as HTMLElement).dataset.airPkg!))
+    );
+    this.deployPanelEl.querySelectorAll('[data-ac-adj]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const el = b as HTMLElement;
+        opts.onAdjustAircraft(el.dataset.acAdj!, Number(el.dataset.acD));
+      })
+    );
+    this.deployPanelEl.querySelectorAll('[data-sel-dep]').forEach((b) =>
+      b.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement).closest('[data-del-dep]')) return;
+        opts.onSelectUnit((b as HTMLElement).dataset.selDep!);
+      })
+    );
+    this.deployPanelEl.querySelectorAll('[data-del-dep]').forEach((b) =>
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        opts.onRefundUnit((b as HTMLElement).dataset.delDep!);
+      })
+    );
+    this.deployPanelEl.querySelector('#dep-rot-l')?.addEventListener('click', () => opts.onRotate(-Math.PI / 12));
+    this.deployPanelEl.querySelector('#dep-rot-r')?.addEventListener('click', () => opts.onRotate(Math.PI / 12));
+    this.deployPanelEl.querySelector('#dep-auto')?.addEventListener('click', () => opts.onAutoDeploy());
+    this.deployPanelEl.querySelector('#dep-confirm')?.addEventListener('click', () => opts.onConfirm());
+    this.deployPanelEl.querySelector('#dep-cancel')?.addEventListener('click', () => opts.onCancel());
   }
 
   // =========================================================================

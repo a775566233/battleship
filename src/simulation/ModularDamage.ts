@@ -287,10 +287,24 @@ export interface TankDamageState {
 }
 
 export function createTankDamage(isRedSherman: boolean): TankDamageState {
+  return createTankDamageFromProfile(
+    isRedSherman ? 76 : 36,
+    isRedSherman ? 38 : 25,
+    isRedSherman ? 28 : 20,
+    isRedSherman ? 5 : 4
+  );
+}
+
+export function createTankDamageFromProfile(
+  frontArmorMm: number,
+  sideArmorMm: number,
+  rearArmorMm: number,
+  crewTotal: number
+): TankDamageState {
   return {
-    frontArmorMm: isRedSherman ? 76 : 36, // M4 Sherman sloped armor vs IJA Type 97 Chi-Ha!
-    sideArmorMm: isRedSherman ? 38 : 25,
-    rearArmorMm: isRedSherman ? 28 : 20,
+    frontArmorMm,
+    sideArmorMm,
+    rearArmorMm,
     leftTrack: 1,
     rightTrack: 1,
     engine: 1,
@@ -299,8 +313,8 @@ export function createTankDamage(isRedSherman: boolean): TankDamageState {
     turretRing: 1,
     gunBreech: 1,
     ammoRack: 1,
-    crewAlive: isRedSherman ? 5 : 4,
-    crewTotal: isRedSherman ? 5 : 4,
+    crewAlive: crewTotal,
+    crewTotal,
     trackRepairTimer: 0,
     destroyed: false,
     ammoDetonated: false,

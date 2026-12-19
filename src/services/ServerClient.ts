@@ -30,6 +30,8 @@ export interface RoomWSHandlers {
     teamBRoster: ShipClassId[];
     teamADeployments: ShipDeploymentPose[];
     teamBDeployments: ShipDeploymentPose[];
+    teamADeployJson?: string;
+    teamBDeployJson?: string;
   }) => void;
   onRTSCommand?: (msg: { fleet: FleetSide; sender: string; command: any }) => void;
   onStateSnapshot?: (snapshot: any) => void;
@@ -41,7 +43,7 @@ export interface RoomWSHandlers {
 export interface RoomWSConnection {
   sendRoster: (roster: ShipClassId[]) => void;
   sendReady: (ready: boolean) => void;
-  sendDeployment: (deployments: ShipDeploymentPose[], deployReady: boolean) => void;
+  sendDeployment: (deployments: ShipDeploymentPose[], deployReady: boolean, deployJson?: string) => void;
   sendRTSCommand: (command: any) => void;
   sendStateSnapshot: (snapshot: any) => void;
   sendChat: (text: string) => void;
@@ -337,8 +339,8 @@ export class ServerClient {
     return {
       sendRoster: (roster) => send({ type: 'update_roster', roster }),
       sendReady: (ready) => send({ type: 'set_ready', ready }),
-      sendDeployment: (deployments, deployReady) =>
-        send({ type: 'update_deployment', deployments, deployReady }),
+      sendDeployment: (deployments, deployReady, deployJson) =>
+        send({ type: 'update_deployment', deployments, deployReady, deployJson }),
       sendRTSCommand: (command) => send({ type: 'rts_command', command }),
       sendStateSnapshot: (snapshot) => send({ type: 'state_snapshot', snapshot }),
       sendChat: (text) => send({ type: 'chat', text }),

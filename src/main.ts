@@ -9,6 +9,19 @@ import { Battleship } from './simulation/Battleship';
 import { FleetCommander } from './simulation/FleetCommander';
 import { AirWingManager } from './simulation/AirWing';
 import { planCarrierIslandWave } from './simulation/CarrierTaskAllocator';
+import { getAircraftModel } from './config/aircraft';
+import {
+  AIR_WING_PACKAGES,
+  BattleEconomyConfig,
+  DeployableLandKind,
+  SideDeploymentPlan,
+  generateAIDeployment,
+  getAircraftCost,
+  getEconomyForMap,
+  getLoadoutCost,
+  getShipCost,
+  getSidePlanCost,
+} from './config/economy';
 import { AmphibiousManager } from './simulation/AmphibiousSystem';
 import { SandboxEditor } from './sandbox/SandboxEditor';
 import { RTSController } from './simulation/RTSController';
@@ -91,6 +104,27 @@ class NavalBattleSimulation {
   private rtsBoxMoved = false;
   private rtsBoxShift = false;
   private rtsBoxStart = { x: 0, y: 0 };
+  private ecoDeployActive = false;
+  private ecoConfig: BattleEconomyConfig | null = null;
+  private ecoPlan: SideDeploymentPlan = { ships: [], landUnits: [] };
+  private ecoTab: 'sea' | 'land' | 'air' | 'deployed' = 'sea';
+  private ecoPendingBuy:
+    | { kind: 'ship'; classId: ShipClassId; label: string; cost: number }
+    | {
+        kind: 'land';
+        landKind: DeployableLandKind;
+        modelId?: string;
+        weapon?: 'mg' | 'mortar' | 'grenade' | 'flamethrower';
+        caliberMm?: 150 | 203 | 305;
+        label: string;
+        cost: number;
+      }
+    | null = null;
+  private ecoSelectedId: string | null = null;
+  private ecoTimeLeftSec = 120;
+  private ecoTimerAccum = 0;
+  private ecoNextSeq = 1;
+  private activeBattlePlans: { teamA: SideDeploymentPlan; teamB: SideDeploymentPlan } | null = null;
   private commanderA = new FleetCommander('teamA');
   private commanderB = new FleetCommander('teamB');
   private tacticTextA = '战列线机动';
@@ -470,10 +504,14 @@ class NavalBattleSimulation {
       const moveDist = Math.hypot(e.clientX - this.pointerDownClient.x, e.clientY - this.pointerDownClient.y);
       if (moveDist > 6) return; // User was orbiting/dragging camera or box-selecting, not clicking!
 
-      // 1. Deployment Phase: Left-click ocean to place selected ship inside allowed zone!
+      // 1. Deployment Phase: Left-click ocean/land to place purchased or selected unit!
       if (this.rts.deploymentActive && e.button === 0 && this.pointerDownClient.button === 0) {
         const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
         if (hit) {
+          if (this.ecoDeployActive) {
+            this.handleEconomyDeployClick(hit);
+            return;
+          }
           const res = this.rts.tryPlaceSelectedShip(hit.x, hit.z, !this.rts.restrictToFaction);
           if (!res.ok && res.error) {
             this.onlinePanels.showToast(res.error, true);
@@ -997,6 +1035,42 @@ class NavalBattleSimulation {
         }
         ship.setRangeRingsVisible(this.showRangeRings);
         ship.setXRayMode(this.xrayMode);
+
+        // Apply exact economy-purchased carrier aircraft loadout using original rosterIdx (NOT sorted idx!)
+        const ecoPlan = this.activeBattlePlans?.[fleet];
+        const ecoShipEntry = ecoPlan?.ships[rosterIdx];
+        if (ecoShipEntry && ship.config.airWing) {
+          const lo = ecoShipEntry.aircraftLoadout ?? [];
+          let f = 0;
+          let d = 0;
+          let t = 0;
+          for (const item of lo) {
+            if (item.count <= 0) continue;
+            const m = getAircraftModel(item.modelId);
+            if (m.role === 'fighter') {
+              f += item.count;
+              ship.config.airWing.fighterModelId = m.id;
+              ship.config.airWing.fighterName = m.nameCn;
+            } else if (m.role === 'dive_bomber') {
+              d += item.count;
+              ship.config.airWing.diveBomberModelId = m.id;
+              ship.config.airWing.diveBomberName = m.nameCn;
+            } else {
+              t += item.count;
+              ship.config.airWing.torpBomberModelId = m.id;
+              ship.config.airWing.torpBomberName = m.nameCn;
+            }
+          }
+          ship.fighterReserve = f;
+          ship.diveBomberReserve = d;
+          ship.torpBomberReserve = t;
+          ship.aircraftReserve = d + t;
+          ship.config.airWing.fighterReserve = f;
+          ship.config.airWing.diveBomberReserve = d;
+          ship.config.airWing.torpBomberReserve = t;
+          ship.config.airWing.totalAircraft = d + t;
+        }
+
         this.scene.add(ship.model.root);
         list.push(ship);
         this.allShips.push(ship);
@@ -1007,6 +1081,18 @@ class NavalBattleSimulation {
 
     this.teamA = spawnFleet('teamA', this.currentRoster.teamA, -1);
     this.teamB = spawnFleet('teamB', this.currentRoster.teamB, 1);
+
+    // Spawn purchased land units, fortifications, coastal batteries & airfields from Economy Deployment!
+    if (this.activeBattlePlans) {
+      for (const lu of this.activeBattlePlans.teamA.landUnits) {
+        this.amphibious.spawnDeployedLandUnit(lu, 'teamA');
+      }
+      for (const lu of this.activeBattlePlans.teamB.landUnits) {
+        this.amphibious.spawnDeployedLandUnit(lu, 'teamB');
+      }
+      this.activeBattlePlans = null;
+    }
+
     this.focusedShipId = this.teamA[0]?.config.id ?? this.teamB[0]?.config.id ?? null;
     this.focusedUnitId = this.focusedShipId;
     this.hud.setFocusedUnitBanner(null);
@@ -1684,6 +1770,17 @@ class NavalBattleSimulation {
       this.ocean.update(this.menuAnimTime);
     }
 
+    if (this.ecoDeployActive && this.rts.deploymentActive) {
+      this.ecoTimeLeftSec = Math.max(0, this.ecoTimeLeftSec - realDt);
+      this.ecoTimerAccum += realDt;
+      if (this.ecoTimeLeftSec <= 0) {
+        this.confirmEconomyDeployment();
+      } else if (this.ecoTimerAccum >= 1.0) {
+        this.ecoTimerAccum = 0;
+        this.onlinePanels.updateDeploymentTimer(this.ecoTimeLeftSec);
+      }
+    }
+
     this.updateCamera(realDt);
     this.updateRangeRingHover();
     this.rts.updateRTSVisuals(
@@ -1833,6 +1930,7 @@ class NavalBattleSimulation {
   }
 
   private refreshSandboxScene(statusMsg?: string): void {
+    this.sandbox.syncEconomyToMap();
     this.terrain.loadMap(this.sandbox.map);
     this.amphibious.loadMap(this.sandbox.map, this.battleConfig);
     this.sandbox.rebuildSpawnMarkers();
@@ -2186,6 +2284,30 @@ class NavalBattleSimulation {
         : buildDefaultDeployments('teamB', roster.teamB);
 
     this.rts.enterDeployment(myFleet, restrictToFaction, depA, depB, !restrictToFaction);
+
+    if (restrictToFaction) {
+      this.ecoDeployActive = true;
+      let eco = getEconomyForMap(mapCfg);
+      if (this.onlineRoomState?.limits?.economyConfigJson) {
+        try {
+          eco = JSON.parse(this.onlineRoomState.limits.economyConfigJson) as BattleEconomyConfig;
+        } catch {
+          // fallback to map economy
+        }
+      }
+      this.ecoConfig = eco;
+      this.ecoPlan = { ships: [], landUnits: [] };
+      this.ecoTab = 'sea';
+      this.ecoPendingBuy = null;
+      this.ecoSelectedId = null;
+      this.ecoTimeLeftSec = eco.deployTimeSec;
+      this.ecoTimerAccum = 0;
+      this.rebuildEcoMarkers();
+    } else {
+      this.ecoDeployActive = false;
+      this.ecoConfig = null;
+    }
+
     this.cameraMode = 'free';
     this.hud.setActiveCamera('free');
     this.controls.target.set(restrictToFaction ? (myFleet === 'teamA' ? -1200 : 1200) : 0, 0, 0);
@@ -2194,12 +2316,310 @@ class NavalBattleSimulation {
     this.refreshDeploymentPanel();
   }
 
+  private rebuildEcoMarkers(): void {
+    if (!this.ecoDeployActive) return;
+    this.rts.rebuildEconomyDeployMarkers(
+      this.ecoPlan.ships.map((s) => ({ id: s.id, classId: s.classId, x: s.x, z: s.z, heading: s.heading })),
+      this.ecoPlan.landUnits.map((l) => ({
+        id: l.id,
+        kind: l.kind,
+        x: l.x,
+        z: l.z,
+        heading: l.heading,
+        y: this.terrain.getTerrainHeight(l.x, l.z),
+      })),
+      this.rts.deployFleet,
+      this.ecoSelectedId
+    );
+  }
+
+  private handleEconomyDeployClick(hit: THREE.Vector3): void {
+    if (!this.ecoConfig) return;
+    const h = this.terrain.getTerrainHeight(hit.x, hit.z);
+    const isLand = h >= 0.5;
+    const myFleet = this.rts.deployFleet;
+    const defaultHeading = myFleet === 'teamA' ? Math.PI * 0.5 : -Math.PI * 0.5;
+
+    if (this.ecoPendingBuy) {
+      const budget = myFleet === 'teamA' ? this.ecoConfig.budgetA : this.ecoConfig.budgetB;
+      const remaining = budget - getSidePlanCost(this.ecoPlan);
+      if (this.ecoPendingBuy.cost > remaining) {
+        this.onlinePanels.showToast('经费不足', true);
+        return;
+      }
+      if (this.ecoPendingBuy.kind === 'ship') {
+        if (isLand) {
+          this.onlinePanels.showToast('海上单位需部署在海域', true);
+          return;
+        }
+        const id = `dep-s-${this.ecoNextSeq++}`;
+        const placedClassId = this.ecoPendingBuy.classId;
+        this.ecoPlan.ships.push({
+          id,
+          classId: placedClassId,
+          x: Math.round(hit.x),
+          z: Math.round(hit.z),
+          heading: defaultHeading,
+          cost: this.ecoPendingBuy.cost,
+          aircraftLoadout: [],
+        });
+        this.ecoSelectedId = id;
+        const meta = SHIP_CATALOG.find((s) => s.classId === placedClassId);
+        if (meta?.category === 'CV') {
+          this.ecoPendingBuy = null;
+          this.ecoTab = 'air';
+          this.onlinePanels.showToast('已部署航母，请配置舰载机');
+        }
+      } else {
+        if (!isLand) {
+          this.onlinePanels.showToast('陆地单位需部署在陆地', true);
+          return;
+        }
+        const id = `dep-l-${this.ecoNextSeq++}`;
+        this.ecoPlan.landUnits.push({
+          id,
+          kind: this.ecoPendingBuy.landKind,
+          modelId: this.ecoPendingBuy.modelId,
+          weapon: this.ecoPendingBuy.weapon,
+          caliberMm: this.ecoPendingBuy.caliberMm,
+          label: this.ecoPendingBuy.label,
+          x: Math.round(hit.x),
+          z: Math.round(hit.z),
+          heading: defaultHeading,
+          cost: this.ecoPendingBuy.cost,
+          aircraftLoadout: this.ecoPendingBuy.landKind === 'airfield' ? [] : undefined,
+        });
+        this.ecoSelectedId = id;
+        if (this.ecoPendingBuy.landKind === 'airfield') {
+          this.ecoPendingBuy = null;
+          this.ecoTab = 'air';
+          this.onlinePanels.showToast('已部署机场，请配置驻场飞机');
+        }
+      }
+      this.rebuildEcoMarkers();
+      this.refreshDeploymentPanel();
+      return;
+    }
+
+    if (this.ecoSelectedId) {
+      const sh = this.ecoPlan.ships.find((s) => s.id === this.ecoSelectedId);
+      if (sh) {
+        if (isLand) {
+          this.onlinePanels.showToast('海上单位需部署在海域', true);
+          return;
+        }
+        sh.x = Math.round(hit.x);
+        sh.z = Math.round(hit.z);
+        this.rebuildEcoMarkers();
+        return;
+      }
+      const lu = this.ecoPlan.landUnits.find((l) => l.id === this.ecoSelectedId);
+      if (lu) {
+        if (!isLand) {
+          this.onlinePanels.showToast('陆地单位需部署在陆地', true);
+          return;
+        }
+        lu.x = Math.round(hit.x);
+        lu.z = Math.round(hit.z);
+        this.rebuildEcoMarkers();
+      }
+    }
+  }
+
+  private confirmEconomyDeployment(): void {
+    if (!this.ecoConfig) return;
+    const isOnlinePVP = this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_player' && !!this.onlineWS;
+    const myFleet = this.rts.deployFleet;
+    const enemyFleet: FleetSide = myFleet === 'teamA' ? 'teamB' : 'teamA';
+    const mapCfg = this.currentMapId === 'sandbox' ? this.sandbox.map : getMapConfig(this.currentMapId);
+
+    const shipPoses: ShipDeploymentPose[] = this.ecoPlan.ships.map((s, idx) => ({
+      rosterIdx: idx,
+      classId: s.classId,
+      x: s.x,
+      z: s.z,
+      heading: s.heading,
+    }));
+
+    if (isOnlinePVP && this.onlineWS) {
+      this.onlineWS.sendDeployment(shipPoses, true, JSON.stringify(this.ecoPlan));
+      this.onlinePanels.showToast('已确认部署，等待对手...');
+      return;
+    }
+
+    // PVE: AI deploys its own faction force using its own budget on valid terrain!
+    const aiPlan = generateAIDeployment(
+      enemyFleet,
+      mapCfg,
+      this.ecoConfig,
+      (x, z) => this.terrain.getTerrainHeight(x, z),
+      null
+    );
+    const planA = myFleet === 'teamA' ? this.ecoPlan : aiPlan;
+    const planB = myFleet === 'teamB' ? this.ecoPlan : aiPlan;
+
+    this.currentRoster = {
+      teamA: planA.ships.map((s) => s.classId),
+      teamB: planB.ships.map((s) => s.classId),
+    };
+    this.customDeployments = {
+      teamA: planA.ships.map((s, i) => ({ rosterIdx: i, classId: s.classId, x: s.x, z: s.z, heading: s.heading })),
+      teamB: planB.ships.map((s, i) => ({ rosterIdx: i, classId: s.classId, x: s.x, z: s.z, heading: s.heading })),
+    };
+    this.activeBattlePlans = { teamA: planA, teamB: planB };
+
+    this.ecoDeployActive = false;
+    this.rts.exitDeployment();
+    this.onlinePanels.hideDeploymentPanel();
+    this.inSetupScreen = false;
+    this.startNewBattle(false).then(() => {
+      this.rts.selectAllUnits(this.getAllSelectableUnits(), this.getRTSAllowedFleet());
+      this.rtsBarDirty = false;
+      this.refreshRTSBar();
+    });
+  }
+
   private refreshDeploymentPanel(): void {
     if (!this.rts.deploymentActive) return;
     const isOnlinePVP = this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_player' && !!this.onlineWS;
     const myOnlinePlayer =
       this.pvpMyFleet === 'teamA' ? this.onlineRoomState?.teamA : this.onlineRoomState?.teamB;
     const waitingOpponent = isOnlinePVP && !!myOnlinePlayer?.deployReady;
+
+    if (this.ecoDeployActive && this.ecoConfig) {
+      const eco = this.ecoConfig;
+      const myFleet = this.rts.deployFleet;
+      this.onlinePanels.showEconomyDeploymentPanel({
+        myFleet,
+        economy: eco,
+        plan: this.ecoPlan,
+        activeTab: this.ecoTab,
+        pendingBuyLabel: this.ecoPendingBuy?.label ?? null,
+        selectedUnitId: this.ecoSelectedId,
+        timeLeftSec: this.ecoTimeLeftSec,
+        waitingOpponent,
+        onTab: (tab) => {
+          this.ecoTab = tab;
+          this.ecoPendingBuy = null;
+          this.refreshDeploymentPanel();
+        },
+        onStartBuyShip: (classId) => {
+          const meta = SHIP_CATALOG.find((s) => s.classId === classId);
+          this.ecoPendingBuy = { kind: 'ship', classId, label: meta?.nameCn || classId, cost: getShipCost(classId) };
+          this.ecoSelectedId = null;
+          this.refreshDeploymentPanel();
+        },
+        onStartBuyLand: (landKind, extra) => {
+          this.ecoPendingBuy = {
+            kind: 'land',
+            landKind,
+            modelId: extra?.modelId,
+            weapon: extra?.weapon,
+            caliberMm: extra?.caliberMm,
+            label: extra?.label ?? landKind,
+            cost: extra?.cost ?? 100,
+          };
+          this.ecoSelectedId = null;
+          this.refreshDeploymentPanel();
+        },
+        onSelectUnit: (id) => {
+          this.ecoSelectedId = id;
+          this.ecoPendingBuy = null;
+          this.rebuildEcoMarkers();
+          this.refreshDeploymentPanel();
+        },
+        onRefundUnit: (id) => {
+          this.ecoPlan.ships = this.ecoPlan.ships.filter((s) => s.id !== id);
+          this.ecoPlan.landUnits = this.ecoPlan.landUnits.filter((l) => l.id !== id);
+          if (this.ecoSelectedId === id) this.ecoSelectedId = null;
+          this.rebuildEcoMarkers();
+          this.refreshDeploymentPanel();
+        },
+        onRotate: (delta) => {
+          const sh = this.ecoPlan.ships.find((s) => s.id === this.ecoSelectedId);
+          if (sh) sh.heading += delta;
+          const lu = this.ecoPlan.landUnits.find((l) => l.id === this.ecoSelectedId);
+          if (lu) lu.heading += delta;
+          this.rebuildEcoMarkers();
+        },
+        onApplyPackage: (pkgId) => {
+          const pkg = AIR_WING_PACKAGES.find((p) => p.id === pkgId);
+          if (!pkg) return;
+          const base =
+            this.ecoPlan.ships.find((s) => s.id === this.ecoSelectedId && SHIP_CATALOG.find((m) => m.classId === s.classId)?.category === 'CV') ??
+            this.ecoPlan.landUnits.find((l) => l.id === this.ecoSelectedId && l.kind === 'airfield') ??
+            this.ecoPlan.ships.find((s) => SHIP_CATALOG.find((m) => m.classId === s.classId)?.category === 'CV') ??
+            this.ecoPlan.landUnits.find((l) => l.kind === 'airfield');
+          if (!base) return;
+          // Same package already active -> ignore repeat click!
+          if (base.activePackageId === pkgId) return;
+          const budget = myFleet === 'teamA' ? eco.budgetA : eco.budgetB;
+          const refund = getLoadoutCost(base.aircraftLoadout);
+          const remainingAfterRefund = budget - getSidePlanCost(this.ecoPlan) + refund;
+          const cost = getLoadoutCost(pkg.entries);
+          if (cost > remainingAfterRefund) {
+            this.onlinePanels.showToast('经费不足', true);
+            return;
+          }
+          // Replace entire loadout (refund old loadout cost, apply new package once)
+          base.aircraftLoadout = pkg.entries.map((e) => ({ ...e }));
+          base.activePackageId = pkgId;
+          this.ecoSelectedId = base.id;
+          this.onlinePanels.showToast(`已切换套餐：${pkg.name}`);
+          this.refreshDeploymentPanel();
+        },
+        onAdjustAircraft: (modelId, delta) => {
+          const base =
+            this.ecoPlan.ships.find((s) => s.id === this.ecoSelectedId && SHIP_CATALOG.find((m) => m.classId === s.classId)?.category === 'CV') ??
+            this.ecoPlan.landUnits.find((l) => l.id === this.ecoSelectedId && l.kind === 'airfield') ??
+            this.ecoPlan.ships.find((s) => SHIP_CATALOG.find((m) => m.classId === s.classId)?.category === 'CV') ??
+            this.ecoPlan.landUnits.find((l) => l.kind === 'airfield');
+          if (!base) return;
+          if (!base.aircraftLoadout) base.aircraftLoadout = [];
+          const budget = myFleet === 'teamA' ? eco.budgetA : eco.budgetB;
+          const remaining = budget - getSidePlanCost(this.ecoPlan);
+          const cost = getAircraftCost(modelId as any);
+          if (delta > 0 && remaining < cost) {
+            this.onlinePanels.showToast('经费不足', true);
+            return;
+          }
+          const exist = base.aircraftLoadout.find((x) => x.modelId === modelId);
+          if (exist) {
+            exist.count = Math.max(0, exist.count + delta);
+            if (exist.count === 0) {
+              base.aircraftLoadout = base.aircraftLoadout.filter((x) => x.modelId !== modelId);
+            }
+          } else if (delta > 0) {
+            base.aircraftLoadout.push({ modelId: modelId as any, count: delta });
+          }
+          base.activePackageId = undefined;
+          this.ecoSelectedId = base.id;
+          this.refreshDeploymentPanel();
+        },
+        onAutoDeploy: () => {
+          const mapCfg = this.currentMapId === 'sandbox' ? this.sandbox.map : getMapConfig(this.currentMapId);
+          this.ecoPlan = generateAIDeployment(
+            myFleet,
+            mapCfg,
+            eco,
+            (x, z) => this.terrain.getTerrainHeight(x, z),
+            null
+          );
+          this.ecoSelectedId = this.ecoPlan.ships[0]?.id ?? this.ecoPlan.landUnits[0]?.id ?? null;
+          this.rebuildEcoMarkers();
+          this.refreshDeploymentPanel();
+        },
+        onConfirm: () => this.confirmEconomyDeployment(),
+        onCancel: () => {
+          this.ecoDeployActive = false;
+          this.rts.exitDeployment();
+          this.onlinePanels.hideDeploymentPanel();
+          if (isOnlinePVP) this.leaveOnlineRoom();
+          this.enterMainMenu();
+        },
+      });
+      return;
+    }
 
     this.onlinePanels.showDeploymentPanel({
       title: this.rts.restrictToFaction
@@ -2348,11 +2768,26 @@ class NavalBattleSimulation {
             // ignore malformed preset JSON
           }
         }
-        this.currentRoster = { teamA: msg.teamARoster, teamB: msg.teamBRoster };
+        if (msg.teamADeployJson && msg.teamBDeployJson) {
+          try {
+            const pA = JSON.parse(msg.teamADeployJson) as SideDeploymentPlan;
+            const pB = JSON.parse(msg.teamBDeployJson) as SideDeploymentPlan;
+            this.activeBattlePlans = { teamA: pA, teamB: pB };
+            this.currentRoster = {
+              teamA: pA.ships.map((s) => s.classId),
+              teamB: pB.ships.map((s) => s.classId),
+            };
+          } catch {
+            // fallback to legacy roster/deployments
+          }
+        } else {
+          this.currentRoster = { teamA: msg.teamARoster, teamB: msg.teamBRoster };
+        }
         this.customDeployments = {
           teamA: msg.teamADeployments,
           teamB: msg.teamBDeployments,
         };
+        this.ecoDeployActive = false;
         this.rts.exitDeployment();
         this.onlinePanels.hideDeploymentPanel();
         this.onlinePanels.closeModal();

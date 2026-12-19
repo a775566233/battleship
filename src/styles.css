@@ -2402,66 +2402,100 @@ body {
 }
 .deploy-panel {
   position: fixed;
-  top: 72px;
+  top: 56px;
   left: 14px;
-  width: 300px;
-  max-height: calc(100vh - 150px);
-  overflow-y: auto;
+  width: 344px;
+  max-height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   z-index: 80;
   padding: 12px 14px;
+  gap: 6px;
   pointer-events: auto;
 }
 .dep-title {
   font-size: 14px;
   font-weight: 800;
   color: #fde68a;
-  margin-bottom: 4px;
+  flex-shrink: 0;
 }
 .dep-sub {
   font-size: 11.5px;
   color: #9dc0df;
-  line-height: 1.45;
-  margin-bottom: 10px;
+  line-height: 1.4;
+  flex-shrink: 0;
 }
 .dep-group-title {
   font-size: 12px;
   font-weight: 700;
-  margin: 8px 0 5px;
+  margin: 6px 0 4px;
 }
 .dep-list {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-height: 290px;
+  flex: 1 1 auto;
+  min-height: 180px;
+  max-height: 54vh;
   overflow-y: auto;
+  padding-right: 2px;
 }
-.dep-ship-item {
+.dep-ship-item,
+.dep-item {
+  width: 100%;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 6px 9px;
+  gap: 8px;
+  padding: 7px 10px;
   border-radius: 7px;
-  border: 1px solid rgba(125, 211, 252, 0.22);
-  background: rgba(12, 26, 44, 0.85);
+  border: 1px solid rgba(125, 211, 252, 0.24);
+  background: rgba(12, 26, 44, 0.88);
   color: #e6f0fa;
   cursor: pointer;
   font-size: 12px;
+  text-align: left;
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
-.dep-ship-item.active {
+.dep-ship-item:hover:not(:disabled),
+.dep-item:hover:not(:disabled) {
+  background: rgba(24, 52, 84, 0.92);
+  border-color: rgba(125, 211, 252, 0.55);
+}
+.dep-ship-item small,
+.dep-item small {
+  color: #8fb3d4;
+  font-size: 10.5px;
+  margin-left: 4px;
+}
+.dep-ship-item.active,
+.dep-item.selected {
   border-color: #34d399;
   background: rgba(16, 185, 129, 0.25);
   color: #fff;
 }
 .dep-tools {
   display: flex;
-  gap: 6px;
-  margin-top: 10px;
+  gap: 5px;
   flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.dep-tools .ctrl-btn {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+.dep-tools .ctrl-btn.active {
+  border-color: #38bdf8;
+  background: rgba(14, 116, 144, 0.55);
+  color: #fff;
 }
 .dep-actions {
   display: flex;
   gap: 8px;
-  margin-top: 10px;
+  margin-top: 4px;
+  flex-shrink: 0;
 }
 .rts-command-bar {
   position: fixed;

@@ -9,6 +9,14 @@ import {
   MapConfig,
 } from '../types';
 import { getMapConfig } from '../config/maps';
+import {
+  AA_GUN_CATALOG,
+  AAGunModelId,
+  ARTILLERY_CATALOG,
+  ArtilleryModelId,
+  TANK_CATALOG,
+  TankModelId,
+} from '../config/landUnits';
 import { IslandTerrainManager } from '../scene/IslandTerrain';
 
 export type SandboxTool =
@@ -36,8 +44,18 @@ export interface SandboxBrushOptions {
   captureRadius: number;
   captureOwner: FleetSide | 'neutral';
   fortType: FortificationType;
+  aaModelId: AAGunModelId;
   groundType: GroundUnitType;
+  tankModelId: TankModelId;
+  artModelId: ArtilleryModelId;
   infantryWeapon: InfantryWeaponType;
+  ecoBudgetA: number;
+  ecoBudgetB: number;
+  ecoDeploySec: number;
+  ecoFactionA: 'allies' | 'axis' | 'both';
+  ecoFactionB: 'allies' | 'axis' | 'both';
+  ecoAllowLand: boolean;
+  ecoAllowAirfields: boolean;
 }
 
 const STORAGE_KEY = 'battleship_sandbox_map_v1';
@@ -126,9 +144,34 @@ export class SandboxEditor {
     captureRadius: 175,
     captureOwner: 'teamB',
     fortType: 'pillbox',
+    aaModelId: 'flak36_88',
     groundType: 'tank',
+    tankModelId: 'tiger_i',
+    artModelId: 'm1_155_long_tom',
     infantryWeapon: 'flamethrower',
+    ecoBudgetA: 6000,
+    ecoBudgetB: 6000,
+    ecoDeploySec: 120,
+    ecoFactionA: 'allies',
+    ecoFactionB: 'axis',
+    ecoAllowLand: true,
+    ecoAllowAirfields: true,
   };
+
+  public syncEconomyToMap(): void {
+    this.map.economy = {
+      budgetA: Math.max(500, Math.round(this.brush.ecoBudgetA || 6000)),
+      budgetB: Math.max(500, Math.round(this.brush.ecoBudgetB || 6000)),
+      deployTimeSec: Math.max(30, Math.min(600, Math.round(this.brush.ecoDeploySec || 120))),
+      allowedFactions: {
+        teamA: this.brush.ecoFactionA,
+        teamB: this.brush.ecoFactionB,
+      },
+      allowLandUnits: this.brush.ecoAllowLand,
+      allowAirfields: this.brush.ecoAllowAirfields,
+    };
+    this.saveMap();
+  }
 
   private nextItemId = 100;
 
@@ -508,11 +551,15 @@ export class SandboxEditor {
         aa_fort: '88mm 防空高炮阵地',
         trench: '野战防御战壕',
       };
-      const label = `${b.fleet === 'teamA' ? '红方' : '蓝方'}${typeNames[b.fortType]}`;
+      const label =
+        b.fortType === 'aa_fort'
+          ? `${b.fleet === 'teamA' ? '红方' : '蓝方'}${AA_GUN_CATALOG[b.aaModelId].nameCn}阵地`
+          : `${b.fleet === 'teamA' ? '红方' : '蓝方'}${typeNames[b.fortType]}`;
       isl.fortifications.push({
         id: `sb-ft-${this.nextItemId++}`,
         label,
         type: b.fortType,
+        modelId: b.fortType === 'aa_fort' ? b.aaModelId : undefined,
         x,
         z,
         heading: Math.atan2(isl.x - x, isl.z - z) + Math.PI,
@@ -532,13 +579,19 @@ export class SandboxEditor {
       };
       const label =
         b.groundType === 'tank'
-          ? `${b.fleet === 'teamA' ? '红方' : '蓝方'}主战坦克`
+          ? `${b.fleet === 'teamA' ? '红方' : '蓝方'}${TANK_CATALOG[b.tankModelId].nameCn}`
           : b.groundType === 'artillery'
-          ? `${b.fleet === 'teamA' ? '红方' : '蓝方'}野战榴弹炮`
+          ? `${b.fleet === 'teamA' ? '红方' : '蓝方'}${ARTILLERY_CATALOG[b.artModelId].nameCn}`
           : `${b.fleet === 'teamA' ? '红方' : '蓝方'}${wMap[b.infantryWeapon]}`;
       isl.initialGarrison.push({
         type: b.groundType,
         weapon: b.groundType === 'infantry' ? b.infantryWeapon : undefined,
+        modelId:
+          b.groundType === 'tank'
+            ? b.tankModelId
+            : b.groundType === 'artillery'
+            ? b.artModelId
+            : undefined,
         x,
         z,
         label,

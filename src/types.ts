@@ -487,6 +487,8 @@ export interface FortificationSpec {
   id: string;
   label: string;
   type: FortificationType;
+  /** Optional historical AA model variant (for type === 'aa_fort') */
+  modelId?: string;
   x: number;
   z: number;
   heading?: number;
@@ -593,6 +595,8 @@ export interface IslandSpec {
   initialGarrison: Array<{
     type: GroundUnitType;
     weapon?: InfantryWeaponType;
+    /** Optional historical tank or artillery model variant */
+    modelId?: string;
     x: number;
     z: number;
     label: string;
@@ -621,6 +625,18 @@ export interface MapConfig {
   /** Optional map-bundled Battle Preset (used as default preset whenever this custom map is played or shared) */
   defaultPreset?: unknown;
   defaultPresetName?: string;
+  /** Optional map economy, faction pools, and deployment timer settings */
+  economy?: {
+    budgetA: number;
+    budgetB: number;
+    deployTimeSec: number;
+    allowedFactions: {
+      teamA: 'allies' | 'axis' | 'both';
+      teamB: 'allies' | 'axis' | 'both';
+    };
+    allowLandUnits: boolean;
+    allowAirfields: boolean;
+  };
 }
 
 // =========================================================================
@@ -726,6 +742,8 @@ export interface PVPLimits {
   /** Extended amphibious, fortification, ground artillery/tank/infantry & aviation unit limits */
   allowedUnitTypes?: PVPExtraUnitType[];
   maxPerUnitType?: Record<string, number>;
+  /** Optional serialized economy, faction pools, and deploy timer config */
+  economyConfigJson?: string;
 }
 
 export interface PVPRoomSummary {
@@ -753,6 +771,7 @@ export interface PVPRoomPlayer {
   fleet: FleetSide;
   roster: ShipClassId[];
   deployments: ShipDeploymentPose[];
+  deployJson?: string;
   ready: boolean;
   deployReady: boolean;
   connected: boolean;

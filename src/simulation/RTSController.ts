@@ -462,6 +462,75 @@ export class RTSController {
     addZoneBox(DEPLOY_ZONES.teamB, 0x38bdf8, this.deployFleet === 'teamB');
   }
 
+  public rebuildEconomyDeployMarkers(
+    ships: Array<{ id: string; classId: ShipClassId; x: number; z: number; heading: number }>,
+    landUnits: Array<{ id: string; kind: string; x: number; z: number; heading: number; y: number }>,
+    fleet: FleetSide,
+    selectedId: string | null
+  ): void {
+    this.clearDeployMarkers();
+    const col = fleet === 'teamA' ? 0xff6b4a : 0x38bdf8;
+
+    for (const s of ships) {
+      const isSel = selectedId === s.id;
+      const meta = SHIP_CATALOG.find((m) => m.classId === s.classId);
+      const len = meta?.category === 'BB' || meta?.category === 'CV' ? 210 : meta?.category === 'CA' || meta?.category === 'CL' ? 165 : 115;
+      const beam = len * 0.16;
+      const g = new THREE.Group();
+      g.position.set(s.x, 3.0, s.z);
+      g.rotation.y = s.heading;
+      const hull = new THREE.Mesh(
+        new THREE.BoxGeometry(beam, 12, len),
+        new THREE.MeshBasicMaterial({ color: isSel ? 0x34d399 : col, transparent: true, opacity: isSel ? 0.9 : 0.62 })
+      );
+      hull.position.y = 6;
+      g.add(hull);
+      const arrow = new THREE.Mesh(
+        new THREE.ConeGeometry(beam * 0.9, 46, 6),
+        new THREE.MeshBasicMaterial({ color: 0xfef08a })
+      );
+      arrow.rotation.x = Math.PI / 2;
+      arrow.position.set(0, 8, len * 0.5 + 26);
+      g.add(arrow);
+      if (isSel) {
+        const ringGeo = new THREE.RingGeometry(len * 0.56, len * 0.65, 32);
+        ringGeo.rotateX(-Math.PI / 2);
+        g.add(new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0x34d399, side: THREE.DoubleSide })));
+      }
+      this.deployRoot.add(g);
+      this.deployMarkers.push(g);
+    }
+
+    for (const l of landUnits) {
+      const isSel = selectedId === l.id;
+      const size = l.kind === 'airfield' ? 95 : l.kind === 'coastal_battery' ? 42 : l.kind === 'aa_fort' ? 32 : 26;
+      const g = new THREE.Group();
+      g.position.set(l.x, Math.max(2, l.y) + 3, l.z);
+      g.rotation.y = l.heading;
+      const body = new THREE.Mesh(
+        l.kind === 'airfield'
+          ? new THREE.BoxGeometry(36, 6, 150)
+          : l.kind === 'aa_fort' || l.kind === 'coastal_battery'
+          ? new THREE.CylinderGeometry(size * 0.45, size * 0.55, 10, 8)
+          : new THREE.BoxGeometry(size * 0.7, 10, size),
+        new THREE.MeshBasicMaterial({
+          color: isSel ? 0x34d399 : l.kind === 'airfield' ? 0xfbbf24 : col,
+          transparent: true,
+          opacity: isSel ? 0.92 : 0.72,
+        })
+      );
+      body.position.y = 5;
+      g.add(body);
+      if (isSel) {
+        const ringGeo = new THREE.RingGeometry(size * 0.62, size * 0.74, 24);
+        ringGeo.rotateX(-Math.PI / 2);
+        g.add(new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0x34d399, side: THREE.DoubleSide })));
+      }
+      this.deployRoot.add(g);
+      this.deployMarkers.push(g);
+    }
+  }
+
   public rebuildDeployMarkers(showOpponent = false): void {
     this.clearDeployMarkers();
     const fleetsToDraw: FleetSide[] = showOpponent || !this.restrictToFaction

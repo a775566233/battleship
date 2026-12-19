@@ -983,7 +983,8 @@ export class Battleship {
       );
     } else if (this.statusState === 'combat' && groundTarget) {
       this.rangingBonus = Math.min(0.30, this.rangingBonus + dt * 0.0042);
-      this.updateTurretsAndFire(dt, groundTarget.position, new THREE.Vector3(), true, events.firedShells);
+      const elevatedAim = groundTarget.position.clone().add(new THREE.Vector3(0, 3.5, 0));
+      this.updateTurretsAndFire(dt, elevatedAim, new THREE.Vector3(), true, events.firedShells);
     }
 
     return events;
@@ -1134,8 +1135,9 @@ export class Battleship {
         // Shift longitudinal aimpoint across target hull on next salvo so impacts spread realistically bow-to-stern!
         this.turretAimOffsetZ.set(turret.spec.id, (Math.random() - 0.5) * 0.80);
 
+        const shoreDispMult = isGroundTarget ? 1.45 : 1.0;
         const effectiveDisp =
-          turret.spec.dispersionRad * (1.0 - this.rangingBonus) * fcsMult * listPenalty;
+          turret.spec.dispersionRad * shoreDispMult * (1.0 - this.rangingBonus) * fcsMult * listPenalty;
 
         for (const tip of turret.barrelTips) {
           const spawnPos = new THREE.Vector3();

@@ -22,6 +22,7 @@ import {
 import { Battleship } from '../simulation/Battleship';
 import { createShipConfig, SHIP_CATALOG } from '../config/ships';
 import { AIRCRAFT_CATALOG, getAircraftModel, getAircraftModelsByRole } from '../config/aircraft';
+import { AA_GUN_CATALOG, AAGunModelId, ARTILLERY_CATALOG, ArtilleryModelId, TANK_CATALOG, TankModelId } from '../config/landUnits';
 import { getMapConfig, MAP_CATALOG } from '../config/maps';
 import { AmphibiousSummary } from '../simulation/AmphibiousSystem';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
@@ -661,23 +662,49 @@ export class BattleHUD {
           <select id="sb-fort-t">
             <option value="pillbox" ${brush.fortType === 'pillbox' ? 'selected' : ''}>混凝土机枪碉堡</option>
             <option value="at_bunker" ${brush.fortType === 'at_bunker' ? 'selected' : ''}>75mm 反坦克碉堡</option>
-            <option value="aa_fort" ${brush.fortType === 'aa_fort' ? 'selected' : ''}>88mm 防空高炮阵地</option>
+            <option value="aa_fort" ${brush.fortType === 'aa_fort' ? 'selected' : ''}>防空高炮阵地</option>
             <option value="trench" ${brush.fortType === 'trench' ? 'selected' : ''}>野战防御战壕(50%减伤)</option>
           </select>
         </div>
+        ${
+          brush.fortType === 'aa_fort'
+            ? `<div class="sb-field"><span>高炮型号</span>
+                <select id="sb-aa-m">
+                  ${Object.values(AA_GUN_CATALOG)
+                    .map((m) => `<option value="${m.id}" ${brush.aaModelId === m.id ? 'selected' : ''}>${m.nameCn}</option>`)
+                    .join('')}
+                </select>
+              </div>`
+            : ''
+        }
       `;
     } else if (brush.tool === 'garrison') {
       detailHtml = `
         <div class="sb-field"><span>陆军兵种</span>
           <select id="sb-gu-t">
-            <option value="tank" ${brush.groundType === 'tank' ? 'selected' : ''}>主战坦克</option>
-            <option value="artillery" ${brush.groundType === 'artillery' ? 'selected' : ''}>野战榴弹炮</option>
+            <option value="tank" ${brush.groundType === 'tank' ? 'selected' : ''}>战车 / 坦克</option>
+            <option value="artillery" ${brush.groundType === 'artillery' ? 'selected' : ''}>火炮 / 反坦克炮</option>
             <option value="infantry" ${brush.groundType === 'infantry' ? 'selected' : ''}>步兵作战班</option>
           </select>
         </div>
         ${
-          brush.groundType === 'infantry'
-            ? `<div class="sb-field"><span>步兵武器</span>
+          brush.groundType === 'tank'
+            ? `<div class="sb-field"><span>坦克型号</span>
+                <select id="sb-tank-m">
+                  ${Object.values(TANK_CATALOG)
+                    .map((m) => `<option value="${m.id}" ${brush.tankModelId === m.id ? 'selected' : ''}>${m.nameCn}</option>`)
+                    .join('')}
+                </select>
+              </div>`
+            : brush.groundType === 'artillery'
+            ? `<div class="sb-field"><span>火炮型号</span>
+                <select id="sb-art-m">
+                  ${Object.values(ARTILLERY_CATALOG)
+                    .map((m) => `<option value="${m.id}" ${brush.artModelId === m.id ? 'selected' : ''}>${m.nameCn}</option>`)
+                    .join('')}
+                </select>
+              </div>`
+            : `<div class="sb-field"><span>步兵武器</span>
                 <select id="sb-inf-w">
                   <option value="mg" ${brush.infantryWeapon === 'mg' ? 'selected' : ''}>重机枪班</option>
                   <option value="flamethrower" ${brush.infantryWeapon === 'flamethrower' ? 'selected' : ''}>M2 喷火工兵班</option>
@@ -685,7 +712,6 @@ export class BattleHUD {
                   <option value="grenade" ${brush.infantryWeapon === 'grenade' ? 'selected' : ''}>手榴弹突击班</option>
                 </select>
               </div>`
-            : ''
         }
       `;
     }
@@ -719,6 +745,26 @@ export class BattleHUD {
             : ''
         }
         ${detailHtml}
+      </div>
+
+      <div class="sb-inspector" style="margin-top:6px">
+        <div class="sb-field"><span>红方经费</span><input id="sb-eco-ba" type="number" min="500" step="200" value="${brush.ecoBudgetA}" style="width:76px"/></div>
+        <div class="sb-field"><span>蓝方经费</span><input id="sb-eco-bb" type="number" min="500" step="200" value="${brush.ecoBudgetB}" style="width:76px"/></div>
+        <div class="sb-field"><span>部署秒数</span><input id="sb-eco-dt" type="number" min="30" max="600" step="10" value="${brush.ecoDeploySec}" style="width:68px"/></div>
+        <div class="sb-field"><span>红方阵营</span>
+          <select id="sb-eco-fa">
+            <option value="allies" ${brush.ecoFactionA === 'allies' ? 'selected' : ''}>同盟国</option>
+            <option value="axis" ${brush.ecoFactionA === 'axis' ? 'selected' : ''}>轴心国</option>
+            <option value="both" ${brush.ecoFactionA === 'both' ? 'selected' : ''}>不限</option>
+          </select>
+        </div>
+        <div class="sb-field"><span>蓝方阵营</span>
+          <select id="sb-eco-fb">
+            <option value="allies" ${brush.ecoFactionB === 'allies' ? 'selected' : ''}>同盟国</option>
+            <option value="axis" ${brush.ecoFactionB === 'axis' ? 'selected' : ''}>轴心国</option>
+            <option value="both" ${brush.ecoFactionB === 'both' ? 'selected' : ''}>不限</option>
+          </select>
+        </div>
       </div>
 
       <div class="sb-templates">
@@ -765,9 +811,17 @@ export class BattleHUD {
     bind('sb-af-tb', (v) => (brush.airfieldTorpBombers = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
     bind('sb-cp-r', (v) => (brush.captureRadius = Math.max(100, Math.min(300, Number(v) || 175))));
     bind('sb-cp-own', (v) => (brush.captureOwner = v as FleetSide | 'neutral'));
-    bind('sb-fort-t', (v) => (brush.fortType = v as FortificationType));
+    bind('sb-fort-t', (v) => (brush.fortType = v as FortificationType), true);
+    bind('sb-aa-m', (v) => (brush.aaModelId = v as AAGunModelId));
     bind('sb-gu-t', (v) => (brush.groundType = v as GroundUnitType), true);
+    bind('sb-tank-m', (v) => (brush.tankModelId = v as TankModelId));
+    bind('sb-art-m', (v) => (brush.artModelId = v as ArtilleryModelId));
     bind('sb-inf-w', (v) => (brush.infantryWeapon = v as InfantryWeaponType));
+    bind('sb-eco-ba', (v) => (brush.ecoBudgetA = Math.max(500, Number(v) || 6000)));
+    bind('sb-eco-bb', (v) => (brush.ecoBudgetB = Math.max(500, Number(v) || 6000)));
+    bind('sb-eco-dt', (v) => (brush.ecoDeploySec = Math.max(30, Math.min(600, Number(v) || 120))));
+    bind('sb-eco-fa', (v) => (brush.ecoFactionA = v as 'allies' | 'axis' | 'both'));
+    bind('sb-eco-fb', (v) => (brush.ecoFactionB = v as 'allies' | 'axis' | 'both'));
 
     this.sandboxPanelEl.querySelector('#sb-tpl-blank')?.addEventListener('click', () => this.callbacks.onSandboxTemplate('blank'));
     this.sandboxPanelEl.querySelector('#sb-tpl-def')?.addEventListener('click', () => this.callbacks.onSandboxTemplate('default'));
