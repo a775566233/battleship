@@ -8,6 +8,7 @@ import { IslandTerrainManager } from './scene/IslandTerrain';
 import { Battleship } from './simulation/Battleship';
 import { FleetCommander } from './simulation/FleetCommander';
 import { AirWingManager } from './simulation/AirWing';
+import { planCarrierIslandWave } from './simulation/CarrierTaskAllocator';
 import { AmphibiousManager } from './simulation/AmphibiousSystem';
 import { SandboxEditor } from './sandbox/SandboxEditor';
 import { RTSController } from './simulation/RTSController';
@@ -1153,40 +1154,47 @@ class NavalBattleSimulation {
             activeStrike
           );
           if (wave) {
-            const groundTargets = target
-              ? []
-              : this.amphibious.getEnemyGroundTargets(
-                  ship.config.fleet,
-                  ship.position,
-                  Math.max(2, Math.ceil(wave.count / 2))
-                );
-            const strikeSquadId = this.airWing.launchSquadron(
-              ship,
-              target,
-              target ? wave.role : 'dive_bomber',
-              wave.count,
-              this.battleTime,
-              this.addLog,
-              target ? null : groundTarget?.position ?? null,
-              {
-                mission: 'strike',
-                groundTargetPositions: groundTargets.map((t) => t.position),
-              }
-            );
-            // Launch coordinated escort fighters with the strike package (protect bombers & suppress target AA!)
-            const curFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
-            const escortCnt = ship.tryLaunchEscortFighters(curFighters, 3);
-            if (escortCnt > 0 && strikeSquadId > 0) {
-              this.airWing.launchSquadron(
+            if (!target && groundTarget) {
+              // Island-assault wave: run pre-launch Task & Loadout Allocator (clustering, reservation, loadout solver, SEAD sequencing!)
+              const snapshots = this.amphibious.getEnemyShoreTargetSnapshots(ship.config.fleet);
+              const curFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
+              const escortCnt = ship.tryLaunchEscortFighters(curFighters, 3);
+              const diveCnt = wave.role === 'dive_bomber' ? wave.count : Math.max(0, Math.ceil(wave.count * 0.6));
+              const torpCnt = Math.max(0, wave.count - diveCnt);
+              const wavePlan = planCarrierIslandWave(snapshots, {
+                carrierPos: ship.position,
+                availableDiveBombers: diveCnt,
+                availableTorpBombers: torpCnt,
+                availableFighters: escortCnt,
+                maxDeckSlots: wave.count + escortCnt,
+              });
+              this.airWing.launchPlannedIslandWave(ship, wavePlan, this.battleTime, this.addLog);
+            } else {
+              const strikeSquadId = this.airWing.launchSquadron(
                 ship,
                 target,
-                'fighter',
-                escortCnt,
+                target ? wave.role : 'dive_bomber',
+                wave.count,
                 this.battleTime,
                 this.addLog,
-                target ? null : groundTarget?.position ?? null,
-                { mission: 'escort', escortSquadronId: strikeSquadId }
+                null,
+                { mission: 'strike' }
               );
+              // Launch coordinated escort fighters with the strike package (protect bombers & suppress target AA!)
+              const curFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
+              const escortCnt = ship.tryLaunchEscortFighters(curFighters, 3);
+              if (escortCnt > 0 && strikeSquadId > 0) {
+                this.airWing.launchSquadron(
+                  ship,
+                  target,
+                  'fighter',
+                  escortCnt,
+                  this.battleTime,
+                  this.addLog,
+                  null,
+                  { mission: 'escort', escortSquadronId: strikeSquadId }
+                );
+              }
             }
           }
         }

@@ -19,6 +19,7 @@ import {
   TurretSpec,
 } from '../types';
 import { getAircraftModel } from '../config/aircraft';
+import { ShoreTargetSnapshot } from './CarrierTaskAllocator';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { IslandTerrainManager } from '../scene/IslandTerrain';
 import { EffectsManager } from '../effects/EffectsManager';
@@ -1145,6 +1146,94 @@ export class AmphibiousManager {
 
     candidates.sort((a, b) => a.score - b.score);
     return candidates.slice(0, Math.max(1, maxCount)).map((c) => c.info);
+  }
+
+  /**
+   * Builds rich ShoreTargetSnapshot entries with armor hardness, remaining structural integrity,
+   * AA threat score, and strategic value for the carrier pre-launch Task & Loadout Allocator.
+   */
+  public getEnemyShoreTargetSnapshots(attackerFleet: FleetSide): ShoreTargetSnapshot[] {
+    const out: ShoreTargetSnapshot[] = [];
+
+    for (const cb of this.batteries) {
+      if (cb.destroyed || cb.fleet === attackerFleet) continue;
+      const rem = Math.max(0.05, (cb.damage.casemate + cb.damage.gunMount + cb.damage.magazine) / 3);
+      out.push({
+        id: `cb-${cb.id}`,
+        label: cb.label,
+        kind: 'battery',
+        hardness: 'hard',
+        position: cb.position.clone(),
+        remainingIntegrity: rem,
+        aaThreat: 0.25,
+        strategicValue: 1.5,
+        radius: 22,
+      });
+    }
+
+    for (const af of this.airfields) {
+      if (af.destroyed || af.fleet === attackerFleet) continue;
+      const rem = Math.max(0.05, (af.damage.runway + af.damage.hangar + af.damage.controlTower + af.damage.fuelDepot) / 4);
+      out.push({
+        id: `af-${af.id}`,
+        label: af.label,
+        kind: 'airfield',
+        hardness: 'medium',
+        position: af.position.clone(),
+        remainingIntegrity: rem,
+        aaThreat: 0.45,
+        strategicValue: 1.75,
+        radius: 40,
+      });
+    }
+
+    for (const fort of this.fortifications) {
+      if (fort.destroyed || fort.fleet === attackerFleet) continue;
+      const rem = Math.max(0.05, fort.damage.structure);
+      const isAA = fort.type === 'aa_fort';
+      const isAT = fort.type === 'at_bunker';
+      const isTrench = fort.type === 'trench';
+      out.push({
+        id: `fort-${fort.id}`,
+        label: fort.label,
+        kind: isAA ? 'aa_fort' : isAT ? 'at_bunker' : isTrench ? 'trench' : 'pillbox',
+        hardness: isAT ? 'hard' : fort.type === 'pillbox' ? 'medium' : 'soft',
+        position: fort.position.clone(),
+        remainingIntegrity: rem,
+        aaThreat: isAA ? 0.95 : 0.08,
+        strategicValue: isAA ? 1.35 : isAT ? 1.15 : isTrench ? 0.72 : 0.95,
+        radius: isTrench ? 28 : 18,
+      });
+    }
+
+    for (const gu of this.groundUnits) {
+      if (!gu.alive || gu.fleet === attackerFleet) continue;
+      const rem = gu.tankDamage
+        ? Math.max(
+            0.05,
+            (gu.tankDamage.ammoRack +
+              gu.tankDamage.engine +
+              gu.tankDamage.gunBreech +
+              gu.tankDamage.crewAlive / Math.max(1, gu.tankDamage.crewTotal)) /
+              4
+          )
+        : gu.artDamage
+        ? Math.max(0.05, (gu.artDamage.gunBarrel + gu.artDamage.carriage + gu.artDamage.crewAlive / Math.max(1, gu.artDamage.crewTotal)) / 3)
+        : Math.max(0.05, gu.hp / Math.max(1, gu.maxHp));
+      out.push({
+        id: `gu-${gu.id}`,
+        label: gu.label,
+        kind: gu.type,
+        hardness: gu.type === 'tank' ? 'hard' : gu.type === 'artillery' ? 'medium' : 'soft',
+        position: gu.position.clone(),
+        remainingIntegrity: rem,
+        aaThreat: 0.04,
+        strategicValue: gu.type === 'tank' ? 1.1 : gu.type === 'artillery' ? 1.05 : 0.65,
+        radius: gu.type === 'tank' ? 14 : 16,
+      });
+    }
+
+    return out;
   }
 
   public applyRTSMoveToUnits(

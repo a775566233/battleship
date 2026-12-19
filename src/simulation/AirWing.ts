@@ -11,6 +11,7 @@ import {
   TurretSpec,
 } from '../types';
 import { getAircraftModel } from '../config/aircraft';
+import { CarrierWavePlan, LoadoutSpec } from './CarrierTaskAllocator';
 import { Battleship } from './Battleship';
 import { EffectsManager } from '../effects/EffectsManager';
 import { BALLISTIC_GRAVITY, normalizeAngle } from './Ballistics';
@@ -49,6 +50,7 @@ interface AircraftUnit {
   targetShip: Battleship | null;
   targetGroundPos: THREE.Vector3 | null;
   targetPlaneId: number | null;
+  assignedLoadout?: LoadoutSpec;
   state:
     | 'queued'
     | 'takeoff'
@@ -1957,44 +1959,58 @@ export class AirWingManager {
             u.droppedOrdnance = true;
             if (u.ordnanceMesh) u.ordnanceMesh.visible = false;
             const airSpec = u.carrier?.config.airWing;
-            const bombSpec: TurretSpec = {
-              id: `bomb-${u.id}`,
-              label: '500kg穿甲航弹',
-              category: 'main',
-              caliberMm: 380,
-              barrels: 1,
-              shellType: 'AP',
-              position: [0, 0, 0],
-              restYaw: 0,
-              arcHalfWidth: Math.PI,
-              minRange: 0,
-              maxRange: 4000,
-              reloadTime: 10,
-              muzzleVelocity: 235,
-              dragCoeff: 0.00014,
-              damage: airSpec?.bombDamage ?? u.modelSpec?.bombDamage ?? 0.72,
-              penetrationMm: airSpec?.bombPenetrationMm ?? u.modelSpec?.bombPenetrationMm ?? 195,
-              fireChance: 0.30,
-              floodChance: 0.14,
-              dispersionRad: 0.042,
-              traverseSpeed: 1,
-              elevationSpeed: 1,
-              maxElevation: 1,
-              barrelLength: 1,
-              turretScale: 1,
-            };
-            // Distribute dive-bomb aimpoints across bow, turrets, bridge, midship, and stern/flight deck!
-            const bombTarget = tPos.clone().addScaledVector(tVel, 0.78);
-            if (attackingShip) {
-              const alongHull = (Math.random() - 0.5) * attackingShip.config.length * 0.80;
-              bombTarget.x += Math.sin(attackingShip.heading) * alongHull;
-              bombTarget.z += Math.cos(attackingShip.heading) * alongHull;
+            const lo = u.assignedLoadout;
+            const bombCount = !attackingShip && lo && lo.bombCount > 0 ? lo.bombCount : 1;
+            const bombLabel = lo ? lo.label : '500kg穿甲航弹';
+            const shellType = lo ? lo.shellType : 'AP';
+            const dmg = lo ? lo.damagePerBomb : airSpec?.bombDamage ?? u.modelSpec?.bombDamage ?? 0.72;
+            const pen = lo ? lo.penetrationMm : airSpec?.bombPenetrationMm ?? u.modelSpec?.bombPenetrationMm ?? 195;
+            const spread = !attackingShip && lo ? Math.max(22, lo.blastRadius * 1.1) : 38;
+
+            for (let b = 0; b < bombCount; b++) {
+              const bombSpec: TurretSpec = {
+                id: `bomb-${u.id}-${b}`,
+                label: bombLabel,
+                category: 'main',
+                caliberMm: shellType === 'AP' ? 380 : 220,
+                barrels: 1,
+                shellType,
+                position: [0, 0, 0],
+                restYaw: 0,
+                arcHalfWidth: Math.PI,
+                minRange: 0,
+                maxRange: 4000,
+                reloadTime: 10,
+                muzzleVelocity: 235,
+                dragCoeff: 0.00014,
+                damage: dmg,
+                penetrationMm: pen,
+                fireChance: shellType === 'HE' ? 0.36 : 0.28,
+                floodChance: 0.14,
+                dispersionRad: 0.042,
+                traverseSpeed: 1,
+                elevationSpeed: 1,
+                maxElevation: 1,
+                barrelLength: 1,
+                turretScale: 1,
+              };
+              const bombTarget = tPos.clone().addScaledVector(tVel, 0.78);
+              if (attackingShip) {
+                const alongHull = (Math.random() - 0.5) * attackingShip.config.length * 0.80;
+                bombTarget.x += Math.sin(attackingShip.heading) * alongHull;
+                bombTarget.z += Math.cos(attackingShip.heading) * alongHull;
+              } else if (bombCount > 1) {
+                // Ripple-stick spread along flight path for multi-bomb ground loadouts
+                const stick = (b - (bombCount - 1) * 0.5) * (spread * 0.55);
+                const flatDir = new THREE.Vector3(u.velocity.x, 0, u.velocity.z).normalize();
+                bombTarget.x += flatDir.x * stick;
+                bombTarget.z += flatDir.z * stick;
+              }
+              bombTarget.x += (Math.random() - 0.5) * spread;
+              bombTarget.z += (Math.random() - 0.5) * spread;
+              const bombVel = bombTarget.sub(u.position).normalize().multiplyScalar(235);
+              drops.push({ carrier: u.carrier, fleet: u.fleet, position: u.position.clone(), velocity: bombVel, spec: bombSpec });
             }
-            // Realistic WWII dive-bombing CEP dispersion
-            bombTarget.x += (Math.random() - 0.5) * 38;
-            bombTarget.z += (Math.random() - 0.5) * 38;
-            const bombVel = bombTarget.sub(u.position).normalize().multiplyScalar(235);
-            drops.push({ carrier: u.carrier, fleet: u.fleet, position: u.position.clone(), velocity: bombVel, spec: bombSpec });
             u.state = 'rtb';
             u.stateTimer = 0;
           }
@@ -2183,6 +2199,112 @@ export class AirWingManager {
       count++;
     }
     return count;
+  }
+
+  /**
+   * Launches an entire pre-planned island-assault wave from CarrierTaskAllocator,
+   * preserving each sortie's assigned loadout, target, role, and staggered launchDelay (SEAD first!).
+   */
+  public launchPlannedIslandWave(
+    carrier: Battleship,
+    plan: CarrierWavePlan,
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void
+  ): number {
+    const spec = carrier.config.airWing;
+    if (!spec || plan.sorties.length === 0) return -1;
+
+    const squadronId = this.nextSquadronId++;
+    const fwd = new THREE.Vector3(Math.sin(carrier.heading), 0, Math.cos(carrier.heading));
+    const deckY = carrier.config.freeboard + 2.6;
+    const vSlots = this.buildFormationOffsets(plan.sorties.length, 'dive_bomber');
+
+    plan.sorties.forEach((sortie, i) => {
+      const role: AircraftRole = sortie.airframe;
+      const startPos = carrier.position.clone().addScaledVector(fwd, -60);
+      startPos.y = deckY;
+
+      const planeModelId =
+        role === 'fighter'
+          ? spec.fighterModelId
+          : role === 'dive_bomber'
+          ? spec.diveBomberModelId
+          : spec.torpBomberModelId;
+      const planeModel = planeModelId ? getAircraftModel(planeModelId) : undefined;
+      const planeLabel =
+        role === 'fighter'
+          ? spec.fighterName
+          : role === 'dive_bomber'
+          ? spec.diveBomberName
+          : spec.torpBomberName;
+
+      const airStyle =
+        planeModel?.style ??
+        spec.airframeStyle ??
+        (carrier.config.nation === '美国' ? 'usn_late' : carrier.config.nation === '英国' ? 'rn' : 'ijn_midway');
+      const carriesLightBomb = sortie.loadout.bombCount > 0 && role === 'fighter';
+      const { mesh, ordnanceMesh, partVisuals } = this.buildAircraftMesh(
+        carrier.config.fleet,
+        role,
+        airStyle,
+        carriesLightBomb,
+        planeModel?.airframe
+      );
+      mesh.position.copy(startPos);
+
+      const sideSign = i % 2 === 0 ? 1 : -1;
+      const rank = Math.floor(i / 2);
+      const attackAngleOffset = sideSign * (0.08 + Math.min(3, rank) * 0.06);
+      const mission: 'strike' | 'cap' | 'escort' =
+        sortie.sortieRole === 'CAP' ? 'cap' : sortie.sortieRole === 'Escort' ? 'escort' : 'strike';
+
+      const unit: AircraftUnit = {
+        id: this.nextId++,
+        squadronId,
+        slotIndex: i,
+        carrier,
+        homePos: carrier.position.clone(),
+        fleet: carrier.config.fleet,
+        role,
+        mission,
+        escortSquadronId: mission === 'escort' ? squadronId : null,
+        modelName: planeLabel,
+        modelSpec: planeModel,
+        targetShip: null,
+        targetGroundPos: sortie.targetPos ? sortie.targetPos.clone() : null,
+        targetPlaneId: null,
+        assignedLoadout: sortie.loadout,
+        state: i === 0 && sortie.launchDelay <= 0.1 ? 'takeoff' : 'queued',
+        launchDelay: sortie.launchDelay,
+        position: startPos,
+        velocity: fwd.clone().multiplyScalar(carrier.speed + 52),
+        speed: role === 'fighter' ? spec.fighterSpeed : spec.planeSpeed,
+        damage: createAircraftDamage(planeModel?.airframe),
+        age: 0,
+        stateTimer: 0,
+        gunCooldown: 0,
+        defensiveCooldown: 0,
+        strafePassesDone: 0,
+        droppedOrdnance: false,
+        vOffset: vSlots[i].clone(),
+        attackAngleOffset,
+        smokeAccum: 0,
+        mesh,
+        ordnanceMesh,
+        partVisuals,
+      };
+      this.syncAircraftVisualDamage(unit);
+      this.units.push(unit);
+      if (unit.state === 'takeoff') mesh.visible = true;
+    });
+
+    onLog({
+      time: battleTime,
+      fleet: carrier.config.fleet,
+      severity: 'info',
+      text: `✈ ${carrier.config.nameCn} 整备放飞攻岛编队：${plan.summaryText}`,
+    });
+    return squadronId;
   }
 
   public clear(): void {
