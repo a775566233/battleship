@@ -19,6 +19,12 @@ import {
   TANK_CATALOG,
   TankModelId,
 } from './landUnits';
+import {
+  AMPHIBIOUS_SHIP_CATALOG,
+  AmphibiousShipClassId,
+  LANDING_CRAFT_CATALOG,
+  LoadedCraftEntry,
+} from './amphibiousUnits';
 
 export type FactionPool = 'allies' | 'axis' | 'both';
 
@@ -79,9 +85,20 @@ export interface DeployedLandEntry {
   activePackageId?: string;
 }
 
+export interface DeployedAmphibShipEntry {
+  id: string;
+  classId: AmphibiousShipClassId;
+  x: number;
+  z: number;
+  heading: number;
+  cost: number;
+  craftList: LoadedCraftEntry[];
+}
+
 export interface SideDeploymentPlan {
   ships: DeployedShipEntry[];
   landUnits: DeployedLandEntry[];
+  amphibShips?: DeployedAmphibShipEntry[];
 }
 
 export interface AirWingPackageSpec {
@@ -275,6 +292,17 @@ export function getCoastalBatteryCost(caliberMm: 150 | 203 | 305 = 203): number 
 
 export const AIRFIELD_BASE_COST = 520;
 
+export function getCraftEntryCost(entry: LoadedCraftEntry): number {
+  const base = LANDING_CRAFT_CATALOG[entry.craftId].emptyCost;
+  let cargoCost = 0;
+  for (const c of entry.cargo) {
+    if (c.kind === 'tank') cargoCost += getTankCost(c.modelId);
+    else if (c.kind === 'artillery') cargoCost += getArtilleryCost(c.modelId);
+    else cargoCost += getInfantryCost(c.weapon);
+  }
+  return base + cargoCost;
+}
+
 export function getSidePlanCost(plan: SideDeploymentPlan): number {
   let sum = 0;
   for (const s of plan.ships) {
@@ -282,6 +310,10 @@ export function getSidePlanCost(plan: SideDeploymentPlan): number {
   }
   for (const l of plan.landUnits) {
     sum += l.cost + getLoadoutCost(l.aircraftLoadout);
+  }
+  for (const a of plan.amphibShips ?? []) {
+    sum += (a.cost || AMPHIBIOUS_SHIP_CATALOG[a.classId].cost);
+    for (const c of a.craftList) sum += getCraftEntryCost(c);
   }
   return sum;
 }
@@ -402,32 +434,32 @@ export const DEFAULT_MAP_ECONOMY: Record<string, BattleEconomyConfig> = {
     allowAirfields: false,
   },
   midway: {
-    budgetA: 6400,
-    budgetB: 6400,
+    budgetA: 7600,
+    budgetB: 7600,
     deployTimeSec: 120,
     allowedFactions: { teamA: 'allies', teamB: 'axis' },
     allowLandUnits: true,
     allowAirfields: true,
   },
   iwo_jima: {
-    budgetA: 7200,
-    budgetB: 5800,
+    budgetA: 10500,
+    budgetB: 8200,
     deployTimeSec: 150,
     allowedFactions: { teamA: 'allies', teamB: 'axis' },
     allowLandUnits: true,
     allowAirfields: true,
   },
   archipelago: {
-    budgetA: 5800,
-    budgetB: 5800,
+    budgetA: 8800,
+    budgetB: 8800,
     deployTimeSec: 120,
     allowedFactions: { teamA: 'allies', teamB: 'axis' },
     allowLandUnits: true,
     allowAirfields: true,
   },
   strait_fortress: {
-    budgetA: 6000,
-    budgetB: 6000,
+    budgetA: 9200,
+    budgetB: 9200,
     deployTimeSec: 120,
     allowedFactions: { teamA: 'allies', teamB: 'axis' },
     allowLandUnits: true,

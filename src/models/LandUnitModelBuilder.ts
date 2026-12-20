@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { FleetSide, GroundUnitType, InfantryWeaponType } from '../types';
 import { AAGunModelSpec, ArtilleryModelSpec, TankModelSpec } from '../config/landUnits';
+import { AmphibiousShipSpec } from '../config/amphibiousUnits';
 
 function addSandbagRing(
   parent: THREE.Group,
@@ -882,4 +883,115 @@ export function buildInfantrySquadModel(
   g.add(pip);
 
   return g;
+}
+
+/**
+ * Historical WWII Amphibious Carrier Ship 3D Silhouettes:
+ * - APA (Attack Transport): tall bridge, twin cargo derricks, flank LCVP davit boats
+ * - LSD (Dock Landing Ship): open flooded stern well-deck carrying LCM/LVT craft, twin stacks
+ * - LST (Tank Landing Ship): flat wide hull with clamshell bow doors, open tank deck, aft bridge
+ */
+export function buildAmphibiousShipModel(
+  spec: AmphibiousShipSpec,
+  fleet: FleetSide
+): { group: THREE.Group; hullMat: THREE.MeshStandardMaterial } {
+  const g = new THREE.Group();
+  const isRed = fleet === 'teamA';
+  const hullMat = new THREE.MeshStandardMaterial({
+    color: isRed ? 0x526170 : 0x595e55,
+    roughness: 0.72,
+    metalness: 0.26,
+  });
+  const deckMat = new THREE.MeshStandardMaterial({ color: 0x3a4149, roughness: 0.85 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x22262b, roughness: 0.7, metalness: 0.4 });
+  const boatMat = new THREE.MeshStandardMaterial({ color: 0x6b7064, roughness: 0.85 });
+  const accentMat = new THREE.MeshBasicMaterial({ color: isRed ? 0xff6b4a : 0x38bdf8 });
+
+  const L = spec.length;
+  const B = spec.beam;
+
+  // Hull base
+  const hull = new THREE.Mesh(new THREE.BoxGeometry(B, 11, L), hullMat);
+  hull.position.y = 5.0;
+  hull.castShadow = true;
+  hull.receiveShadow = true;
+  g.add(hull);
+
+  if (spec.id === 'apa_transport') {
+    // Classic Attack Transport with tall central bridge, funnel, kingposts & flank LCVP boats
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(B - 1, 0.8, L - 2), deckMat);
+    deck.position.y = 10.6;
+    g.add(deck);
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(B * 0.74, 15, L * 0.26), hullMat);
+    bridge.position.set(0, 17.5, -4);
+    g.add(bridge);
+    const funnel = new THREE.Mesh(new THREE.CylinderGeometry(2.8, 3.3, 12, 10), darkMat);
+    funnel.position.set(0, 27, -10);
+    g.add(funnel);
+    for (const pz of [-L * 0.30, L * 0.26]) {
+      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.9, 24, 6), darkMat);
+      mast.position.set(0, 21, pz);
+      g.add(mast);
+    }
+    // Visible LCVP boats hanging on port/starboard davits
+    for (const side of [-1, 1]) {
+      for (const bz of [-L * 0.26, 0, L * 0.24]) {
+        const boat = new THREE.Mesh(new THREE.BoxGeometry(3.6, 2.2, 12), boatMat);
+        boat.position.set(side * (B * 0.5 + 1.8), 11.5, bz);
+        g.add(boat);
+      }
+    }
+  } else if (spec.id === 'lsd_dock') {
+    // Wide Dock Landing Ship with forward bridge, twin side stacks & open stern flooded well deck!
+    const fwdBridge = new THREE.Mesh(new THREE.BoxGeometry(B * 0.82, 14, L * 0.24), hullMat);
+    fwdBridge.position.set(0, 17, L * 0.30);
+    g.add(fwdBridge);
+    // Open stern well-deck side wing walls
+    for (const side of [-1, 1]) {
+      const wingWall = new THREE.Mesh(new THREE.BoxGeometry(3.6, 7.5, L * 0.66), hullMat);
+      wingWall.position.set(side * (B * 0.5 - 1.8), 13.5, -L * 0.14);
+      g.add(wingWall);
+      const stack = new THREE.Mesh(new THREE.CylinderGeometry(1.9, 2.2, 11, 8), darkMat);
+      stack.position.set(side * (B * 0.34), 21.5, L * 0.08);
+      g.add(stack);
+    }
+    // Well-deck water trough + parked LCM silhouette
+    const trough = new THREE.Mesh(new THREE.BoxGeometry(B - 7.8, 0.6, L * 0.64), new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.4 }));
+    trough.position.set(0, 10.6, -L * 0.14);
+    g.add(trough);
+    for (const cz of [-L * 0.28, -L * 0.05]) {
+      const craft = new THREE.Mesh(new THREE.BoxGeometry(8.2, 3.6, 18), boatMat);
+      craft.position.set(0, 12.6, cz);
+      g.add(craft);
+    }
+  } else {
+    // LST Tank Landing Ship: clamshell bow doors, long flat tank deck, compact aft superstructure
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(B - 0.8, 0.8, L - 1), deckMat);
+    deck.position.y = 10.6;
+    g.add(deck);
+    // Clamshell bow door seam
+    const bowDoor = new THREE.Mesh(new THREE.BoxGeometry(B * 0.66, 10.2, 1.4), darkMat);
+    bowDoor.position.set(0, 5.4, L * 0.5 + 0.3);
+    g.add(bowDoor);
+    // Aft bridge house
+    const aftBridge = new THREE.Mesh(new THREE.BoxGeometry(B * 0.78, 12, L * 0.22), hullMat);
+    aftBridge.position.set(0, 16.5, -L * 0.33);
+    g.add(aftBridge);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.7, 16, 6), darkMat);
+    mast.position.set(0, 25, -L * 0.33);
+    g.add(mast);
+    // Parked tank silhouettes on upper deck
+    for (const tz of [-L * 0.06, L * 0.18]) {
+      const tHull = new THREE.Mesh(new THREE.BoxGeometry(5.2, 2.6, 9.6), boatMat);
+      tHull.position.set(0, 12.3, tz);
+      g.add(tHull);
+    }
+  }
+
+  // Team identification stripe
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(B * 0.55, 0.5, 10), accentMat);
+  stripe.position.set(0, spec.id === 'apa_transport' ? 25.4 : spec.id === 'lsd_dock' ? 24.4 : 22.9, spec.id === 'lsd_dock' ? L * 0.30 : spec.id === 'lst_tank' ? -L * 0.33 : -4);
+  g.add(stripe);
+
+  return { group: g, hullMat };
 }

@@ -45,6 +45,14 @@ import {
 import { AA_GUN_CATALOG, ARTILLERY_CATALOG, TANK_CATALOG } from '../config/landUnits';
 import { getAircraftModel } from '../config/aircraft';
 import {
+  AMPHIBIOUS_SHIP_CATALOG,
+  AmphibiousShipClassId,
+  LANDING_CRAFT_CATALOG,
+  LandingCraftCargoItem,
+  LandingCraftClassId,
+  PACKED_CRAFT_BUNDLES,
+} from '../config/amphibiousUnits';
+import {
   createLocalSave,
   DEFAULT_PVP_LIMITS,
   deleteLocalSave,
@@ -110,10 +118,12 @@ export class OnlinePanels {
   private rtsSelInfoEl: HTMLElement | null = null;
   private rtsAiBtnEl: HTMLButtonElement | null = null;
   private rtsClrBtnEl: HTMLButtonElement | null = null;
+  private rtsDeployBtnEl: HTMLButtonElement | null = null;
   private rtsCallbacks: {
     onSelectAll: () => void;
     onResumeAI: () => void;
     onClearSelect: () => void;
+    onDeployCraft?: () => void;
   } | null = null;
   private toastEl: HTMLElement;
   private toastTimer: number | null = null;
@@ -1342,8 +1352,7 @@ export class OnlinePanels {
             </div>
             ${renderPresetBarHtml('sb', sbBundled)}
             <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end">
-              <button class="ctrl-btn" id="hub-sb-terrain-btn" style="padding:9px 14px">🗺 编辑岛屿/岸炮/机场地形</button>
-              <button class="primary-restart" id="hub-sb-deploy-btn">⚓ 自由摆放单位初始点 → 开战</button>
+              <button class="primary-restart" id="hub-sb-terrain-btn">进入地图</button>
             </div>
           </div>`;
       } else {
@@ -2111,13 +2120,19 @@ export class OnlinePanels {
     myFleet: FleetSide;
     economy: BattleEconomyConfig;
     plan: SideDeploymentPlan;
-    activeTab: 'sea' | 'land' | 'air' | 'deployed';
+    activeTab: 'sea' | 'land' | 'air' | 'amphib' | 'deployed';
+    canBuyAmphib: boolean;
     pendingBuyLabel: string | null;
     selectedUnitId: string | null;
     timeLeftSec: number;
     waitingOpponent: boolean;
-    onTab: (tab: 'sea' | 'land' | 'air' | 'deployed') => void;
+    onTab: (tab: 'sea' | 'land' | 'air' | 'amphib' | 'deployed') => void;
     onStartBuyShip: (classId: ShipClassId) => void;
+    onStartBuyAmphibShip: (classId: AmphibiousShipClassId) => void;
+    onAddPackedCraft: (shipId: string, bundleId: string) => void;
+    onAddEmptyCraft: (shipId: string, craftId: LandingCraftClassId) => void;
+    onAddCargoToCraft: (shipId: string, craftEntryId: string, item: LandingCraftCargoItem) => void;
+    onRemoveCraft: (shipId: string, craftEntryId: string) => void;
     onStartBuyLand: (kind: DeployableLandKind, opts?: { modelId?: string; weapon?: 'mg' | 'mortar' | 'grenade' | 'flamethrower'; caliberMm?: 150 | 203 | 305; label: string; cost: number }) => void;
     onSelectUnit: (id: string) => void;
     onRefundUnit: (id: string) => void;
@@ -2258,6 +2273,81 @@ export class OnlinePanels {
             .join('')}
         `;
       }
+    } else if (opts.activeTab === 'amphib') {
+      const aShips = opts.plan.amphibShips ?? [];
+      const curShip = aShips.find((s) => s.id === opts.selectedUnitId) ?? aShips[0];
+      const shipShopHtml = Object.values(AMPHIBIOUS_SHIP_CATALOG)
+        .map((sp) => {
+          const canBuy = remaining >= sp.cost;
+          return `
+            <button class="dep-item" data-buy-amphib="${sp.id}" ${canBuy ? '' : 'disabled'} style="opacity:${canBuy ? 1 : 0.45}">
+              <span><strong>${sp.nameCn}</strong> <small>${sp.shortTag} · ${sp.maxCraftSlots}艇</small></span>
+              <span style="color:#fbbf24">$${sp.cost}</span>
+            </button>
+          `;
+        })
+        .join('');
+
+      let loadHtml = `<div class="dep-sub" style="margin-top:6px">请先部署两栖运载舰艇</div>`;
+      if (curShip) {
+        const sp = AMPHIBIOUS_SHIP_CATALOG[curShip.classId];
+        const slotsLeft = sp.maxCraftSlots - curShip.craftList.length;
+        const bundles = PACKED_CRAFT_BUNDLES.filter((b) => !b.requiresTankCarrier || sp.canCarryTanks);
+        loadHtml = `
+          <div style="display:flex;flex-wrap:wrap;gap:4px;margin:8px 0 4px">
+            ${aShips
+              .map((s) => `<button class="ctrl-btn ${s.id === curShip.id ? 'active' : ''}" data-sel-aship="${s.id}" style="padding:3px 7px;font-size:11px">${AMPHIBIOUS_SHIP_CATALOG[s.classId].nameCn} (${s.craftList.length}/${AMPHIBIOUS_SHIP_CATALOG[s.classId].maxCraftSlots})</button>`)
+              .join('')}
+          </div>
+          <div style="font-size:11px;color:#93c5fd;margin:4px 0">打包登陆艇（剩余槽位 ${slotsLeft}）</div>
+          ${bundles
+            .map((b) => {
+              const ok = slotsLeft > 0 && remaining >= b.cost;
+              return `<button class="dep-item" data-add-bundle="${b.id}" ${ok ? '' : 'disabled'} style="opacity:${ok ? 1 : 0.45}"><span>${b.nameCn}</span><span style="color:#fbbf24">$${b.cost}</span></button>`;
+            })
+            .join('')}
+          <div style="font-size:11px;color:#93c5fd;margin:6px 0 4px">空登陆艇（自定义装载）</div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px">
+            ${sp.allowedCraft
+              .map((cid) => {
+                const cs = LANDING_CRAFT_CATALOG[cid];
+                const ok = slotsLeft > 0 && remaining >= cs.emptyCost;
+                return `<button class="ctrl-btn" data-add-empty="${cid}" ${ok ? '' : 'disabled'} style="padding:3px 7px;font-size:11px">+${cs.nameCn.split(' ')[0]} ($${cs.emptyCost})</button>`;
+              })
+              .join('')}
+          </div>
+          ${curShip.craftList
+            .map((c) => {
+              const cs = LANDING_CRAFT_CATALOG[c.craftId];
+              const infCnt = c.cargo.filter((x) => x.kind === 'infantry').length;
+              const hasHeavy = c.cargo.some((x) => x.kind === 'tank' || x.kind === 'artillery');
+              const canInf = !hasHeavy && infCnt < cs.maxInfantry && remaining >= getInfantryCost('mg');
+              const canTank = cs.canCarryTank && c.cargo.length === 0 && sp.canCarryTanks && remaining >= getTankCost('m4_sherman');
+              const canArt = cs.canCarryArtillery && c.cargo.length === 0 && sp.canCarryArtillery && remaining >= getArtilleryCost('m2a1_105');
+              return `
+                <div class="dep-item" style="flex-direction:column;align-items:stretch;gap:4px;cursor:default">
+                  <div style="display:flex;justify-content:space-between;align-items:center">
+                    <strong>${c.label} <small>${c.cargo.map((x) => x.label).join('、') || '空艇'}</small></strong>
+                    <button class="ctrl-btn" data-rm-craft="${c.id}" style="padding:1px 6px;font-size:10.5px">退还</button>
+                  </div>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap">
+                    <button class="ctrl-btn" data-load-cargo="${c.id}" data-cargo-kind="infantry" data-cargo-w="mg" style="padding:1px 6px;font-size:10.5px" ${canInf ? '' : 'disabled'}>+机枪班</button>
+                    <button class="ctrl-btn" data-load-cargo="${c.id}" data-cargo-kind="infantry" data-cargo-w="flamethrower" style="padding:1px 6px;font-size:10.5px" ${canInf ? '' : 'disabled'}>+喷火班</button>
+                    ${cs.canCarryTank && sp.canCarryTanks ? `<button class="ctrl-btn" data-load-cargo="${c.id}" data-cargo-kind="tank" data-cargo-m="m4_sherman" style="padding:1px 6px;font-size:10.5px" ${canTank ? '' : 'disabled'}>+坦克</button>` : ''}
+                    ${cs.canCarryArtillery && sp.canCarryArtillery ? `<button class="ctrl-btn" data-load-cargo="${c.id}" data-cargo-kind="artillery" data-cargo-m="m2a1_105" style="padding:1px 6px;font-size:10.5px" ${canArt ? '' : 'disabled'}>+火炮</button>` : ''}
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        `;
+      }
+
+      bodyHtml = `
+        <div style="font-size:11px;color:#93c5fd;margin-bottom:4px">两栖运载舰艇</div>
+        ${shipShopHtml}
+        ${loadHtml}
+      `;
     } else {
       const all: Array<{ id: string; label: string; cost: number; tag: string }> = [
         ...opts.plan.ships.map((s: DeployedShipEntry) => ({
@@ -2265,6 +2355,12 @@ export class OnlinePanels {
           label: SHIP_CATALOG.find((m) => m.classId === s.classId)?.nameCn || s.classId,
           cost: s.cost + getLoadoutCost(s.aircraftLoadout),
           tag: '海上',
+        })),
+        ...(opts.plan.amphibShips ?? []).map((a) => ({
+          id: a.id,
+          label: `${AMPHIBIOUS_SHIP_CATALOG[a.classId].nameCn} (${a.craftList.length}艇)`,
+          cost: a.cost,
+          tag: '两栖',
         })),
         ...opts.plan.landUnits.map((l: DeployedLandEntry) => ({
           id: l.id,
@@ -2298,10 +2394,11 @@ export class OnlinePanels {
         <span>${opts.pendingBuyLabel ? `点击放置：${opts.pendingBuyLabel}` : '选择单位或点击移动'}</span>
       </div>
       <div class="dep-tools" style="margin-bottom:6px">
-        <button class="ctrl-btn ${opts.activeTab === 'sea' ? 'active' : ''}" data-eco-tab="sea">海上单位</button>
-        <button class="ctrl-btn ${opts.activeTab === 'land' ? 'active' : ''}" data-eco-tab="land">陆地单位</button>
-        <button class="ctrl-btn ${opts.activeTab === 'air' ? 'active' : ''}" data-eco-tab="air">机队整备</button>
-        <button class="ctrl-btn ${opts.activeTab === 'deployed' ? 'active' : ''}" data-eco-tab="deployed">已部署(${opts.plan.ships.length + opts.plan.landUnits.length})</button>
+        <button class="ctrl-btn ${opts.activeTab === 'sea' ? 'active' : ''}" data-eco-tab="sea">海上</button>
+        <button class="ctrl-btn ${opts.activeTab === 'land' ? 'active' : ''}" data-eco-tab="land">陆地</button>
+        <button class="ctrl-btn ${opts.activeTab === 'air' ? 'active' : ''}" data-eco-tab="air">机队</button>
+        ${opts.canBuyAmphib ? `<button class="ctrl-btn ${opts.activeTab === 'amphib' ? 'active' : ''}" data-eco-tab="amphib">两栖登陆</button>` : ''}
+        <button class="ctrl-btn ${opts.activeTab === 'deployed' ? 'active' : ''}" data-eco-tab="deployed">已部署(${opts.plan.ships.length + opts.plan.landUnits.length + (opts.plan.amphibShips?.length ?? 0)})</button>
       </div>
       <div class="dep-list">${bodyHtml}</div>
       <div class="dep-tools">
@@ -2318,7 +2415,45 @@ export class OnlinePanels {
     `;
 
     this.deployPanelEl.querySelectorAll('[data-eco-tab]').forEach((b) =>
-      b.addEventListener('click', () => opts.onTab((b as HTMLElement).dataset.ecoTab as 'sea' | 'land' | 'air' | 'deployed'))
+      b.addEventListener('click', () => opts.onTab((b as HTMLElement).dataset.ecoTab as 'sea' | 'land' | 'air' | 'amphib' | 'deployed'))
+    );
+    this.deployPanelEl.querySelectorAll('[data-buy-amphib]').forEach((b) =>
+      b.addEventListener('click', () => opts.onStartBuyAmphibShip((b as HTMLElement).dataset.buyAmphib as AmphibiousShipClassId))
+    );
+    this.deployPanelEl.querySelectorAll('[data-sel-aship]').forEach((b) =>
+      b.addEventListener('click', () => opts.onSelectUnit((b as HTMLElement).dataset.selAship!))
+    );
+    const activeAShipId =
+      (opts.plan.amphibShips ?? []).find((s) => s.id === opts.selectedUnitId)?.id ??
+      opts.plan.amphibShips?.[0]?.id;
+    this.deployPanelEl.querySelectorAll('[data-add-bundle]').forEach((b) =>
+      b.addEventListener('click', () => {
+        if (activeAShipId) opts.onAddPackedCraft(activeAShipId, (b as HTMLElement).dataset.addBundle!);
+      })
+    );
+    this.deployPanelEl.querySelectorAll('[data-add-empty]').forEach((b) =>
+      b.addEventListener('click', () => {
+        if (activeAShipId) opts.onAddEmptyCraft(activeAShipId, (b as HTMLElement).dataset.addEmpty as LandingCraftClassId);
+      })
+    );
+    this.deployPanelEl.querySelectorAll('[data-rm-craft]').forEach((b) =>
+      b.addEventListener('click', () => {
+        if (activeAShipId) opts.onRemoveCraft(activeAShipId, (b as HTMLElement).dataset.rmCraft!);
+      })
+    );
+    this.deployPanelEl.querySelectorAll('[data-load-cargo]').forEach((b) =>
+      b.addEventListener('click', () => {
+        if (!activeAShipId) return;
+        const el = b as HTMLElement;
+        const kind = el.dataset.cargoKind as 'infantry' | 'tank' | 'artillery';
+        const item: LandingCraftCargoItem =
+          kind === 'tank'
+            ? { kind, modelId: el.dataset.cargoM, label: 'M4 谢尔曼' }
+            : kind === 'artillery'
+            ? { kind, modelId: el.dataset.cargoM, label: '105mm 榴弹炮' }
+            : { kind, weapon: el.dataset.cargoW as any, label: el.dataset.cargoW === 'flamethrower' ? '喷火工兵班' : '重机枪班' };
+        opts.onAddCargoToCraft(activeAShipId, el.dataset.loadCargo!, item);
+      })
     );
     this.deployPanelEl.querySelectorAll('[data-buy-ship]').forEach((b) =>
       b.addEventListener('click', () => opts.onStartBuyShip((b as HTMLElement).dataset.buyShip as ShipClassId))
@@ -2390,6 +2525,8 @@ export class OnlinePanels {
     modeLabel: string;
     selectedCount: number;
     selectedNames: string[];
+    canDeployCraft?: boolean;
+    onDeployCraft?: () => void;
     onSelectAll: () => void;
     onResumeAI: () => void;
     onClearSelect: () => void;
@@ -2398,6 +2535,7 @@ export class OnlinePanels {
       onSelectAll: opts.onSelectAll,
       onResumeAI: opts.onResumeAI,
       onClearSelect: opts.onClearSelect,
+      onDeployCraft: opts.onDeployCraft,
     };
 
     if (!opts.visible) {
@@ -2414,6 +2552,7 @@ export class OnlinePanels {
         <span class="rts-sel-info" id="rts-sel-info"></span>
         <span class="rts-hint">左键拖拽框选 · 右键移动/集火/空袭 · 拖动右键旋转视角</span>
         <div style="display:flex;gap:6px">
+          <button class="ctrl-btn" id="rts-deploy-btn" style="padding:3px 8px;font-size:11.5px;display:none;border-color:#fbbf24;color:#fde68a">投放登陆 (D)</button>
           <button class="ctrl-btn" id="rts-all-btn" style="padding:3px 8px;font-size:11.5px">全选 (A)</button>
           <button class="ctrl-btn" id="rts-ai-btn" style="padding:3px 8px;font-size:11.5px">恢复AI (S)</button>
           <button class="ctrl-btn" id="rts-clr-btn" style="padding:3px 8px;font-size:11.5px">取消 (Esc)</button>
@@ -2421,8 +2560,13 @@ export class OnlinePanels {
       `;
       this.rtsModePillEl = this.rtsBarEl.querySelector('#rts-mode-pill');
       this.rtsSelInfoEl = this.rtsBarEl.querySelector('#rts-sel-info');
+      this.rtsDeployBtnEl = this.rtsBarEl.querySelector('#rts-deploy-btn');
       this.rtsAiBtnEl = this.rtsBarEl.querySelector('#rts-ai-btn');
       this.rtsClrBtnEl = this.rtsBarEl.querySelector('#rts-clr-btn');
+
+      this.rtsDeployBtnEl?.addEventListener('click', () => {
+        this.rtsCallbacks?.onDeployCraft?.();
+      });
 
       this.rtsBarEl.querySelector('#rts-all-btn')?.addEventListener('click', () => {
         this.rtsCallbacks?.onSelectAll();
@@ -2451,6 +2595,12 @@ export class OnlinePanels {
     }
 
     const disabled = opts.selectedCount === 0;
+    if (this.rtsDeployBtnEl) {
+      const wantDisplay = opts.canDeployCraft ? 'inline-block' : 'none';
+      if (this.rtsDeployBtnEl.style.display !== wantDisplay) {
+        this.rtsDeployBtnEl.style.display = wantDisplay;
+      }
+    }
     if (this.rtsAiBtnEl && this.rtsAiBtnEl.disabled !== disabled) {
       this.rtsAiBtnEl.disabled = disabled;
     }

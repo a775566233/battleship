@@ -637,6 +637,17 @@ export interface MapConfig {
     allowLandUnits: boolean;
     allowAirfields: boolean;
   };
+  /** Optional persistent preset ships placed in the Sandbox Map Editor (survives save & export) */
+  presetShips?: PresetShipPlacement[];
+}
+
+export interface PresetShipPlacement {
+  id: string;
+  fleet: FleetSide;
+  classId: ShipClassId;
+  x: number;
+  z: number;
+  heading: number;
 }
 
 // =========================================================================

@@ -31,6 +31,7 @@ import {
 import {
   buildAAGunFortModel,
   buildATBunkerModel,
+  buildAmphibiousShipModel,
   buildArtilleryModel,
   buildCoastalBatteryModel,
   buildInfantrySquadModel,
@@ -39,6 +40,13 @@ import {
   buildTankModel,
   buildTrenchModel,
 } from '../models/LandUnitModelBuilder';
+import {
+  AMPHIBIOUS_SHIP_CATALOG,
+  AmphibiousShipClassId,
+  AmphibiousShipSpec,
+  LandingCraftCargoItem,
+  LoadedCraftEntry,
+} from '../config/amphibiousUnits';
 import { ShoreTargetSnapshot } from './CarrierTaskAllocator';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { IslandTerrainManager } from '../scene/IslandTerrain';
@@ -223,6 +231,24 @@ interface LandingCraftRuntime {
   mesh: THREE.Group;
   hullMat: THREE.MeshStandardMaterial;
   rtsMoveTarget?: THREE.Vector3 | null;
+  cargoList?: LandingCraftCargoItem[];
+}
+
+interface AmphibiousShipRuntime {
+  id: string;
+  classId: AmphibiousShipClassId;
+  spec: AmphibiousShipSpec;
+  fleet: FleetSide;
+  position: THREE.Vector3;
+  heading: number;
+  hp: number;
+  maxHp: number;
+  alive: boolean;
+  craftList: LoadedCraftEntry[];
+  rtsMoveTarget?: THREE.Vector3 | null;
+  wakeAccum: number;
+  mesh: THREE.Group;
+  hullMat: THREE.MeshStandardMaterial;
 }
 
 interface GroundUnitRuntime {
@@ -268,6 +294,12 @@ export interface AmphibiousSummary {
 
 const INFANTRY_WEAPON_ROTATION: InfantryWeaponType[] = ['mg', 'flamethrower', 'mortar', 'grenade'];
 
+export interface AssaultOutcome {
+  decided: boolean;
+  winner: FleetSide | 'draw' | null;
+  reason: string;
+}
+
 export class AmphibiousManager {
   private scene: THREE.Scene;
   private terrain: IslandTerrainManager;
@@ -282,7 +314,9 @@ export class AmphibiousManager {
   private fortifications: FortificationRuntime[] = [];
   private capturePoints: CapturePointRuntime[] = [];
   private landingCraft: LandingCraftRuntime[] = [];
+  private amphibShips: AmphibiousShipRuntime[] = [];
   private groundUnits: GroundUnitRuntime[] = [];
+  public disableAutoWaves = false;
 
   private nextId = 1;
   private waveTimer = 4.5;
@@ -355,7 +389,9 @@ export class AmphibiousManager {
     this.fortifications = [];
     this.capturePoints = [];
     this.landingCraft = [];
+    this.amphibShips = [];
     this.groundUnits = [];
+    this.disableAutoWaves = false;
     this.mapConfig = null;
     this.waveTimer = 4.5;
     this.wavesDispatched = 0;
@@ -618,6 +654,116 @@ export class AmphibiousManager {
     };
     this.syncAirfieldRoleTotals(runtime);
     this.airfields.push(runtime);
+  }
+
+  /**
+   * Spawns a player- or AI-purchased amphibious carrier ship (APA / LSD / LST) holding embarked landing craft.
+   * Landing craft can ONLY be deployed while this ship remains alive!
+   */
+  public spawnAmphibiousShip(
+    entry: {
+      id: string;
+      classId: AmphibiousShipClassId;
+      x: number;
+      z: number;
+      heading: number;
+      craftList: LoadedCraftEntry[];
+    },
+    fleet: FleetSide
+  ): void {
+    const spec = AMPHIBIOUS_SHIP_CATALOG[entry.classId];
+    const built = buildAmphibiousShipModel(spec, fleet);
+    const g = built.group;
+    g.position.set(entry.x, 0.5, entry.z);
+    g.rotation.y = entry.heading;
+    this.root.add(g);
+
+    this.amphibShips.push({
+      id: entry.id,
+      classId: entry.classId,
+      spec,
+      fleet,
+      position: new THREE.Vector3(entry.x, 0.5, entry.z),
+      heading: entry.heading,
+      hp: spec.maxHp,
+      maxHp: spec.maxHp,
+      alive: true,
+      craftList: entry.craftList.map((c) => ({ ...c, cargo: c.cargo.map((it) => ({ ...it })) })),
+      rtsMoveTarget: null,
+      wakeAccum: 0,
+      mesh: g,
+      hullMat: built.hullMat,
+    });
+  }
+
+  public getAmphibiousShipById(unitId: string): AmphibiousShipRuntime | undefined {
+    const rawId = unitId.startsWith('as-') ? unitId.slice(3) : unitId;
+    return this.amphibShips.find((s) => s.id === rawId && s.alive);
+  }
+
+  /**
+   * Manually deploys one embarked landing craft / amphibious tank from an alive amphibious carrier ship!
+   * Returns null if ship is destroyed or empty.
+   */
+  public deployNextCraftFromShip(
+    unitId: string,
+    allowedFleet: FleetSide | 'both',
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void
+  ): boolean {
+    const ship = this.getAmphibiousShipById(unitId);
+    if (!ship || !ship.alive) return false;
+    if (allowedFleet !== 'both' && ship.fleet !== allowedFleet) return false;
+    if (ship.craftList.length === 0) return false;
+
+    const entry = ship.craftList.shift()!;
+    // Find nearest enemy island beach or enemy capture point as landing target!
+    let targetBeach: { x: number; z: number; inwardX: number; inwardZ: number } | null = null;
+    let bestD = Infinity;
+    for (const isl of this.mapConfig?.islands ?? []) {
+      for (const b of isl.beaches ?? []) {
+        const d = Math.hypot(b.x - ship.position.x, b.z - ship.position.z);
+        if (d < bestD) {
+          bestD = d;
+          targetBeach = b;
+        }
+      }
+      if (!targetBeach) {
+        for (const cp of isl.capturePoints ?? []) {
+          const d = Math.hypot(cp.x - ship.position.x, cp.z - ship.position.z);
+          if (d < bestD) {
+            bestD = d;
+            targetBeach = { x: cp.x, z: cp.z, inwardX: isl.x, inwardZ: isl.z };
+          }
+        }
+      }
+    }
+    if (!targetBeach) return false;
+
+    const dirX = targetBeach.x - ship.position.x;
+    const dirZ = targetBeach.z - ship.position.z;
+    const len = Math.hypot(dirX, dirZ) || 1;
+    const sx = ship.position.x + (dirX / len) * (ship.spec.length * 0.45 + 18);
+    const sz = ship.position.z + (dirZ / len) * (ship.spec.length * 0.45 + 18);
+    const firstCargo = entry.cargo[0];
+    this.spawnLandingCraft(
+      ship.fleet,
+      sx,
+      sz,
+      targetBeach,
+      firstCargo?.kind ?? 'infantry',
+      firstCargo?.weapon
+    );
+    const spawned = this.landingCraft[this.landingCraft.length - 1];
+    if (spawned) spawned.cargoList = entry.cargo;
+
+    onLog({
+      time: battleTime,
+      fleet: ship.fleet,
+      severity: 'info',
+      text: `🚤 ${ship.spec.nameCn} 已投放 ${entry.label}（剩余 ${ship.craftList.length} 艘）`,
+    });
+    return true;
   }
 
   /**
@@ -1190,10 +1336,17 @@ export class AmphibiousManager {
     });
 
     const lcSpacing = 55;
-    matchedLC.forEach((lc, i) => {
-      const off = (i - (matchedLC.length - 1) * 0.5) * lcSpacing;
-      lc.rtsMoveTarget = new THREE.Vector3(targetPos.x + off, 0, targetPos.z);
-    });
+    for (const lc of this.landingCraft) {
+      if (lc.alive && idSet.has(`lc-${lc.id}`) && (allowedFleet === 'both' || lc.fleet === allowedFleet)) {
+        const off = (lcSpacing) * 0;
+        lc.rtsMoveTarget = new THREE.Vector3(targetPos.x + off, 0, targetPos.z);
+      }
+    }
+    for (const as of this.amphibShips) {
+      if (as.alive && idSet.has(`as-${as.id}`) && (allowedFleet === 'both' || as.fleet === allowedFleet)) {
+        as.rtsMoveTarget = new THREE.Vector3(targetPos.x, 0.5, targetPos.z);
+      }
+    }
 
     return matchedGround.length + matchedLC.length;
   }
@@ -1213,6 +1366,12 @@ export class AmphibiousManager {
         count++;
       }
     }
+    for (const as of this.amphibShips) {
+      if (as.alive && idSet.has(`as-${as.id}`) && (allowedFleet === 'both' || as.fleet === allowedFleet)) {
+        as.rtsMoveTarget = null;
+        count++;
+      }
+    }
     return count;
   }
 
@@ -1224,7 +1383,31 @@ export class AmphibiousManager {
     if (!this.mapConfig || (!this.mapConfig.isAmphibious && this.mapConfig.islands.length === 0)) return false;
     const terrainY = this.terrain.getTerrainHeight(proj.position.x, proj.position.z);
 
-    // 1. Direct hit on floating Landing Craft (Modular Hull Buoyancy / Engine / Ramp!)
+    // 1. Direct hit on floating Amphibious Carrier Ships (APA / LSD / LST)
+    for (const as of this.amphibShips) {
+      if (!as.alive || as.fleet === proj.ownerFleet) continue;
+      const hitRad = Math.max(28, as.spec.length * 0.42);
+      if (Math.hypot(proj.position.x - as.position.x, proj.position.z - as.position.z) <= hitRad && proj.position.y <= 34) {
+        const dmg = Math.max(22, proj.spec.damage * (proj.spec.caliberMm >= 200 ? 110 : 58));
+        as.hp -= dmg;
+        this.effects.spawnHitExplosion(proj.position.clone(), as.hp <= 0 ? 'citadel' : 'penetration', proj.spec.caliberMm);
+        if (as.hp <= 0) {
+          as.hp = 0;
+          as.alive = false;
+          this.root.remove(as.mesh);
+          onLog({
+            time: battleTime,
+            fleet: as.fleet,
+            severity: 'sink',
+            text: `💥 ${as.spec.nameCn} 被击沉，舰上未投放的 ${as.craftList.length} 艘登陆艇随之损失！`,
+          });
+          as.craftList = [];
+        }
+        return true;
+      }
+    }
+
+    // 2. Direct hit on floating Landing Craft (Modular Hull Buoyancy / Engine / Ramp!)
     for (const lc of this.landingCraft) {
       if (!lc.alive || lc.fleet === proj.ownerFleet) continue;
       if (proj.position.distanceTo(lc.position) <= 19) {
@@ -1542,9 +1725,11 @@ export class AmphibiousManager {
     const attackerShips = (attackerFleet === 'teamA' ? teamA : teamB).filter((s) => s.statusState === 'combat');
     const summaryNow = this.getSummary();
 
-    // 1. Dispatch Amphibious Landing Craft Waves (ONLY on true amphibious invasion maps!)
+    // 1. Dispatch Amphibious Landing Craft Waves (ONLY when NO player-controlled amphibious ships / eco-deploy mode!)
     const currentAttackerGround = this.groundUnits.filter((g) => g.alive && g.fleet === attackerFleet).length;
     if (
+      !this.disableAutoWaves &&
+      this.amphibShips.length === 0 &&
       this.mapConfig.isAmphibious &&
       attackerShips.length > 0 &&
       !summaryNow.islandConquered &&
@@ -1699,24 +1884,61 @@ export class AmphibiousManager {
       if (dist < 26 || groundH >= 0.5) {
         const unloadX = THREE.MathUtils.lerp(lc.position.x, lc.targetBeach.inwardX, 0.38);
         const unloadZ = THREE.MathUtils.lerp(lc.position.z, lc.targetBeach.inwardZ, 0.38);
-        let unitLabel = '海军陆战队步兵班';
-        if (lc.cargo === 'tank') {
-          unitLabel = 'M4 谢尔曼登陆坦克';
-        } else if (lc.cargo === 'artillery') {
-          unitLabel = '105mm 登陆野战炮';
+        if (lc.cargoList && lc.cargoList.length > 0) {
+          lc.cargoList.forEach((it, idx) => {
+            const ox = (idx - (lc.cargoList!.length - 1) * 0.5) * 18;
+            this.spawnGroundUnit(it.kind, lc.fleet, unloadX + ox, unloadZ, it.label, it.weapon, it.modelId);
+          });
         } else {
-          unitLabel =
-            lc.infantryWeapon === 'flamethrower'
-              ? '陆战队 M2 喷火工兵班'
-              : lc.infantryWeapon === 'mortar'
-              ? '陆战队 60mm 迫击炮班'
-              : lc.infantryWeapon === 'grenade'
-              ? '陆战队手榴弹突击班'
-              : '陆战队重机枪火力班';
+          let unitLabel = '海军陆战队步兵班';
+          if (lc.cargo === 'tank') {
+            unitLabel = 'M4 谢尔曼登陆坦克';
+          } else if (lc.cargo === 'artillery') {
+            unitLabel = '105mm 登陆野战炮';
+          } else {
+            unitLabel =
+              lc.infantryWeapon === 'flamethrower'
+                ? '陆战队 M2 喷火工兵班'
+                : lc.infantryWeapon === 'mortar'
+                ? '陆战队 60mm 迫击炮班'
+                : lc.infantryWeapon === 'grenade'
+                ? '陆战队手榴弹突击班'
+                : '陆战队重机枪火力班';
+          }
+          this.spawnGroundUnit(lc.cargo, lc.fleet, unloadX, unloadZ, unitLabel, lc.infantryWeapon);
         }
-        this.spawnGroundUnit(lc.cargo, lc.fleet, unloadX, unloadZ, unitLabel, lc.infantryWeapon);
         this.root.remove(lc.mesh);
         this.landingCraft.splice(i, 1);
+      }
+    }
+
+    // 2b. Step Amphibious Carrier Ships (player/AI RTS movement!)
+    for (const as of this.amphibShips) {
+      if (!as.alive) continue;
+      if (as.rtsMoveTarget) {
+        const dx = as.rtsMoveTarget.x - as.position.x;
+        const dz = as.rtsMoveTarget.z - as.position.z;
+        const d = Math.hypot(dx, dz);
+        if (d < 45) {
+          as.rtsMoveTarget = null;
+        } else {
+          const yaw = Math.atan2(dx, dz);
+          const nx = as.position.x + Math.sin(yaw) * as.spec.speed * dt;
+          const nz = as.position.z + Math.cos(yaw) * as.spec.speed * dt;
+          if (this.terrain.getTerrainHeight(nx, nz) < 0.3) {
+            as.heading = yaw;
+            as.position.set(nx, 0.5, nz);
+            as.mesh.position.copy(as.position);
+            as.mesh.rotation.y = yaw;
+            as.wakeAccum += dt;
+            if (as.wakeAccum >= 0.35) {
+              as.wakeAccum = 0;
+              this.effects.spawnWake(as.position, 14);
+            }
+          } else {
+            as.rtsMoveTarget = null;
+          }
+        }
       }
     }
 
@@ -2407,6 +2629,21 @@ export class AmphibiousManager {
   public getSelectableUnits(): SelectableUnitInfo[] {
     const list: SelectableUnitInfo[] = [];
 
+    for (const as of this.amphibShips) {
+      if (!as.alive) continue;
+      list.push({
+        id: `as-${as.id}`,
+        kind: 'landing_craft',
+        label: `${as.spec.nameCn} (待投 ${as.craftList.length})`,
+        sublabel: `舰体 ${Math.round((as.hp / as.maxHp) * 100)}%`,
+        fleet: as.fleet,
+        position: as.position.clone(),
+        heading: as.heading,
+        followDist: Math.max(120, as.spec.length * 1.15),
+        followHeight: 52,
+      });
+    }
+
     for (const lc of this.landingCraft) {
       if (!lc.alive) continue;
       list.push({
@@ -2594,5 +2831,97 @@ export class AmphibiousManager {
       })),
       islandConquered,
     };
+  }
+
+  public getRemainingLandingPower(fleet: FleetSide): {
+    embarkedCraft: number;
+    activeCraft: number;
+    aliveGround: number;
+    total: number;
+  } {
+    let embarkedCraft = 0;
+    for (const as of this.amphibShips) {
+      if (as.alive && as.fleet === fleet) {
+        embarkedCraft += as.craftList.length;
+      }
+    }
+    const activeCraft = this.landingCraft.filter((l) => l.alive && l.fleet === fleet).length;
+    const aliveGround = this.groundUnits.filter((g) => g.alive && g.fleet === fleet).length;
+    return {
+      embarkedCraft,
+      activeCraft,
+      aliveGround,
+      total: embarkedCraft + activeCraft + aliveGround,
+    };
+  }
+
+  /**
+   * Evaluates landing-exhaustion victory/defeat rules for economy-deployed capture-point battles:
+   * 1. Single-side assault: if attacker runs out of all landing craft & ground troops without capturing all flags -> attacker loses!
+   * 2. Mutual assault: if one side runs out without all flags -> it loses; if both run out -> compare held flag counts!
+   */
+  public evaluateAssaultOutcome(
+    battleTime: number,
+    initialFlags: { teamA: number; teamB: number } | null
+  ): AssaultOutcome {
+    if (!this.disableAutoWaves || this.capturePoints.length === 0 || battleTime < 1.5) {
+      return { decided: false, winner: null, reason: '' };
+    }
+
+    const totalFlags = this.capturePoints.length;
+    const flagsA = this.capturePoints.filter((cp) => cp.owner === 'teamA').length;
+    const flagsB = this.capturePoints.filter((cp) => cp.owner === 'teamB').length;
+
+    const initA = initialFlags?.teamA ?? 0;
+    const initB = initialFlags?.teamB ?? 0;
+    const attackerA = initB > 0 || (initA === 0 && initB === 0);
+    const attackerB = initA > 0 || (initA === 0 && initB === 0);
+
+    // Check immediate total capture victory
+    if (attackerA && flagsA === totalFlags) {
+      return { decided: true, winner: 'teamA', reason: '红方已夺取全部旗子据点！' };
+    }
+    if (attackerB && flagsB === totalFlags) {
+      return { decided: true, winner: 'teamB', reason: '蓝方已夺取全部旗子据点！' };
+    }
+
+    const powerA = this.getRemainingLandingPower('teamA').total;
+    const powerB = this.getRemainingLandingPower('teamB').total;
+
+    // Case 1: Single-side assault (only A attacks OR only B attacks)
+    if (attackerA && !attackerB) {
+      if (powerA === 0 && flagsA < totalFlags) {
+        return { decided: true, winner: 'teamB', reason: '红方登陆艇与登陆兵力耗尽，未能夺下全部据点，蓝方守岛获胜！' };
+      }
+      return { decided: false, winner: null, reason: '' };
+    }
+    if (attackerB && !attackerA) {
+      if (powerB === 0 && flagsB < totalFlags) {
+        return { decided: true, winner: 'teamA', reason: '蓝方登陆艇与登陆兵力耗尽，未能夺下全部据点，红方守岛获胜！' };
+      }
+      return { decided: false, winner: null, reason: '' };
+    }
+
+    // Case 2: Both sides are attackers (mutual island conquest)
+    const aExhausted = powerA === 0 && flagsA < totalFlags;
+    const bExhausted = powerB === 0 && flagsB < totalFlags;
+
+    if (aExhausted && bExhausted) {
+      if (flagsA > flagsB) {
+        return { decided: true, winner: 'teamA', reason: `双方登陆艇耗尽，红方占领更多据点 (${flagsA} vs ${flagsB}) 获胜！` };
+      }
+      if (flagsB > flagsA) {
+        return { decided: true, winner: 'teamB', reason: `双方登陆艇耗尽，蓝方占领更多据点 (${flagsB} vs ${flagsA}) 获胜！` };
+      }
+      return { decided: true, winner: 'draw', reason: `双方登陆艇耗尽，据点数量持平 (${flagsA} vs ${flagsB})！` };
+    }
+    if (aExhausted) {
+      return { decided: true, winner: 'teamB', reason: '红方登陆艇耗尽且未夺下全部据点，蓝方获胜！' };
+    }
+    if (bExhausted) {
+      return { decided: true, winner: 'teamA', reason: '蓝方登陆艇耗尽且未夺下全部据点，红方获胜！' };
+    }
+
+    return { decided: false, winner: null, reason: '' };
   }
 }

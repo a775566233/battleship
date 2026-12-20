@@ -613,6 +613,7 @@ export class BattleHUD {
       ['beach', '🏖 登陆滩头'],
       ['spawn_red', '⚓ 红方出生点'],
       ['spawn_blue', '⚓ 蓝方出生点'],
+      ['preset_ship', '🚢 预设舰船'],
       ['erase', '🗑 删除元素'],
     ];
 
@@ -678,6 +679,21 @@ export class BattleHUD {
             : ''
         }
       `;
+    } else if (brush.tool === 'preset_ship') {
+      detailHtml = `
+        <div class="sb-field" style="flex-direction:column;align-items:stretch;gap:4px">
+          <span>选择舰船（点击海域放置）</span>
+          <div style="display:flex;flex-direction:column;gap:4px;max-height:190px;overflow-y:auto;padding-right:2px">
+            ${SHIP_CATALOG.map(
+              (s) =>
+                `<button class="dep-item ${brush.presetShipClassId === s.classId ? 'selected' : ''}" data-sb-ship="${s.classId}" style="padding:4px 8px;font-size:11.5px">
+                  <span><strong>${s.nameCn}</strong> <small>${s.categoryCn}</small></span>
+                  <small>${s.nation}</small>
+                </button>`
+            ).join('')}
+          </div>
+        </div>
+      `;
     } else if (brush.tool === 'garrison') {
       detailHtml = `
         <div class="sb-field"><span>陆军兵种</span>
@@ -716,7 +732,7 @@ export class BattleHUD {
       `;
     }
 
-    const showFleetPicker = ['island', 'battery', 'airfield', 'fortification', 'garrison'].includes(brush.tool);
+    const showFleetPicker = ['island', 'battery', 'airfield', 'fortification', 'garrison', 'preset_ship'].includes(brush.tool);
 
     this.sandboxPanelEl.innerHTML = `
       <div class="sb-title">🛠 沙盒地图编辑器</div>
@@ -738,8 +754,8 @@ export class BattleHUD {
           showFleetPicker
             ? `<div class="sb-field"><span>归属阵营</span>
                 <select id="sb-fleet">
-                  <option value="teamB" ${brush.fleet === 'teamB' ? 'selected' : ''}>蓝方 (守岛方)</option>
-                  <option value="teamA" ${brush.fleet === 'teamA' ? 'selected' : ''}>红方 (进攻方)</option>
+                  <option value="teamB" ${brush.fleet === 'teamB' ? 'selected' : ''}>蓝方</option>
+                  <option value="teamA" ${brush.fleet === 'teamA' ? 'selected' : ''}>红方</option>
                 </select>
               </div>`
             : ''
@@ -767,17 +783,11 @@ export class BattleHUD {
         </div>
       </div>
 
-      <div class="sb-templates">
-        <button class="ctrl-btn" id="sb-tpl-blank">🌊 空白海域</button>
-        <button class="ctrl-btn" id="sb-tpl-def">🏝 默认沙盒</button>
-        <button class="ctrl-btn" id="sb-tpl-iwo">🌋 硫磺岛底图</button>
-      </div>
-
       <div class="sb-actions">
-        <button class="primary-restart" style="padding:8px 12px;font-size:12.5px" id="sb-play-direct">⚔ 保存并立即开战</button>
-        <button class="ctrl-btn" id="sb-play-setup">⚓ 配置舰队后开战</button>
-        <button class="ctrl-btn" id="sb-preset-btn" title="为此自定义地图绑定默认战场预设">⚙ 地图预设：${mapPresetName || '默认'}</button>
-        <button class="ctrl-btn" id="sb-save-export-btn">💾 保存 / 生成导出码</button>
+        <button class="primary-restart" style="padding:8px 12px;font-size:12.5px" id="sb-play-direct">演示并保存</button>
+        <button class="ctrl-btn" id="sb-preset-ships-btn">设置预设舰船</button>
+        <button class="ctrl-btn" id="sb-preset-btn" title="为此自定义地图绑定默认战场预设">地图预设：${mapPresetName || '默认'}</button>
+        <button class="ctrl-btn" id="sb-save-export-btn">保存 / 导出</button>
         <button class="ctrl-btn" id="sb-exit-btn">返回</button>
       </div>
     `;
@@ -823,11 +833,20 @@ export class BattleHUD {
     bind('sb-eco-fa', (v) => (brush.ecoFactionA = v as 'allies' | 'axis' | 'both'));
     bind('sb-eco-fb', (v) => (brush.ecoFactionB = v as 'allies' | 'axis' | 'both'));
 
-    this.sandboxPanelEl.querySelector('#sb-tpl-blank')?.addEventListener('click', () => this.callbacks.onSandboxTemplate('blank'));
-    this.sandboxPanelEl.querySelector('#sb-tpl-def')?.addEventListener('click', () => this.callbacks.onSandboxTemplate('default'));
-    this.sandboxPanelEl.querySelector('#sb-tpl-iwo')?.addEventListener('click', () => this.callbacks.onSandboxTemplate('iwo_jima'));
+    this.sandboxPanelEl.querySelectorAll('[data-sb-ship]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        brush.presetShipClassId = (btn as HTMLElement).dataset.sbShip as ShipClassId;
+        this.callbacks.onSandboxBrushChanged();
+        this.showSandboxPanel(brush, statsSummary, undefined, mapPresetName);
+      });
+    });
+
+    this.sandboxPanelEl.querySelector('#sb-preset-ships-btn')?.addEventListener('click', () => {
+      brush.tool = 'preset_ship';
+      this.callbacks.onSandboxBrushChanged();
+      this.showSandboxPanel(brush, statsSummary, '选择舰船后点击海域放置', mapPresetName);
+    });
     this.sandboxPanelEl.querySelector('#sb-play-direct')?.addEventListener('click', () => this.callbacks.onSandboxPlay(false));
-    this.sandboxPanelEl.querySelector('#sb-play-setup')?.addEventListener('click', () => this.callbacks.onSandboxPlay(true));
     this.sandboxPanelEl.querySelector('#sb-preset-btn')?.addEventListener('click', () => this.callbacks.onSandboxEditPreset());
     this.sandboxPanelEl.querySelector('#sb-save-export-btn')?.addEventListener('click', () => this.callbacks.onSandboxSaveOrExport());
     this.sandboxPanelEl.querySelector('#sb-exit-btn')?.addEventListener('click', () => this.callbacks.onSandboxCancel());

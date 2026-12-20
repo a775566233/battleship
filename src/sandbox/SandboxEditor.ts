@@ -7,7 +7,9 @@ import {
   InfantryWeaponType,
   IslandSpec,
   MapConfig,
+  ShipClassId,
 } from '../types';
+import { SHIP_CATALOG } from '../config/ships';
 import { getMapConfig } from '../config/maps';
 import {
   AA_GUN_CATALOG,
@@ -29,6 +31,7 @@ export type SandboxTool =
   | 'beach'
   | 'spawn_red'
   | 'spawn_blue'
+  | 'preset_ship'
   | 'erase';
 
 export interface SandboxBrushOptions {
@@ -56,6 +59,7 @@ export interface SandboxBrushOptions {
   ecoFactionB: 'allies' | 'axis' | 'both';
   ecoAllowLand: boolean;
   ecoAllowAirfields: boolean;
+  presetShipClassId: ShipClassId;
 }
 
 const STORAGE_KEY = 'battleship_sandbox_map_v1';
@@ -156,6 +160,7 @@ export class SandboxEditor {
     ecoFactionB: 'axis',
     ecoAllowLand: true,
     ecoAllowAirfields: true,
+    presetShipClassId: 'enterprise',
   };
 
   public syncEconomyToMap(): void {
@@ -355,6 +360,33 @@ export class SandboxEditor {
         this.overlayGroup.add(marker);
       }
     }
+
+    // Render persistent preset ships placed on the map
+    if (this.map.presetShips && this.map.presetShips.length > 0) {
+      for (const ps of this.map.presetShips) {
+        const col = ps.fleet === 'teamA' ? 0xff6b4a : 0x38bdf8;
+        const meta = SHIP_CATALOG.find((m) => m.classId === ps.classId);
+        const len = meta?.category === 'BB' || meta?.category === 'CV' ? 210 : meta?.category === 'CA' || meta?.category === 'CL' ? 165 : 115;
+        const beam = len * 0.16;
+        const g = new THREE.Group();
+        g.position.set(ps.x, 4, ps.z);
+        g.rotation.y = ps.heading;
+        const hull = new THREE.Mesh(
+          new THREE.BoxGeometry(beam, 12, len),
+          new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.72 })
+        );
+        hull.position.y = 6;
+        g.add(hull);
+        const arrow = new THREE.Mesh(
+          new THREE.ConeGeometry(beam * 0.9, 44, 6),
+          new THREE.MeshBasicMaterial({ color: 0xfef08a })
+        );
+        arrow.rotation.x = Math.PI / 2;
+        arrow.position.set(0, 8, len * 0.5 + 24);
+        g.add(arrow);
+        this.overlayGroup.add(g);
+      }
+    }
   }
 
   private findOrCreateHostIsland(x: number, z: number): IslandSpec {
@@ -422,6 +454,25 @@ export class SandboxEditor {
       this.saveMap();
       this.rebuildSpawnMarkers();
       return `⚓ 已设置蓝方舰队出生点 (${x}, ${z})`;
+    }
+
+    if (b.tool === 'preset_ship') {
+      if (this.terrain.getTerrainHeight(x, z) >= 0.5) {
+        return '预设舰船需放置在海域';
+      }
+      if (!this.map.presetShips) this.map.presetShips = [];
+      const meta = SHIP_CATALOG.find((s) => s.classId === b.presetShipClassId);
+      const heading = b.fleet === 'teamA' ? Math.PI * 0.5 : -Math.PI * 0.5;
+      this.map.presetShips.push({
+        id: `ps-${this.nextItemId++}`,
+        fleet: b.fleet,
+        classId: b.presetShipClassId,
+        x,
+        z,
+        heading,
+      });
+      this.rebuildSpawnMarkers();
+      return `已放置${b.fleet === 'teamA' ? '红方' : '蓝方'}预设舰船：${meta?.nameCn ?? b.presetShipClassId}`;
     }
 
     if (b.tool === 'island') {
@@ -615,6 +666,14 @@ export class SandboxEditor {
 
   private eraseNearestAt(x: number, z: number): string | null {
     const threshold = 180;
+    if (this.map.presetShips && this.map.presetShips.length > 0) {
+      const pIdx = this.map.presetShips.findIndex((p) => Math.hypot(p.x - x, p.z - z) < threshold);
+      if (pIdx >= 0) {
+        const removed = this.map.presetShips.splice(pIdx, 1)[0];
+        const meta = SHIP_CATALOG.find((s) => s.classId === removed.classId);
+        return `预设舰船 ${meta?.nameCn ?? removed.classId}`;
+      }
+    }
     for (const isl of this.map.islands) {
       const cbIdx = isl.coastalBatteries.findIndex((c) => Math.hypot(c.x - x, c.z - z) < threshold);
       if (cbIdx >= 0) return isl.coastalBatteries.splice(cbIdx, 1)[0].label;

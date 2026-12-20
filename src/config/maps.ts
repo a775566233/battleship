@@ -22,8 +22,8 @@ export const MAP_CATALOG: MapConfig[] = [
     subtitle: '太平洋转折点！美军三航母(企业/约克城/大黄蜂)+中途岛东岛机场 vs 日军南云四航母(赤城/加贺/飞龙/苍龙)，4600m超视距海空决战！',
     isAmphibious: false,
     economy: {
-      budgetA: 6400,
-      budgetB: 6400,
+      budgetA: 7600,
+      budgetB: 7600,
       deployTimeSec: 120,
       allowedFactions: { teamA: 'allies', teamB: 'axis' },
       allowLandUnits: true,
@@ -109,8 +109,8 @@ export const MAP_CATALOG: MapConfig[] = [
     isAmphibious: true,
     amphibiousAttacker: 'teamA',
     economy: {
-      budgetA: 7200,
-      budgetB: 5800,
+      budgetA: 10500,
+      budgetB: 8200,
       deployTimeSec: 150,
       allowedFactions: { teamA: 'allies', teamB: 'axis' },
       allowLandUnits: true,
@@ -213,8 +213,8 @@ export const MAP_CATALOG: MapConfig[] = [
     subtitle: '三座大型热带火山岛散布海域，中央航空岛设3处战略据点，兼顾绕岛海战与多点夺岛陆战',
     isAmphibious: true,
     economy: {
-      budgetA: 5800,
-      budgetB: 5800,
+      budgetA: 8800,
+      budgetB: 8800,
       deployTimeSec: 120,
       allowedFactions: { teamA: 'allies', teamB: 'axis' },
       allowLandUnits: true,
@@ -329,8 +329,8 @@ export const MAP_CATALOG: MapConfig[] = [
     isAmphibious: true,
     amphibiousAttacker: 'teamA',
     economy: {
-      budgetA: 6000,
-      budgetB: 6000,
+      budgetA: 9200,
+      budgetB: 9200,
       deployTimeSec: 120,
       allowedFactions: { teamA: 'allies', teamB: 'axis' },
       allowLandUnits: true,
