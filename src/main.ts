@@ -923,26 +923,25 @@ class NavalBattleSimulation {
     }
 
     const mapCfg = this.currentMapId === 'sandbox' ? this.sandbox.map : getMapConfig(this.currentMapId);
-    // Load persistent preset ships bundled with a custom sandbox map (survives save & export!)
+    // Strictly honor presetShips placed in the Sandbox Map Editor (0 placed = 0 spawned, never fall back to demo roster!)
     if (
       mapCfg.id === 'sandbox' &&
+      this.currentGameMode === 'sandbox' &&
+      !showMainMenu &&
       !this.activeBattlePlans &&
-      !this.customDeployments &&
-      mapCfg.presetShips &&
-      mapCfg.presetShips.length > 0
+      !this.customDeployments
     ) {
-      const pA = mapCfg.presetShips.filter((p) => p.fleet === 'teamA');
-      const pB = mapCfg.presetShips.filter((p) => p.fleet === 'teamB');
-      if (pA.length > 0 || pB.length > 0) {
-        this.currentRoster = {
-          teamA: pA.length > 0 ? pA.map((p) => p.classId) : this.currentRoster.teamA,
-          teamB: pB.length > 0 ? pB.map((p) => p.classId) : this.currentRoster.teamB,
-        };
-        this.customDeployments = {
-          teamA: pA.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
-          teamB: pB.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
-        };
-      }
+      const pAll = mapCfg.presetShips ?? [];
+      const pA = pAll.filter((p) => p.fleet === 'teamA');
+      const pB = pAll.filter((p) => p.fleet === 'teamB');
+      this.currentRoster = {
+        teamA: pA.map((p) => p.classId),
+        teamB: pB.map((p) => p.classId),
+      };
+      this.customDeployments = {
+        teamA: pA.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
+        teamB: pB.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
+      };
     }
     const activePVPLimits =
       this.currentGameMode === 'pvp'
@@ -1642,10 +1641,10 @@ class NavalBattleSimulation {
     const amphibSum = this.amphibious.getSummary();
     const assaultOutcome = this.amphibious.evaluateAssaultOutcome(this.battleTime, this.battleInitialFlags);
     const teamAAllSunk = this.teamA.length > 0 && this.teamA.every((s) => s.isSinking());
-    const teamBAllShipsSunk = this.teamB.every((s) => s.isSinking());
+    const teamBAllShipsSunk = this.teamB.length > 0 && this.teamB.every((s) => s.isSinking());
     const teamBDefeated = amphibSum.enabled
-      ? teamBAllShipsSunk && amphibSum.islandConquered
-      : this.teamB.length > 0 && teamBAllShipsSunk;
+      ? this.teamB.length > 0 && teamBAllShipsSunk && amphibSum.islandConquered
+      : teamBAllShipsSunk;
 
     if (!this.finalSunkTriggered && (assaultOutcome.decided || teamAAllSunk || teamBDefeated)) {
       this.finalSunkTriggered = true;
