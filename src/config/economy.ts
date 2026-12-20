@@ -16,6 +16,8 @@ import {
   AAGunModelId,
   ARTILLERY_CATALOG,
   ArtilleryModelId,
+  COASTAL_BATTERY_CATALOG,
+  CoastalBatteryModelId,
   TANK_CATALOG,
   TankModelId,
 } from './landUnits';
@@ -75,7 +77,7 @@ export interface DeployedLandEntry {
   kind: DeployableLandKind;
   modelId?: string;
   weapon?: InfantryWeaponType;
-  caliberMm?: 150 | 203 | 305;
+  caliberMm?: number;
   label: string;
   x: number;
   z: number;
@@ -165,6 +167,16 @@ export function getAllowedAAGunsForSide(eco: BattleEconomyConfig, fleet: FleetSi
   return (Object.values(AA_GUN_CATALOG) as Array<(typeof AA_GUN_CATALOG)[AAGunModelId]>)
     .filter((a) => isNationAllowed(a.nation, pool))
     .map((a) => a.id);
+}
+
+export function getAllowedCoastalBatteriesForSide(
+  eco: BattleEconomyConfig,
+  fleet: FleetSide
+): CoastalBatteryModelId[] {
+  const pool = eco.allowedFactions[fleet];
+  return (Object.values(COASTAL_BATTERY_CATALOG) as Array<(typeof COASTAL_BATTERY_CATALOG)[CoastalBatteryModelId]>)
+    .filter((b) => isNationAllowed(b.nation, pool))
+    .map((b) => b.id);
 }
 
 export function getAllowedAircraftForSide(eco: BattleEconomyConfig, fleet: FleetSide): AircraftModelId[] {
@@ -277,6 +289,12 @@ export function getInfantryCost(weapon: InfantryWeaponType = 'mg'): number {
   return 85;
 }
 
+export const TRENCH_COST_PER_METER = 1.2;
+
+export function getTrenchLineCost(lengthMeters: number): number {
+  return Math.max(5, Math.round(Math.max(0, lengthMeters) * TRENCH_COST_PER_METER));
+}
+
 export function getFortCost(type: FortificationType, aaModelId?: string): number {
   if (type === 'trench') return 65;
   if (type === 'pillbox') return 110;
@@ -284,9 +302,14 @@ export function getFortCost(type: FortificationType, aaModelId?: string): number
   return getAAGunCost(aaModelId);
 }
 
-export function getCoastalBatteryCost(caliberMm: 150 | 203 | 305 = 203): number {
-  if (caliberMm >= 305) return 650;
-  if (caliberMm >= 203) return 480;
+export function getCoastalBatteryCost(caliberOrModelId: number | CoastalBatteryModelId = 203): number {
+  if (typeof caliberOrModelId === 'string' && caliberOrModelId in COASTAL_BATTERY_CATALOG) {
+    return COASTAL_BATTERY_CATALOG[caliberOrModelId as CoastalBatteryModelId].cost;
+  }
+  const cal = Number(caliberOrModelId) || 203;
+  if (cal >= 400) return 880;
+  if (cal >= 305) return 650;
+  if (cal >= 203) return 480;
   return 360;
 }
 
@@ -506,26 +529,43 @@ export function generateAIDeployment(
   const landUnits: DeployedLandEntry[] = [];
   let seq = 1;
 
+  const insideZone = (x: number, z: number, margin = 40): boolean => {
+    if (!zoneBox) return true;
+    return (
+      x >= zoneBox.minX + margin &&
+      x <= zoneBox.maxX - margin &&
+      z >= zoneBox.minZ + margin &&
+      z <= zoneBox.maxZ - margin
+    );
+  };
+
   const findSeaSpot = (prefX: number, prefZ: number): { x: number; z: number } => {
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const rx = prefX + (Math.random() - 0.5) * 900;
-      const rz = prefZ + (Math.random() - 0.5) * 1400;
-      const x = zoneBox ? Math.max(zoneBox.minX + 120, Math.min(zoneBox.maxX - 120, rx)) : rx;
-      const z = zoneBox ? Math.max(zoneBox.minZ + 120, Math.min(zoneBox.maxZ - 120, rz)) : rz;
+    const cx = zoneBox ? (zoneBox.minX + zoneBox.maxX) * 0.5 : prefX;
+    const cz = zoneBox ? (zoneBox.minZ + zoneBox.maxZ) * 0.5 : prefZ;
+    const spanX = zoneBox ? Math.max(200, zoneBox.maxX - zoneBox.minX - 240) : 900;
+    const spanZ = zoneBox ? Math.max(200, zoneBox.maxZ - zoneBox.minZ - 240) : 1400;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const rx = cx + (Math.random() - 0.5) * spanX;
+      const rz = cz + (Math.random() - 0.5) * spanZ;
+      const x = zoneBox ? Math.max(zoneBox.minX + 100, Math.min(zoneBox.maxX - 100, rx)) : rx;
+      const z = zoneBox ? Math.max(zoneBox.minZ + 100, Math.min(zoneBox.maxZ - 100, rz)) : rz;
       if (getTerrainHeight(x, z) < 0.2) {
-        const tooClose = ships.some((s) => Math.hypot(s.x - x, s.z - z) < 260);
+        const tooClose = ships.some((s) => Math.hypot(s.x - x, s.z - z) < 240);
         if (!tooClose) return { x: Math.round(x), z: Math.round(z) };
       }
     }
-    return { x: Math.round(prefX), z: Math.round(prefZ) };
+    const fx = zoneBox ? Math.max(zoneBox.minX + 100, Math.min(zoneBox.maxX - 100, cx)) : prefX;
+    const fz = zoneBox ? Math.max(zoneBox.minZ + 100, Math.min(zoneBox.maxZ - 100, cz)) : prefZ;
+    return { x: Math.round(fx), z: Math.round(fz) };
   };
 
   const findLandSpot = (island: MapConfig['islands'][number]): { x: number; z: number } | null => {
-    for (let attempt = 0; attempt < 40; attempt++) {
+    for (let attempt = 0; attempt < 60; attempt++) {
       const a = Math.random() * Math.PI * 2;
-      const r = 60 + Math.random() * Math.min(480, island.avoidRadius * 0.55);
+      const r = 40 + Math.random() * Math.min(520, island.avoidRadius * 0.6);
       const x = island.x + Math.cos(a) * r;
       const z = island.z + Math.sin(a) * r;
+      if (!insideZone(x, z, 30)) continue;
       if (getTerrainHeight(x, z) >= 2.0) {
         const tooClose = landUnits.some((u) => Math.hypot(u.x - x, u.z - z) < 75);
         if (!tooClose) return { x: Math.round(x), z: Math.round(z) };
@@ -576,16 +616,23 @@ export function generateAIDeployment(
       }
     }
 
-    // Coastal battery
-    const batCost = getCoastalBatteryCost(203);
+    // Coastal battery (faction-authentic historical model)
+    const allowedCBs = getAllowedCoastalBatteriesForSide(eco, fleet);
+    const chosenCbId: CoastalBatteryModelId =
+      allowedCBs.find((id) => COASTAL_BATTERY_CATALOG[id].cost <= Math.min(620, landBudgetCap - spentLand)) ??
+      allowedCBs[0] ??
+      'jp_type3_140';
+    const cbSpec = COASTAL_BATTERY_CATALOG[chosenCbId];
+    const batCost = cbSpec.cost;
     if (spentLand + batCost <= landBudgetCap) {
       const pt = findLandSpot(isl);
       if (pt) {
         landUnits.push({
           id: `ai-l-${seq++}`,
           kind: 'coastal_battery',
-          caliberMm: 203,
-          label: '203mm 岸防炮',
+          modelId: cbSpec.id,
+          caliberMm: cbSpec.caliberMm,
+          label: cbSpec.nameCn,
           x: pt.x,
           z: pt.z,
           heading: defaultHeading,

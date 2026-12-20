@@ -501,3 +501,354 @@ export function resolveAAGunModel(modelId: string | undefined, fleet: FleetSide)
   if (modelId && modelId in AA_GUN_CATALOG) return AA_GUN_CATALOG[modelId as AAGunModelId];
   return fleet === 'teamA' ? AA_GUN_CATALOG.bofors_40_twin : AA_GUN_CATALOG.type88_75_aa;
 }
+
+export type CoastalBatteryCategory = 'open_dp' | 'shielded' | 'casemate' | 'turret';
+
+export type CoastalBatteryModelId =
+  | 'jp_type10_120'
+  | 'us_m1_90'
+  | 'de_flak36_88'
+  | 'jp_type3_140'
+  | 'su_b13_130'
+  | 'us_m1918_155'
+  | 'de_m272_150'
+  | 'us_mk2_406'
+  | 'jp_iwo_152'
+  | 'su_mb2_180'
+  | 'de_adolf_406'
+  | 'uk_bl92_mkx';
+
+export interface CoastalBatteryModelSpec {
+  id: CoastalBatteryModelId;
+  category: CoastalBatteryCategory;
+  categoryLabel: string;
+  nameCn: string;
+  shortName: string;
+  nation: '美国' | '英国' | '苏联' | '日本' | '德国';
+  caliberMm: number;
+  barrels: number;
+  /** Game-scaled anti-ship engagement range in meters (scaled down from historical km for balanced naval duels) */
+  range: number;
+  reloadTime: number;
+  muzzleVelocity: number;
+  damage: number;
+  penetrationMm: number;
+  shellType: 'AP' | 'HE';
+  /** Armor/durability multiplier (higher = takes less damage per hit) */
+  armorScale: number;
+  /** Balanced economy shop cost ($) */
+  cost: number;
+  /** Optional dual-purpose AA stats for Category 1 open high-angle batteries */
+  aaRange?: number;
+  aaReload?: number;
+  aaThreat?: number;
+  /** Visual scale multiplier to match island/ship RTS world proportions */
+  modelScale: number;
+  /** Hardness tier for carrier task allocator */
+  hardness: 'soft' | 'medium' | 'hard';
+  /** Horizontal firing half-arc in degrees (180 = full 360°, casemates restricted to avoid wall clipping) */
+  yawHalfArcDeg: number;
+  /** Maximum elevation angle in degrees (clamped to embrasure roof clearance for casemates) */
+  maxPitchDeg: number;
+}
+
+export const COASTAL_BATTERY_CATALOG: Record<CoastalBatteryModelId, CoastalBatteryModelSpec> = {
+  // ===== 构型一：露天高平两用炮 =====
+  us_m1_90: {
+    id: 'us_m1_90',
+    category: 'open_dp',
+    categoryLabel: '露天高平',
+    nameCn: 'M1/M2 90mm 高平两用炮',
+    shortName: 'M1/M2 90mm',
+    nation: '美国',
+    caliberMm: 90,
+    barrels: 1,
+    range: 2350,
+    reloadTime: 3.8,
+    muzzleVelocity: 560,
+    damage: 0.20,
+    penetrationMm: 80,
+    shellType: 'HE',
+    armorScale: 0.65,
+    cost: 240,
+    aaRange: 1380,
+    aaReload: 1.55,
+    aaThreat: 0.92,
+    modelScale: 2.3,
+    hardness: 'soft',
+    yawHalfArcDeg: 180,
+    maxPitchDeg: 80,
+  },
+  de_flak36_88: {
+    id: 'de_flak36_88',
+    category: 'open_dp',
+    categoryLabel: '露天高平',
+    nameCn: '8.8cm FlaK 36 岸防炮',
+    shortName: '8.8cm FlaK 36',
+    nation: '德国',
+    caliberMm: 88,
+    barrels: 1,
+    range: 2400,
+    reloadTime: 4.2,
+    muzzleVelocity: 585,
+    damage: 0.24,
+    penetrationMm: 115,
+    shellType: 'AP',
+    armorScale: 0.80,
+    cost: 270,
+    aaRange: 1340,
+    aaReload: 1.7,
+    aaThreat: 0.9,
+    modelScale: 2.3,
+    hardness: 'soft',
+    yawHalfArcDeg: 180,
+    maxPitchDeg: 85,
+  },
+  jp_type10_120: {
+    id: 'jp_type10_120',
+    category: 'open_dp',
+    categoryLabel: '露天高平',
+    nameCn: '十年式 120mm 高角炮',
+    shortName: '十年式 120mm',
+    nation: '日本',
+    caliberMm: 120,
+    barrels: 1,
+    range: 2650,
+    reloadTime: 5.2,
+    muzzleVelocity: 560,
+    damage: 0.30,
+    penetrationMm: 105,
+    shellType: 'HE',
+    armorScale: 0.78,
+    cost: 310,
+    aaRange: 1250,
+    aaReload: 2.1,
+    aaThreat: 0.78,
+    modelScale: 2.3,
+    hardness: 'soft',
+    yawHalfArcDeg: 180,
+    maxPitchDeg: 75,
+  },
+
+  // ===== 构型二：带防盾中口径岸炮 =====
+  jp_type3_140: {
+    id: 'jp_type3_140',
+    category: 'shielded',
+    categoryLabel: '防盾岸炮',
+    nameCn: '三年式 140mm 舰炮',
+    shortName: '三年式 140mm',
+    nation: '日本',
+    caliberMm: 140,
+    barrels: 1,
+    range: 2950,
+    reloadTime: 6.8,
+    muzzleVelocity: 580,
+    damage: 0.38,
+    penetrationMm: 145,
+    shellType: 'HE',
+    armorScale: 0.95,
+    cost: 360,
+    modelScale: 2.2,
+    hardness: 'medium',
+    yawHalfArcDeg: 180,
+    maxPitchDeg: 35,
+  },
+  su_b13_130: {
+    id: 'su_b13_130',
+    category: 'shielded',
+    categoryLabel: '防盾岸炮',
+    nameCn: 'B-13 130mm 岸防炮',
+    shortName: 'B-13 130mm',
+    nation: '苏联',
+    caliberMm: 130,
+    barrels: 1,
+    range: 3200,
+    reloadTime: 6.2,
+    muzzleVelocity: 615,
+    damage: 0.36,
+    penetrationMm: 155,
+    shellType: 'HE',
+    armorScale: 0.95,
+    cost: 390,
+    modelScale: 2.2,
+    hardness: 'medium',
+    yawHalfArcDeg: 180,
+    maxPitchDeg: 45,
+  },
+  us_m1918_155: {
+    id: 'us_m1918_155',
+    category: 'shielded',
+    categoryLabel: '防盾岸炮',
+    nameCn: '155mm 巴拿马炮座',
+    shortName: '155mm 巴拿马炮座',
+    nation: '美国',
+    caliberMm: 155,
+    barrels: 1,
+    range: 3150,
+    reloadTime: 8.2,
+    muzzleVelocity: 585,
+    damage: 0.46,
+    penetrationMm: 175,
+    shellType: 'HE',
+    armorScale: 0.78,
+    cost: 370,
+    modelScale: 2.1,
+    hardness: 'medium',
+    yawHalfArcDeg: 180,
+    maxPitchDeg: 63,
+  },
+
+  // ===== 构型三：钢筋混凝土暗堡炮 =====
+  jp_iwo_152: {
+    id: 'jp_iwo_152',
+    category: 'casemate',
+    categoryLabel: '混凝土暗堡',
+    nameCn: '硫磺岛 152mm 岩洞暗堡',
+    shortName: '硫磺岛 152mm 岩洞',
+    nation: '日本',
+    caliberMm: 152,
+    barrels: 1,
+    range: 2900,
+    reloadTime: 7.6,
+    muzzleVelocity: 575,
+    damage: 0.44,
+    penetrationMm: 175,
+    shellType: 'AP',
+    armorScale: 1.55,
+    cost: 450,
+    modelScale: 2.1,
+    hardness: 'hard',
+    yawHalfArcDeg: 38,
+    maxPitchDeg: 28,
+  },
+  de_m272_150: {
+    id: 'de_m272_150',
+    category: 'casemate',
+    categoryLabel: '混凝土暗堡',
+    nameCn: '大西洋壁垒 150mm 暗堡',
+    shortName: '大西洋壁垒 150mm',
+    nation: '德国',
+    caliberMm: 150,
+    barrels: 1,
+    range: 3100,
+    reloadTime: 7.0,
+    muzzleVelocity: 595,
+    damage: 0.45,
+    penetrationMm: 185,
+    shellType: 'AP',
+    armorScale: 1.65,
+    cost: 490,
+    modelScale: 2.0,
+    hardness: 'hard',
+    yawHalfArcDeg: 50,
+    maxPitchDeg: 36,
+  },
+  us_mk2_406: {
+    id: 'us_mk2_406',
+    category: 'casemate',
+    categoryLabel: '混凝土暗堡',
+    nameCn: '16英寸 Mk 2 超级暗堡',
+    shortName: '16英寸超级暗堡',
+    nation: '美国',
+    caliberMm: 406,
+    barrels: 1,
+    range: 3800,
+    reloadTime: 15.5,
+    muzzleVelocity: 635,
+    damage: 1.25,
+    penetrationMm: 560,
+    shellType: 'AP',
+    armorScale: 2.15,
+    cost: 880,
+    modelScale: 1.72,
+    hardness: 'hard',
+    yawHalfArcDeg: 45,
+    maxPitchDeg: 36,
+  },
+
+  // ===== 构型四：全封闭重型旋转炮塔 =====
+  uk_bl92_mkx: {
+    id: 'uk_bl92_mkx',
+    category: 'turret',
+    categoryLabel: '重型炮塔',
+    nameCn: 'BL 9.2英寸 Mk X 炮塔',
+    shortName: 'BL 9.2英寸 Mk X',
+    nation: '英国',
+    caliberMm: 234,
+    barrels: 1,
+    range: 3400,
+    reloadTime: 10.2,
+    muzzleVelocity: 605,
+    damage: 0.68,
+    penetrationMm: 310,
+    shellType: 'AP',
+    armorScale: 1.45,
+    cost: 580,
+    modelScale: 2.0,
+    hardness: 'hard',
+    yawHalfArcDeg: 180,
+    maxPitchDeg: 35,
+  },
+  su_mb2_180: {
+    id: 'su_mb2_180',
+    category: 'turret',
+    categoryLabel: '重型炮塔',
+    nameCn: 'MB-2-180 双联 180mm 炮塔',
+    shortName: 'MB-2-180 双联炮塔',
+    nation: '苏联',
+    caliberMm: 180,
+    barrels: 2,
+    range: 3600,
+    reloadTime: 8.8,
+    muzzleVelocity: 625,
+    damage: 0.54,
+    penetrationMm: 255,
+    shellType: 'AP',
+    armorScale: 1.60,
+    cost: 680,
+    modelScale: 2.0,
+    hardness: 'hard',
+    yawHalfArcDeg: 180,
+    maxPitchDeg: 50,
+  },
+  de_adolf_406: {
+    id: 'de_adolf_406',
+    category: 'turret',
+    categoryLabel: '重型炮塔',
+    nameCn: '40.6cm 阿道夫炮塔',
+    shortName: '40.6cm 阿道夫炮',
+    nation: '德国',
+    caliberMm: 406,
+    barrels: 1,
+    range: 3850,
+    reloadTime: 14.8,
+    muzzleVelocity: 645,
+    damage: 1.28,
+    penetrationMm: 580,
+    shellType: 'AP',
+    armorScale: 2.00,
+    cost: 920,
+    modelScale: 1.72,
+    hardness: 'hard',
+    yawHalfArcDeg: 180,
+    maxPitchDeg: 52,
+  },
+};
+
+export function resolveCoastalBatteryModel(
+  modelId: string | undefined,
+  caliberMm: number | undefined,
+  fleet: FleetSide
+): CoastalBatteryModelSpec {
+  if (modelId && modelId in COASTAL_BATTERY_CATALOG) {
+    return COASTAL_BATTERY_CATALOG[modelId as CoastalBatteryModelId];
+  }
+  const cal = caliberMm ?? 203;
+  if (cal >= 300) {
+    return fleet === 'teamA' ? COASTAL_BATTERY_CATALOG.us_mk2_406 : COASTAL_BATTERY_CATALOG.de_adolf_406;
+  }
+  if (cal >= 180) {
+    return fleet === 'teamA' ? COASTAL_BATTERY_CATALOG.uk_bl92_mkx : COASTAL_BATTERY_CATALOG.su_mb2_180;
+  }
+  return fleet === 'teamA' ? COASTAL_BATTERY_CATALOG.us_m1918_155 : COASTAL_BATTERY_CATALOG.jp_type3_140;
+}

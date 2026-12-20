@@ -30,6 +30,7 @@ import {
   getAllowedAAGunsForSide,
   getAllowedAircraftForSide,
   getAllowedArtilleryForSide,
+  getAllowedCoastalBatteriesForSide,
   getAllowedShipsForSide,
   getAllowedTanksForSide,
   getArtilleryCost,
@@ -42,7 +43,13 @@ import {
   getSidePlanCost,
   getTankCost,
 } from '../config/economy';
-import { AA_GUN_CATALOG, ARTILLERY_CATALOG, TANK_CATALOG } from '../config/landUnits';
+import {
+  AA_GUN_CATALOG,
+  ARTILLERY_CATALOG,
+  COASTAL_BATTERY_CATALOG,
+  CoastalBatteryModelId,
+  TANK_CATALOG,
+} from '../config/landUnits';
 import { getAircraftModel } from '../config/aircraft';
 import {
   AMPHIBIOUS_SHIP_CATALOG,
@@ -2133,7 +2140,7 @@ export class OnlinePanels {
     onAddEmptyCraft: (shipId: string, craftId: LandingCraftClassId) => void;
     onAddCargoToCraft: (shipId: string, craftEntryId: string, item: LandingCraftCargoItem) => void;
     onRemoveCraft: (shipId: string, craftEntryId: string) => void;
-    onStartBuyLand: (kind: DeployableLandKind, opts?: { modelId?: string; weapon?: 'mg' | 'mortar' | 'grenade' | 'flamethrower'; caliberMm?: 150 | 203 | 305; label: string; cost: number }) => void;
+    onStartBuyLand: (kind: DeployableLandKind, opts?: { modelId?: string; weapon?: 'mg' | 'mortar' | 'grenade' | 'flamethrower'; caliberMm?: number; label: string; cost: number }) => void;
     onSelectUnit: (id: string) => void;
     onRefundUnit: (id: string) => void;
     onRotate: (deltaRad: number) => void;
@@ -2191,9 +2198,18 @@ export class OnlinePanels {
         items.push({ key: 'fort:trench', label: '防御战壕', tag: '工事', cost: getFortCost('trench'), kind: 'trench' });
         items.push({ key: 'fort:pillbox', label: '机枪碉堡', tag: '工事', cost: getFortCost('pillbox'), kind: 'pillbox' });
         items.push({ key: 'fort:at_bunker', label: '反坦克碉堡', tag: '工事', cost: getFortCost('at_bunker'), kind: 'at_bunker' });
-        items.push({ key: 'cb:150', label: '150mm 岸防炮', tag: '岸防', cost: getCoastalBatteryCost(150), kind: 'coastal_battery', caliberMm: 150 });
-        items.push({ key: 'cb:203', label: '203mm 岸防炮', tag: '岸防', cost: getCoastalBatteryCost(203), kind: 'coastal_battery', caliberMm: 203 });
-        items.push({ key: 'cb:305', label: '305mm 岸防炮', tag: '岸防', cost: getCoastalBatteryCost(305), kind: 'coastal_battery', caliberMm: 305 });
+        for (const cbId of getAllowedCoastalBatteriesForSide(opts.economy, opts.myFleet)) {
+          const cb = COASTAL_BATTERY_CATALOG[cbId];
+          items.push({
+            key: `cb:${cb.id}`,
+            label: cb.shortName,
+            tag: `${cb.categoryLabel} · ${cb.range}m`,
+            cost: cb.cost,
+            kind: 'coastal_battery',
+            modelId: cb.id,
+            caliberMm: cb.caliberMm,
+          });
+        }
         if (opts.economy.allowAirfields) {
           items.push({ key: 'af', label: '野战机场', tag: '机场', cost: AIRFIELD_BASE_COST, kind: 'airfield' });
         }
@@ -2479,8 +2495,23 @@ export class OnlinePanels {
           const names = { trench: '防御战壕', pillbox: '机枪碉堡', at_bunker: '反坦克碉堡' };
           opts.onStartBuyLand(f, { label: names[f], cost: getFortCost(f) });
         } else if (key.startsWith('cb:')) {
-          const cal = Number(key.slice(3)) as 150 | 203 | 305;
-          opts.onStartBuyLand('coastal_battery', { caliberMm: cal, label: `${cal}mm 岸防炮`, cost: getCoastalBatteryCost(cal) });
+          const cbKey = key.slice(3);
+          if (cbKey in COASTAL_BATTERY_CATALOG) {
+            const cb = COASTAL_BATTERY_CATALOG[cbKey as CoastalBatteryModelId];
+            opts.onStartBuyLand('coastal_battery', {
+              modelId: cb.id,
+              caliberMm: cb.caliberMm,
+              label: cb.nameCn,
+              cost: cb.cost,
+            });
+          } else {
+            const cal = Number(cbKey) || 203;
+            opts.onStartBuyLand('coastal_battery', {
+              caliberMm: cal,
+              label: `${cal}mm 岸防炮`,
+              cost: getCoastalBatteryCost(cal),
+            });
+          }
         } else if (key === 'af') {
           opts.onStartBuyLand('airfield', { label: '野战机场', cost: AIRFIELD_BASE_COST });
         }

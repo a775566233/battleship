@@ -16,6 +16,7 @@ import {
   PVPExtraUnitType,
   PVPLimits,
   SelectableUnitInfo,
+  TrenchLineSpec,
   TurretSpec,
 } from '../types';
 import { getAircraftModel } from '../config/aircraft';
@@ -23,11 +24,14 @@ import { DeployedLandEntry } from '../config/economy';
 import {
   AAGunModelSpec,
   ArtilleryModelSpec,
+  CoastalBatteryModelSpec,
   TankModelSpec,
   resolveAAGunModel,
   resolveArtilleryModel,
+  resolveCoastalBatteryModel,
   resolveTankModel,
 } from '../config/landUnits';
+import { buildHistoricalCoastalBatteryModel } from '../models/CoastalBatteryModelBuilder';
 import {
   buildAAGunFortModel,
   buildATBunkerModel,
@@ -40,6 +44,12 @@ import {
   buildTankModel,
   buildTrenchModel,
 } from '../models/LandUnitModelBuilder';
+import {
+  TrenchSegmentData,
+  buildRuinedTrenchSegmentMesh,
+  buildTrenchSegmentMesh,
+  sliceTrenchIntoSegments,
+} from '../models/TrenchMeshBuilder';
 import {
   AMPHIBIOUS_SHIP_CATALOG,
   AmphibiousShipClassId,
@@ -146,17 +156,25 @@ interface CoastalBatteryRuntime {
   label: string;
   fleet: FleetSide;
   position: THREE.Vector3;
+  baseHeading: number;
+  yawHalfArcRad: number;
+  maxPitchRad: number;
   caliberMm: number;
   range: number;
   reloadTime: number;
   reloadTimer: number;
+  aaReloadTimer: number;
+  modelSpec: CoastalBatteryModelSpec;
   damage: CoastalBatteryDamageState;
   destroyed: boolean;
   mesh: THREE.Group;
   turretGroup: THREE.Group;
   barrelGroup: THREE.Group;
+  muzzlePoints: THREE.Object3D[];
   concreteMat: THREE.MeshStandardMaterial;
   steelMat: THREE.MeshStandardMaterial;
+  baseConcreteHex: number;
+  baseSteelHex: number;
 }
 
 interface AirfieldRuntime {
@@ -200,6 +218,8 @@ interface FortificationRuntime {
   primaryMat: THREE.MeshStandardMaterial;
   baseColorHex: number;
   aaSpec?: AAGunModelSpec;
+  trenchLineId?: string;
+  trenchSegment?: TrenchSegmentData;
 }
 
 interface CapturePointRuntime {
@@ -345,8 +365,8 @@ export class AmphibiousManager {
         cb.concreteMat.color.setHex(getModuleColorHex(cb.damage.casemate, cb.damage.onFire, cb.destroyed));
         cb.steelMat.color.setHex(getModuleColorHex(cb.damage.gunMount, cb.damage.onFire, cb.damage.gunMount <= 0.05));
       } else {
-        cb.concreteMat.color.setHex(cb.destroyed ? 0x2f3130 : 0x6f7370);
-        cb.steelMat.color.setHex(cb.destroyed ? 0x1e2022 : 0x3b4046);
+        cb.concreteMat.color.setHex(cb.destroyed ? 0x2f3130 : cb.baseConcreteHex);
+        cb.steelMat.color.setHex(cb.destroyed ? 0x1e2022 : cb.baseSteelHex);
       }
     }
     for (const fort of this.fortifications) {
@@ -435,7 +455,8 @@ export class AmphibiousManager {
     for (const isl of map.islands) {
       for (const cb of isl.coastalBatteries) {
         if (!canSpawn('coastal_battery')) continue;
-        this.spawnCoastalBattery(cb, cb.fleet ?? isl.owner);
+        const autoHeading = cb.heading ?? Math.atan2(cb.x - isl.x, cb.z - isl.z);
+        this.spawnCoastalBattery({ ...cb, heading: autoHeading }, cb.fleet ?? isl.owner);
       }
       const allAfs = [...(isl.airfield ? [isl.airfield] : []), ...(isl.airfields ?? [])];
       for (const af of allAfs) {
@@ -446,6 +467,9 @@ export class AmphibiousManager {
       for (const fort of isl.fortifications ?? []) {
         if (!canSpawn(fort.type as PVPExtraUnitType)) continue;
         this.spawnFortification(fort, fort.fleet ?? isl.owner);
+      }
+      for (const tl of isl.trenchLines ?? []) {
+        this.spawnTrenchLine(tl, tl.fleet ?? isl.owner);
       }
       for (const cp of isl.capturePoints ?? []) {
         const owner = cp.initialOwner ?? isl.owner;
@@ -538,27 +562,38 @@ export class AmphibiousManager {
     fleet: FleetSide
   ): void {
     const y = Math.max(2, this.terrain.getTerrainHeight(cb.x, cb.z));
-    const built = buildCoastalBatteryModel(cb.caliberMm, fleet);
+    const modelSpec = resolveCoastalBatteryModel(cb.modelId, cb.caliberMm, fleet);
+    const built = buildHistoricalCoastalBatteryModel(modelSpec, fleet);
+    const baseHeading = cb.heading ?? (fleet === 'teamA' ? Math.PI * 0.5 : -Math.PI * 0.5);
     const g = built.group;
     g.position.set(cb.x, y, cb.z);
+    g.rotation.y = baseHeading;
 
     this.root.add(g);
     this.batteries.push({
       id: cb.id,
       label: cb.label,
       fleet,
-      position: new THREE.Vector3(cb.x, y + 7.5, cb.z),
-      caliberMm: cb.caliberMm,
-      range: cb.range * Math.max(0.75, this.battleConfig.simulation.weaponRangeScale / 1.55),
-      reloadTime: cb.reloadTime,
+      position: new THREE.Vector3(cb.x, y + 6.0, cb.z),
+      baseHeading,
+      yawHalfArcRad: THREE.MathUtils.degToRad(modelSpec.yawHalfArcDeg),
+      maxPitchRad: THREE.MathUtils.degToRad(modelSpec.maxPitchDeg),
+      caliberMm: cb.modelId ? modelSpec.caliberMm : cb.caliberMm,
+      range: (cb.modelId ? modelSpec.range : cb.range) * Math.max(0.75, this.battleConfig.simulation.weaponRangeScale / 1.55),
+      reloadTime: cb.modelId ? modelSpec.reloadTime : cb.reloadTime,
       reloadTimer: 2 + Math.random() * 4,
+      aaReloadTimer: 1 + Math.random() * 2,
+      modelSpec,
       damage: createCoastalBatteryDamage(),
       destroyed: false,
       mesh: g,
       turretGroup: built.turretGroup,
       barrelGroup: built.barrelGroup,
+      muzzlePoints: built.muzzlePoints,
       concreteMat: built.concreteMat,
       steelMat: built.steelMat,
+      baseConcreteHex: built.baseConcreteHex,
+      baseSteelHex: built.baseSteelHex,
     });
   }
 
@@ -717,10 +752,19 @@ export class AmphibiousManager {
     if (ship.craftList.length === 0) return false;
 
     const entry = ship.craftList.shift()!;
-    // Find nearest enemy island beach or enemy capture point as landing target!
+    // Find nearest passable green beach on enemy island (falls back to legacy beaches / capture points)
     let targetBeach: { x: number; z: number; inwardX: number; inwardZ: number } | null = null;
     let bestD = Infinity;
     for (const isl of this.mapConfig?.islands ?? []) {
+      const greenBeach = this.terrain.findBestBeachLandingPoint(isl.id, ship.position.x, ship.position.z);
+      if (greenBeach) {
+        const d = Math.hypot(greenBeach.x - ship.position.x, greenBeach.z - ship.position.z);
+        if (d < bestD) {
+          bestD = d;
+          targetBeach = greenBeach;
+        }
+        continue;
+      }
       for (const b of isl.beaches ?? []) {
         const d = Math.hypot(b.x - ship.position.x, b.z - ship.position.z);
         if (d < bestD) {
@@ -776,16 +820,18 @@ export class AmphibiousManager {
       return;
     }
     if (entry.kind === 'coastal_battery') {
-      const cal = entry.caliberMm ?? 203;
+      const cbSpec = resolveCoastalBatteryModel(entry.modelId, entry.caliberMm, fleet);
       this.spawnCoastalBattery(
         {
           id: entry.id,
-          label: entry.label,
+          label: entry.label || cbSpec.nameCn,
+          modelId: cbSpec.id,
           x: entry.x,
           z: entry.z,
-          caliberMm: cal,
-          range: cal >= 305 ? 3550 : cal >= 203 ? 3300 : 2950,
-          reloadTime: cal >= 305 ? 12.8 : cal >= 203 ? 9.5 : 7.5,
+          heading: entry.heading,
+          caliberMm: cbSpec.caliberMm,
+          range: cbSpec.range,
+          reloadTime: cbSpec.reloadTime,
           fleet,
         },
         fleet
@@ -827,6 +873,56 @@ export class AmphibiousManager {
       },
       fleet
     );
+  }
+
+  /**
+   * Fast partial reload for sandbox editing (drag-drawing / circular erasing trenches)
+   * without rebuilding islands, airfields, batteries, or garrisons.
+   */
+  public reloadTrenchLines(map: MapConfig): void {
+    const remaining: FortificationRuntime[] = [];
+    for (const f of this.fortifications) {
+      if (f.trenchLineId) {
+        this.root.remove(f.mesh);
+      } else {
+        remaining.push(f);
+      }
+    }
+    this.fortifications = remaining;
+    for (const isl of map.islands) {
+      for (const tl of isl.trenchLines ?? []) {
+        this.spawnTrenchLine(tl, tl.fleet ?? isl.owner);
+      }
+    }
+  }
+
+  private spawnTrenchLine(line: TrenchLineSpec, fleet: FleetSide): void {
+    if (!line.points || line.points.length < 2) return;
+    const getH = (x: number, z: number) => this.terrain.getTerrainHeight(x, z);
+    const segments = sliceTrenchIntoSegments(line, getH, 12);
+    for (const seg of segments) {
+      const built = buildTrenchSegmentMesh(seg, fleet, getH);
+      this.root.add(built.group);
+      this.fortifications.push({
+        id: seg.id,
+        label: `${line.label} #${seg.index + 1}`,
+        type: 'trench',
+        fleet,
+        position: new THREE.Vector3(seg.centerX, seg.centerY + 2.2, seg.centerZ),
+        heading: seg.heading,
+        length: seg.length,
+        damage: createFortificationDamage(true),
+        destroyed: false,
+        range: 340,
+        reloadTime: 1.35,
+        reloadTimer: 1 + Math.random() * 2,
+        mesh: built.group,
+        primaryMat: built.primaryMat,
+        baseColorHex: 0xffffff,
+        trenchLineId: line.id,
+        trenchSegment: seg,
+      });
+    }
   }
 
   private spawnFortification(fort: FortificationSpec, fleet: FleetSide): void {
@@ -1235,12 +1331,12 @@ export class AmphibiousManager {
         id: `cb-${cb.id}`,
         label: cb.label,
         kind: 'battery',
-        hardness: 'hard',
+        hardness: cb.modelSpec.hardness,
         position: cb.position.clone(),
         remainingIntegrity: rem,
-        aaThreat: 0.25,
-        strategicValue: 1.5,
-        radius: 22,
+        aaThreat: cb.modelSpec.aaThreat ?? 0.15,
+        strategicValue: cb.modelSpec.caliberMm >= 300 ? 1.85 : cb.modelSpec.aaRange ? 1.4 : 1.5,
+        radius: cb.modelSpec.caliberMm >= 300 ? 28 : 22,
       });
     }
 
@@ -1335,11 +1431,14 @@ export class AmphibiousManager {
       g.rtsMoveTarget = new THREE.Vector3(tx, Math.max(0.5, th), tz);
     });
 
-    const lcSpacing = 55;
-    for (const lc of this.landingCraft) {
-      if (lc.alive && idSet.has(`lc-${lc.id}`) && (allowedFleet === 'both' || lc.fleet === allowedFleet)) {
-        const off = (lcSpacing) * 0;
-        lc.rtsMoveTarget = new THREE.Vector3(targetPos.x + off, 0, targetPos.z);
+    const lcCheck = this.terrain.validateBeachPlacement(targetPos.x, targetPos.z);
+    if (lcCheck.ok) {
+      const lcSpacing = 55;
+      for (const lc of this.landingCraft) {
+        if (lc.alive && idSet.has(`lc-${lc.id}`) && (allowedFleet === 'both' || lc.fleet === allowedFleet)) {
+          const off = lcSpacing * 0;
+          lc.rtsMoveTarget = new THREE.Vector3(targetPos.x + off, 0, targetPos.z);
+        }
       }
     }
     for (const as of this.amphibShips) {
@@ -1518,7 +1617,8 @@ export class AmphibiousManager {
     isFlamethrower: boolean
   ): void {
     const prevRf = cb.damage.rangefinder;
-    const res = applyCoastalBatteryModularHit(cb.damage, power, isFlamethrower);
+    const armorDivisor = Math.max(0.55, cb.modelSpec.armorScale || 1.0);
+    const res = applyCoastalBatteryModularHit(cb.damage, power / armorDivisor, isFlamethrower);
     if (res.detonated) {
       cb.destroyed = true;
       this.effects.spawnMagazineDetonation(cb.position, 140);
@@ -1588,6 +1688,15 @@ export class AmphibiousManager {
     const res = applyFortificationModularHit(fort.damage, power, isFlamethrower);
     if (res.destroyed) {
       fort.destroyed = true;
+      if (fort.trenchSegment) {
+        // Destroy only this logical segment, swapping its mesh to a scorched bomb crater & collapsed rubble
+        this.root.remove(fort.mesh);
+        const ruined = buildRuinedTrenchSegmentMesh(fort.trenchSegment, (x, z) =>
+          this.terrain.getTerrainHeight(x, z)
+        );
+        this.root.add(ruined);
+        fort.mesh = ruined;
+      }
       this.effects.spawnHitExplosion(fort.position, res.cookoff ? 'detonation' : 'citadel', res.cookoff ? 240 : 150);
       onLog({
         time: battleTime,
@@ -1692,7 +1801,8 @@ export class AmphibiousManager {
     if (gu.type !== 'infantry') return 1.0;
     for (const f of this.fortifications) {
       if (f.destroyed || f.type !== 'trench' || f.fleet !== gu.fleet) continue;
-      if (gu.position.distanceTo(f.position) <= Math.max(55, f.length * 0.95)) {
+      const coverDist = f.trenchSegment ? Math.max(22, f.length * 1.45) : Math.max(55, f.length * 0.95);
+      if (gu.position.distanceTo(f.position) <= coverDist) {
         // Trench cover scales with trench parapet structural integrity!
         return THREE.MathUtils.lerp(0.85, 0.48, f.damage.structure);
       }
@@ -1866,10 +1976,33 @@ export class AmphibiousManager {
       const dz = lcGoal.z - lc.position.z;
       const dist = Math.hypot(dx, dz);
       const heading = Math.atan2(dx, dz);
-      const effSpeed = lc.speed * (0.25 + 0.75 * lc.damage.engine);
+      const curZone = this.terrain.getCoastalZone(lc.position.x, lc.position.z);
+      const reefSlow =
+        curZone.kind === 'reef'
+          ? lc.cargo === 'tank'
+            ? 0.72
+            : 0.45
+          : 1.0;
+      const effSpeed = lc.speed * (0.25 + 0.75 * lc.damage.engine) * reefSlow;
 
-      lc.position.x += Math.sin(heading) * effSpeed * dt;
-      lc.position.z += Math.cos(heading) * effSpeed * dt;
+      const nextX = lc.position.x + Math.sin(heading) * effSpeed * dt;
+      const nextZ = lc.position.z + Math.cos(heading) * effSpeed * dt;
+      const nextZone = this.terrain.getCoastalZone(nextX, nextZ);
+
+      // Block beaching on steep red cliffs: divert automatically to nearest passable green beach
+      if (nextZone.kind === 'cliff') {
+        const altBeach = nextZone.islandId
+          ? this.terrain.findBestBeachLandingPoint(nextZone.islandId, lc.position.x, lc.position.z)
+          : null;
+        if (altBeach) {
+          lc.targetBeach = altBeach;
+          lc.rtsMoveTarget = null;
+        }
+        continue;
+      }
+
+      lc.position.x = nextX;
+      lc.position.z = nextZ;
       lc.position.y = 0.4 - (1 - lc.damage.buoyancy) * 1.1;
       lc.mesh.position.copy(lc.position);
       lc.mesh.rotation.y = heading;
@@ -2005,10 +2138,41 @@ export class AmphibiousManager {
       (cp.ringLine.material as THREE.LineBasicMaterial).color.setHex(colHex);
     }
 
-    // 4. Coastal Defense Batteries Fire at Enemy Warships & Landing Craft
+    // 4. Coastal Defense Batteries Fire at Enemy Warships, Landing Craft & (if Dual-Purpose) Aircraft
     for (const cb of this.batteries) {
       if (cb.destroyed) continue;
       if (cb.reloadTimer > 0) cb.reloadTimer -= dt;
+      if (cb.aaReloadTimer > 0) cb.aaReloadTimer -= dt;
+
+      // Dual-purpose Cat 1 coastal batteries (90mm / 88mm / 120mm) also fire flak at hostile aircraft!
+      if (cb.modelSpec.aaRange && findEnemyAircraft) {
+        const plane = findEnemyAircraft(cb.fleet, cb.position, cb.modelSpec.aaRange);
+        if (plane) {
+          const planeYaw = Math.atan2(plane.position.x - cb.position.x, plane.position.z - cb.position.z);
+          cb.turretGroup.rotation.y = normalizeAngle(planeYaw - cb.baseHeading);
+          const horizD = Math.max(10, Math.hypot(plane.position.x - cb.position.x, plane.position.z - cb.position.z));
+          const elev = Math.atan2(Math.max(10, plane.position.y - cb.position.y), horizD);
+          cb.barrelGroup.rotation.x = -Math.min(cb.maxPitchRad, elev);
+          if (cb.aaReloadTimer <= 0) {
+            cb.aaReloadTimer = (cb.modelSpec.aaReload ?? 1.8) * (0.85 + Math.random() * 0.3);
+            aaFires.push({
+              fleet: cb.fleet,
+              label: cb.label,
+              origin: cb.position.clone().add(new THREE.Vector3(0, 4.0, 0)),
+              targetPos: plane.position,
+              targetVel: plane.velocity,
+            });
+          }
+          continue;
+        }
+      }
+
+      const isRestrictedArc = cb.yawHalfArcRad < Math.PI * 0.98;
+      const isWithinFiringArc = (pos: THREE.Vector3): boolean => {
+        if (!isRestrictedArc) return true;
+        const wYaw = Math.atan2(pos.x - cb.position.x, pos.z - cb.position.z);
+        return Math.abs(normalizeAngle(wYaw - cb.baseHeading)) <= cb.yawHalfArcRad;
+      };
 
       const enemyShips = (cb.fleet === 'teamA' ? teamB : teamA).filter((s) => !s.isSinking());
       let targetPos: THREE.Vector3 | null = null;
@@ -2017,7 +2181,7 @@ export class AmphibiousManager {
 
       for (const s of enemyShips) {
         const d = cb.position.distanceTo(s.position);
-        if (d < bestDist) {
+        if (d < bestDist && isWithinFiringArc(s.position)) {
           bestDist = d;
           targetPos = s.position.clone().add(new THREE.Vector3(0, s.config.freeboard * 0.5, 0));
           targetVel = s.velocity.clone();
@@ -2026,7 +2190,7 @@ export class AmphibiousManager {
       for (const lc of this.landingCraft) {
         if (!lc.alive || lc.fleet === cb.fleet) continue;
         const d = cb.position.distanceTo(lc.position);
-        if (d < bestDist * 0.72) {
+        if (d < bestDist * 0.72 && isWithinFiringArc(lc.position)) {
           bestDist = d;
           targetPos = lc.position.clone();
           targetVel.set(0, 0, 0);
@@ -2035,30 +2199,30 @@ export class AmphibiousManager {
 
       if (!targetPos) continue;
 
+      const ms = cb.modelSpec;
       const shellSpec: TurretSpec = {
         id: cb.id,
         label: cb.label,
         category: 'main',
         caliberMm: cb.caliberMm,
-        barrels: 2,
-        shellType: cb.caliberMm >= 200 ? 'AP' : 'HE',
+        barrels: ms.barrels,
+        shellType: ms.shellType,
         position: [0, 0, 0],
         restYaw: 0,
-        arcHalfWidth: Math.PI,
+        arcHalfWidth: cb.yawHalfArcRad,
         minRange: 100,
         maxRange: cb.range,
         reloadTime: cb.reloadTime,
-        muzzleVelocity: 580,
+        muzzleVelocity: ms.muzzleVelocity,
         dragCoeff: 0.00013,
-        damage: cb.caliberMm >= 300 ? 0.95 : cb.caliberMm >= 200 ? 0.62 : 0.36,
-        penetrationMm: cb.caliberMm >= 300 ? 460 : cb.caliberMm >= 200 ? 280 : 105,
-        fireChance: 0.18,
-        floodChance: 0.25,
-        // Fixed concrete foundations + surveyed elevation rangefinders -> high accuracy, degraded if rangefinder is destroyed!
+        damage: ms.damage,
+        penetrationMm: ms.penetrationMm,
+        fireChance: ms.shellType === 'HE' ? 0.24 : 0.14,
+        floodChance: cb.caliberMm >= 200 ? 0.30 : 0.18,
         dispersionRad: cb.damage.rangefinder <= 0.1 ? 0.028 : THREE.MathUtils.lerp(0.020, 0.0085, cb.damage.rangefinder),
         traverseSpeed: 0.5,
         elevationSpeed: 0.5,
-        maxElevation: 0.62,
+        maxElevation: cb.maxPitchRad,
         barrelLength: 13,
         turretScale: 1,
       };
@@ -2066,17 +2230,28 @@ export class AmphibiousManager {
       const sol = solveBallisticSolution(cb.position, targetPos, targetVel, shellSpec);
       if (!sol.valid) continue;
 
-      cb.turretGroup.rotation.y = sol.worldYaw;
-      cb.barrelGroup.rotation.x = -sol.pitch;
+      const relYaw = normalizeAngle(sol.worldYaw - cb.baseHeading);
+      if (isRestrictedArc && Math.abs(relYaw) > cb.yawHalfArcRad) continue;
+      const clampedPitch = Math.max(-0.08, Math.min(cb.maxPitchRad, sol.pitch));
+
+      cb.turretGroup.rotation.y = THREE.MathUtils.clamp(relYaw, -cb.yawHalfArcRad, cb.yawHalfArcRad);
+      cb.barrelGroup.rotation.x = -clampedPitch;
 
       if (cb.reloadTimer <= 0) {
         cb.reloadTimer = cb.reloadTime * (0.9 + Math.random() * 0.2);
-        for (let b = 0; b < 2; b++) {
+        const barrelCount = Math.max(1, ms.barrels);
+        cb.mesh.updateMatrixWorld(true);
+        for (let b = 0; b < barrelCount; b++) {
           const yaw = sol.worldYaw + (Math.random() - 0.5) * shellSpec.dispersionRad;
           const pitch = Math.max(0.02, sol.pitch + (Math.random() - 0.5) * shellSpec.dispersionRad * 0.38);
           const hv = Math.cos(pitch) * shellSpec.muzzleVelocity;
           const vel = new THREE.Vector3(Math.sin(yaw) * hv, Math.sin(pitch) * shellSpec.muzzleVelocity, Math.cos(yaw) * hv);
-          const muzzle = cb.position.clone().addScaledVector(vel.clone().normalize(), 13);
+          const muzzle = new THREE.Vector3();
+          if (cb.muzzlePoints[b]) {
+            cb.muzzlePoints[b].getWorldPosition(muzzle);
+          } else {
+            muzzle.copy(cb.position).addScaledVector(vel.clone().normalize(), 13);
+          }
           this.effects.spawnMuzzleFlash(muzzle, vel.clone().normalize(), cb.caliberMm);
           shoreShells.push({ fleet: cb.fleet, label: cb.label, muzzlePos: muzzle, velocity: vel, spec: shellSpec });
         }
@@ -2449,10 +2624,16 @@ export class AmphibiousManager {
           : 55;
         if (navDist > stopDist) {
           const moveYaw = Math.atan2(navTarget.x - gu.position.x, navTarget.z - gu.position.z);
-          const nextX = gu.position.x + Math.sin(moveYaw) * effGroundSpeed * dt;
-          const nextZ = gu.position.z + Math.cos(moveYaw) * effGroundSpeed * dt;
+          const curZone = this.terrain.getCoastalZone(gu.position.x, gu.position.z);
+          // Volcanic black sand beaches lightly slow heavy vehicles (tanks / artillery)
+          const terrainMult =
+            gu.type === 'infantry' ? 1.0 : Math.max(0.65, curZone.speedMultiplier || 1.0);
+          const nextX = gu.position.x + Math.sin(moveYaw) * effGroundSpeed * terrainMult * dt;
+          const nextZ = gu.position.z + Math.cos(moveYaw) * effGroundSpeed * terrainMult * dt;
           const nextH = this.terrain.getTerrainHeight(nextX, nextZ);
-          if (nextH >= 0.4) {
+          const nextSlope = this.terrain.getTerrainSlopeDeg(nextX, nextZ, 7);
+          const maxClimbDeg = gu.type === 'infantry' ? 48 : 34;
+          if (nextH >= 0.4 && nextSlope <= maxClimbDeg) {
             gu.heading = moveYaw;
             gu.position.set(nextX, nextH, nextZ);
             gu.mesh.position.copy(gu.position);

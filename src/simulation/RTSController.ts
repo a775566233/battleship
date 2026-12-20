@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { FleetSide, RTSOrder, SelectableUnitInfo, ShipClassId, ShipDeploymentPose } from '../types';
 import { Battleship } from './Battleship';
-import { DEPLOY_ZONES, isInsideDeploymentZone } from '../services/StorageManager';
+import { DEPLOY_ZONES, DeployZoneBox, isInsideDeploymentZone } from '../services/StorageManager';
 import { SHIP_CATALOG } from '../config/ships';
 
 /**
@@ -28,6 +28,10 @@ export class RTSController {
   public deploymentActive = false;
   public deployFleet: FleetSide = 'teamA';
   public restrictToFaction = true;
+  public activeDeployZones: Record<FleetSide, DeployZoneBox> = {
+    teamA: { ...DEPLOY_ZONES.teamA },
+    teamB: { ...DEPLOY_ZONES.teamB },
+  };
   public deployments: Record<FleetSide, ShipDeploymentPose[]> = { teamA: [], teamB: [] };
   public selectedDeploySlot: { fleet: FleetSide; idx: number } | null = null;
   private deployMarkers: THREE.Group[] = [];
@@ -353,11 +357,15 @@ export class RTSController {
     restrictToFaction: boolean,
     teamADeploys: ShipDeploymentPose[],
     teamBDeploys: ShipDeploymentPose[],
-    showOpponent = false
+    showOpponent = false,
+    zones?: Record<FleetSide, DeployZoneBox>
   ): void {
     this.deploymentActive = true;
     this.deployFleet = myFleet;
     this.restrictToFaction = restrictToFaction;
+    this.activeDeployZones = zones
+      ? { teamA: { ...zones.teamA }, teamB: { ...zones.teamB } }
+      : { teamA: { ...DEPLOY_ZONES.teamA }, teamB: { ...DEPLOY_ZONES.teamB } };
     this.deployments = {
       teamA: teamADeploys.map((d) => ({ ...d })),
       teamB: teamBDeploys.map((d) => ({ ...d })),
@@ -383,13 +391,10 @@ export class RTSController {
   ): { ok: boolean; error?: string } {
     if (!this.selectedDeploySlot) return { ok: false, error: '请先在左侧选择一艘要部署的战舰' };
     const { fleet, idx } = this.selectedDeploySlot;
-    if (this.restrictToFaction && !isInsideDeploymentZone(fleet, worldX, worldZ)) {
+    if (this.restrictToFaction && !isInsideDeploymentZone(fleet, worldX, worldZ, this.activeDeployZones)) {
       return {
         ok: false,
-        error:
-          fleet === 'teamA'
-            ? '禁止越界！红方战舰只能部署在西侧红方区域内，不能部署到中立带或蓝方出生点！'
-            : '禁止越界！蓝方战舰只能部署在东侧蓝方区域内，不能部署到中立带或红方出生点！',
+        error: '超出部署区域',
       };
     }
     const pose = this.deployments[fleet][idx];
@@ -458,8 +463,8 @@ export class RTSController {
       this.zoneGroup.add(border);
     };
 
-    addZoneBox(DEPLOY_ZONES.teamA, 0xff5a3d, this.deployFleet === 'teamA');
-    addZoneBox(DEPLOY_ZONES.teamB, 0x38bdf8, this.deployFleet === 'teamB');
+    addZoneBox(this.activeDeployZones.teamA, 0xff5a3d, this.deployFleet === 'teamA');
+    addZoneBox(this.activeDeployZones.teamB, 0x38bdf8, this.deployFleet === 'teamB');
   }
 
   public rebuildEconomyDeployMarkers(

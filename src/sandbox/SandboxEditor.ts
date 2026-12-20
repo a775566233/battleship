@@ -5,21 +5,52 @@ import {
   FortificationType,
   GroundUnitType,
   InfantryWeaponType,
+  IslandShapePreset,
   IslandSpec,
   MapConfig,
   ShipClassId,
+  TrenchLineSpec,
+  TrenchPoint,
 } from '../types';
 import { SHIP_CATALOG } from '../config/ships';
 import { getMapConfig } from '../config/maps';
+import { getTrenchLineCost } from '../config/economy';
+import {
+  DEFAULT_DEPLOY_SIZE,
+  DeployZoneBox,
+  computeMapDeployZones,
+  doDeployZonesOverlap,
+  makeDeployZoneFromCenter,
+} from '../services/StorageManager';
 import {
   AA_GUN_CATALOG,
   AAGunModelId,
   ARTILLERY_CATALOG,
   ArtilleryModelId,
+  COASTAL_BATTERY_CATALOG,
+  CoastalBatteryModelId,
   TANK_CATALOG,
   TankModelId,
 } from '../config/landUnits';
-import { IslandTerrainManager } from '../scene/IslandTerrain';
+import {
+  BIOME_DEFAULT_TERRAIN_GEN,
+  IslandTerrainManager,
+} from '../scene/IslandTerrain';
+import {
+  ContourResult,
+  ContourTrenchGenerator,
+  ContourTrenchLinesResult,
+} from './ContourTrenchGenerator';
+import {
+  buildTrenchLinePreviewMesh,
+  computePolylineLength,
+  distancePointToTrenchLine,
+  eraseTrenchLineByCircle,
+  filterPointsByMinDist,
+  mergeTrenchLineIntoList,
+  smoothPathChaikin,
+  snapPathEndpointsToExisting,
+} from '../models/TrenchMeshBuilder';
 
 export type SandboxTool =
   | 'island'
@@ -28,7 +59,6 @@ export type SandboxTool =
   | 'capture_point'
   | 'fortification'
   | 'garrison'
-  | 'beach'
   | 'spawn_red'
   | 'spawn_blue'
   | 'preset_ship'
@@ -38,15 +68,31 @@ export interface SandboxBrushOptions {
   tool: SandboxTool;
   fleet: FleetSide;
   biome: IslandSpec['biome'];
+  islandShape: IslandShapePreset;
+  islandSeed: number;
+  islandBeachHeadingDeg: number;
+  islandBeachCount: 1 | 2 | 3;
+  islandBeachWidthDeg: number;
+  islandCliffRatio: number;
+  islandReefCoverage: number;
   islandRadius: number;
   islandHeight: number;
-  batteryCaliberMm: 150 | 203 | 305;
+  batteryCaliberMm: number;
+  batteryModelId: CoastalBatteryModelId;
   airfieldFighters: number;
   airfieldDiveBombers: number;
   airfieldTorpBombers: number;
   captureRadius: number;
   captureOwner: FleetSide | 'neutral';
   fortType: FortificationType;
+  fortPlaceMode: 'freehand' | 'contour';
+  contourArcDegrees: number;
+  contourSpacingScale: number;
+  contourZigzag: boolean;
+  contourMaxSlopeDeg: number;
+  contourSeaMargin: number;
+  contourTrenchLength: number;
+  eraserRadius: number;
   aaModelId: AAGunModelId;
   groundType: GroundUnitType;
   tankModelId: TankModelId;
@@ -60,6 +106,10 @@ export interface SandboxBrushOptions {
   ecoAllowLand: boolean;
   ecoAllowAirfields: boolean;
   presetShipClassId: ShipClassId;
+  spawnDeployWidthA: number;
+  spawnDeployDepthA: number;
+  spawnDeployWidthB: number;
+  spawnDeployDepthB: number;
 }
 
 const STORAGE_KEY = 'battleship_sandbox_map_v1';
@@ -83,6 +133,15 @@ export function createDefaultSandboxMap(): MapConfig {
         z: 0,
         avoidRadius: 920,
         biome: 'tropical',
+        terrainGen: {
+          shape: 'bay_peninsula',
+          seed: 1944,
+          beachHeadingDeg: -90,
+          beachCount: 2,
+          beachWidthDeg: 32,
+          cliffRatio: 52,
+          reefCoverage: 45,
+        },
         owner: 'teamB',
         peaks: [
           { dx: 0, dz: 0, radiusX: 600, radiusZ: 540, height: 82 },
@@ -110,9 +169,25 @@ export function createDefaultSandboxMap(): MapConfig {
           },
         ],
         fortifications: [
-          { id: 'sb-f-1', label: '沙盒防御战壕 #1', type: 'trench', x: 460, z: -60, heading: 0.1, length: 70, fleet: 'teamB' },
           { id: 'sb-f-2', label: '沙盒机枪碉堡 #1', type: 'pillbox', x: 520, z: 40, heading: -1.5, fleet: 'teamB' },
           { id: 'sb-f-3', label: '沙盒防空高炮阵地 #1', type: 'aa_fort', x: 780, z: -80, heading: 0, fleet: 'teamB' },
+        ],
+        trenchLines: [
+          {
+            id: 'sb-tl-1',
+            label: '蓝方野战防御战壕',
+            fleet: 'teamB',
+            fortificationType: 'trench',
+            isClosed: false,
+            totalLength: 168,
+            points: [
+              { x: 428, z: -130 },
+              { x: 446, z: -85 },
+              { x: 458, z: -40 },
+              { x: 455, z: 8 },
+              { x: 442, z: 54 },
+            ],
+          },
         ],
         capturePoints: [
           { id: 'sb-cp-1', code: 'A', name: '据点 A', x: 540, z: -40, radius: 170, initialOwner: 'teamB' },
@@ -131,6 +206,20 @@ export class SandboxEditor {
   private scene: THREE.Scene;
   private terrain: IslandTerrainManager;
   private overlayGroup = new THREE.Group();
+  private contourPreviewGroup = new THREE.Group();
+  private freehandPreviewGroup = new THREE.Group();
+  private eraserRingGroup = new THREE.Group();
+  private contourGen = new ContourTrenchGenerator();
+  private lastContourHit: { x: number; z: number; h: number } | null = null;
+  private lastContourResult: ContourResult | null = null;
+  private lastContourTrenchLines: ContourTrenchLinesResult | null = null;
+  private lastContourKey = '';
+  private freehandRawPoints: TrenchPoint[] = [];
+  private freehandDraftWaypoints: TrenchPoint[] = [];
+  private isFreehandDragging = false;
+  private lastEraserPos: TrenchPoint | null = null;
+  private lastCursorWorldPos: THREE.Vector3 | null = null;
+  private selectedIslandId: string | null = null;
   private cursorRing: THREE.Mesh;
 
   public active = false;
@@ -139,15 +228,31 @@ export class SandboxEditor {
     tool: 'island',
     fleet: 'teamB',
     biome: 'volcanic_black',
+    islandShape: 'porkchop',
+    islandSeed: 1945,
+    islandBeachHeadingDeg: -90,
+    islandBeachCount: 2,
+    islandBeachWidthDeg: 30,
+    islandCliffRatio: 76,
+    islandReefCoverage: 16,
     islandRadius: 640,
-    islandHeight: 115,
-    batteryCaliberMm: 203,
+    islandHeight: 125,
+    batteryCaliberMm: 150,
+    batteryModelId: 'de_m272_150',
     airfieldFighters: 10,
     airfieldDiveBombers: 12,
     airfieldTorpBombers: 6,
     captureRadius: 175,
     captureOwner: 'teamB',
-    fortType: 'pillbox',
+    fortType: 'trench',
+    fortPlaceMode: 'freehand',
+    contourArcDegrees: 360,
+    contourSpacingScale: 0.95,
+    contourZigzag: false,
+    contourMaxSlopeDeg: 35,
+    contourSeaMargin: 3,
+    contourTrenchLength: 64,
+    eraserRadius: 18,
     aaModelId: 'flak36_88',
     groundType: 'tank',
     tankModelId: 'tiger_i',
@@ -161,7 +266,43 @@ export class SandboxEditor {
     ecoAllowLand: true,
     ecoAllowAirfields: true,
     presetShipClassId: 'enterprise',
+    spawnDeployWidthA: DEFAULT_DEPLOY_SIZE.width,
+    spawnDeployDepthA: DEFAULT_DEPLOY_SIZE.depth,
+    spawnDeployWidthB: DEFAULT_DEPLOY_SIZE.width,
+    spawnDeployDepthB: DEFAULT_DEPLOY_SIZE.depth,
   };
+
+  public getDeployZones(): Record<FleetSide, DeployZoneBox> {
+    return computeMapDeployZones(this.map);
+  }
+
+  public syncSpawnSizesFromMap(): void {
+    const z = this.getDeployZones();
+    this.brush.spawnDeployWidthA = Math.round(z.teamA.maxX - z.teamA.minX);
+    this.brush.spawnDeployDepthA = Math.round(z.teamA.maxZ - z.teamA.minZ);
+    this.brush.spawnDeployWidthB = Math.round(z.teamB.maxX - z.teamB.minX);
+    this.brush.spawnDeployDepthB = Math.round(z.teamB.maxZ - z.teamB.minZ);
+  }
+
+  public updateSpawnDeploySize(fleet: FleetSide, width: number, depth: number): { ok: boolean; msg: string } {
+    const w = Math.max(600, Math.min(6000, Math.round(width)));
+    const d = Math.max(600, Math.min(7000, Math.round(depth)));
+    if (!this.map.fleetSpawns) this.map.fleetSpawns = {};
+    const cur =
+      this.map.fleetSpawns[fleet] ??
+      (fleet === 'teamA' ? { x: -1800, z: 0, heading: 0 } : { x: 1800, z: 0, heading: Math.PI });
+    const otherFleet: FleetSide = fleet === 'teamA' ? 'teamB' : 'teamA';
+    const otherZone = this.getDeployZones()[otherFleet];
+    const candZone = makeDeployZoneFromCenter(cur.x, cur.z, w, d);
+    if (doDeployZonesOverlap(candZone, otherZone)) {
+      this.syncSpawnSizesFromMap();
+      return { ok: false, msg: '部署区域不可重叠' };
+    }
+    this.map.fleetSpawns[fleet] = { ...cur, deployWidth: w, deployDepth: d };
+    this.syncSpawnSizesFromMap();
+    this.rebuildSpawnMarkers();
+    return { ok: true, msg: `已更新${fleet === 'teamA' ? '红方' : '蓝方'}部署范围：${w} × ${d} m` };
+  }
 
   public syncEconomyToMap(): void {
     this.map.economy = {
@@ -194,6 +335,12 @@ export class SandboxEditor {
     this.cursorRing.visible = false;
     this.overlayGroup.add(this.cursorRing);
     this.scene.add(this.overlayGroup);
+    this.contourPreviewGroup.visible = false;
+    this.scene.add(this.contourPreviewGroup);
+    this.freehandPreviewGroup.visible = false;
+    this.scene.add(this.freehandPreviewGroup);
+    this.eraserRingGroup.visible = false;
+    this.scene.add(this.eraserRingGroup);
   }
 
   public loadSavedMap(): MapConfig {
@@ -283,14 +430,613 @@ export class SandboxEditor {
     this.active = on;
     this.overlayGroup.visible = on;
     this.cursorRing.visible = on;
-    if (on) this.rebuildSpawnMarkers();
+    this.contourPreviewGroup.visible = on && this.isContourModeActive();
+    this.eraserRingGroup.visible = on && this.isEraserModeActive();
+    this.terrain.setCoastlineOverlayVisible(on && this.brush.tool === 'island');
+    if (on) {
+      if (!this.selectedIslandId && this.map.islands.length > 0) {
+        this.selectIsland(this.map.islands[this.map.islands.length - 1]);
+      }
+      this.rebuildSpawnMarkers();
+    } else {
+      this.clearContourPreview();
+      this.clearFreehandPreview();
+      this.eraserRingGroup.visible = false;
+    }
+  }
+
+  public syncCoastlineOverlay(): void {
+    this.terrain.setCoastlineOverlayVisible(this.active && this.brush.tool === 'island');
+  }
+
+  public selectIsland(isl: IslandSpec): void {
+    this.selectedIslandId = isl.id;
+    this.brush.biome = isl.biome;
+    const pk0 = isl.peaks[0];
+    if (pk0) {
+      this.brush.islandRadius = Math.round(Math.max(300, Math.min(1500, pk0.radiusX / 0.85)));
+      this.brush.islandHeight = Math.round(Math.max(30, Math.min(260, pk0.height)));
+    }
+    if (isl.terrainGen) {
+      this.brush.islandShape = isl.terrainGen.shape;
+      this.brush.islandSeed = isl.terrainGen.seed;
+      this.brush.islandBeachHeadingDeg = isl.terrainGen.beachHeadingDeg;
+      this.brush.islandBeachCount = isl.terrainGen.beachCount;
+      this.brush.islandBeachWidthDeg = isl.terrainGen.beachWidthDeg;
+      this.brush.islandCliffRatio = isl.terrainGen.cliffRatio;
+      this.brush.islandReefCoverage = isl.terrainGen.reefCoverage;
+    }
+  }
+
+  public applyBiomeDefaultsToBrush(biome: IslandSpec['biome']): void {
+    const def = BIOME_DEFAULT_TERRAIN_GEN[biome];
+    this.brush.biome = biome;
+    this.brush.islandShape = def.shape;
+    this.brush.islandBeachCount = def.beachCount;
+    this.brush.islandBeachWidthDeg = def.beachWidthDeg;
+    this.brush.islandCliffRatio = def.cliffRatio;
+    this.brush.islandReefCoverage = def.reefCoverage;
+    this.brush.islandHeight = biome === 'tropical' ? 58 : biome === 'rocky' ? 135 : 125;
+  }
+
+  /**
+   * Immediately applies current island generator brush parameters to the currently selected island.
+   * Returns true if an island was modified (caller should refresh terrain, coastline overlay, trenches & units).
+   */
+  public applyIslandBrushToSelected(): boolean {
+    if (this.brush.tool !== 'island' || this.map.islands.length === 0) return false;
+    const target =
+      this.map.islands.find((i) => i.id === this.selectedIslandId) ??
+      this.map.islands[this.map.islands.length - 1];
+    if (!target) return false;
+    this.selectedIslandId = target.id;
+    const b = this.brush;
+    target.biome = b.biome;
+    target.avoidRadius = Math.round(b.islandRadius * 1.15);
+    if (!target.peaks || target.peaks.length === 0) {
+      target.peaks = [
+        {
+          dx: 0,
+          dz: 0,
+          radiusX: Math.round(b.islandRadius * 0.85),
+          radiusZ: Math.round(b.islandRadius * 0.76),
+          height: b.islandHeight,
+        },
+      ];
+    } else {
+      target.peaks[0].radiusX = Math.round(b.islandRadius * 0.85);
+      target.peaks[0].radiusZ = Math.round(b.islandRadius * 0.76);
+      target.peaks[0].height = b.islandHeight;
+    }
+    target.terrainGen = {
+      shape: b.islandShape,
+      seed: Math.round(b.islandSeed) || 1945,
+      beachHeadingDeg: Math.round(b.islandBeachHeadingDeg),
+      beachCount: b.islandBeachCount,
+      beachWidthDeg: Math.max(18, Math.min(48, Math.round(b.islandBeachWidthDeg))),
+      cliffRatio: Math.max(0, Math.min(100, Math.round(b.islandCliffRatio))),
+      reefCoverage: Math.max(0, Math.min(100, Math.round(b.islandReefCoverage))),
+    };
+    this.saveMap();
+    return true;
+  }
+
+  public isContourModeActive(): boolean {
+    return this.active && this.brush.tool === 'fortification' && this.brush.fortPlaceMode === 'contour';
+  }
+
+  public isFreehandTrenchMode(): boolean {
+    return (
+      this.active &&
+      this.brush.tool === 'fortification' &&
+      this.brush.fortType === 'trench' &&
+      this.brush.fortPlaceMode === 'freehand'
+    );
+  }
+
+  public isEraserModeActive(): boolean {
+    return this.active && this.brush.tool === 'erase';
+  }
+
+  public hasActiveFreehandDraft(): boolean {
+    return this.freehandDraftWaypoints.length > 0;
+  }
+
+  public invalidateContourPreview(): void {
+    this.lastContourKey = '';
+    if (!this.isContourModeActive()) {
+      this.clearContourPreview();
+    } else if (this.lastContourHit) {
+      this.refreshContourPreview(this.lastContourHit.x, this.lastContourHit.z, true);
+    }
+    if (!this.isFreehandTrenchMode()) {
+      this.clearFreehandPreview();
+    }
+    if (!this.isEraserModeActive()) {
+      this.eraserRingGroup.visible = false;
+    } else if (this.lastCursorWorldPos) {
+      this.updateEraserRing(this.lastCursorWorldPos.x, this.lastCursorWorldPos.z);
+    }
+  }
+
+  public adjustContourArc(deltaDeg: number): number {
+    this.brush.contourArcDegrees = Math.max(30, Math.min(360, Math.round(this.brush.contourArcDegrees + deltaDeg)));
+    this.invalidateContourPreview();
+    return this.brush.contourArcDegrees;
+  }
+
+  public adjustContourSpacing(delta: number): number {
+    this.brush.contourSpacingScale = Math.max(0.6, Math.min(2.0, Math.round((this.brush.contourSpacingScale + delta) * 20) / 20));
+    this.invalidateContourPreview();
+    return this.brush.contourSpacingScale;
+  }
+
+  public adjustEraserRadius(delta: number): number {
+    this.brush.eraserRadius = Math.max(5, Math.min(40, Math.round(this.brush.eraserRadius + delta)));
+    if (this.lastCursorWorldPos && this.isEraserModeActive()) {
+      this.updateEraserRing(this.lastCursorWorldPos.x, this.lastCursorWorldPos.z);
+    }
+    return this.brush.eraserRadius;
+  }
+
+  private clearContourPreview(): void {
+    while (this.contourPreviewGroup.children.length > 0) {
+      const child = this.contourPreviewGroup.children.pop()!;
+      this.contourPreviewGroup.remove(child);
+    }
+    this.contourPreviewGroup.visible = false;
+    this.lastContourResult = null;
+    this.lastContourTrenchLines = null;
+  }
+
+  public clearFreehandPreview(): void {
+    while (this.freehandPreviewGroup.children.length > 0) {
+      const child = this.freehandPreviewGroup.children.pop()!;
+      this.freehandPreviewGroup.remove(child);
+    }
+    this.freehandPreviewGroup.visible = false;
+    this.freehandRawPoints = [];
+    this.freehandDraftWaypoints = [];
+    this.isFreehandDragging = false;
+  }
+
+  private getAllExistingTrenchLines(): TrenchLineSpec[] {
+    return this.map.islands.flatMap((isl) => isl.trenchLines ?? []);
+  }
+
+  private renderFreehandPreview(points: TrenchPoint[]): { lengthMeters: number; cost: number } {
+    while (this.freehandPreviewGroup.children.length > 0) {
+      const child = this.freehandPreviewGroup.children.pop()!;
+      this.freehandPreviewGroup.remove(child);
+    }
+    if (points.length < 2) {
+      this.freehandPreviewGroup.visible = false;
+      return { lengthMeters: 0, cost: 0 };
+    }
+    const smoothed = smoothPathChaikin(filterPointsByMinDist(points, 2.5), false, 2);
+    const snapped = snapPathEndpointsToExisting(
+      smoothed,
+      false,
+      this.brush.fleet,
+      this.getAllExistingTrenchLines(),
+      26
+    );
+    const len = Math.round(computePolylineLength(snapped.points, false));
+    if (len < 2) {
+      this.freehandPreviewGroup.visible = false;
+      return { lengthMeters: 0, cost: 0 };
+    }
+    const mesh = buildTrenchLinePreviewMesh(snapped.points, false, this.brush.fleet, (x, z) =>
+      this.terrain.getTerrainHeight(x, z)
+    );
+    this.freehandPreviewGroup.add(mesh);
+    this.freehandPreviewGroup.visible = true;
+    return { lengthMeters: len, cost: getTrenchLineCost(len) };
+  }
+
+  public beginFreehandDrag(worldPos: THREE.Vector3): boolean {
+    if (!this.isFreehandTrenchMode()) return false;
+    if (this.terrain.getTerrainHeight(worldPos.x, worldPos.z) < 0.8) return false;
+    this.isFreehandDragging = true;
+    this.freehandRawPoints = [{ x: worldPos.x, z: worldPos.z }];
+    return true;
+  }
+
+  /**
+   * Appends drag point (throttled at >= 1.5m movement) and updates live procedural spline preview.
+   */
+  public extendFreehandDrag(worldPos: THREE.Vector3): { updated: boolean; lengthMeters: number; cost: number } {
+    if (!this.isFreehandDragging || this.freehandRawPoints.length === 0) {
+      return { updated: false, lengthMeters: 0, cost: 0 };
+    }
+    if (this.terrain.getTerrainHeight(worldPos.x, worldPos.z) < 0.8) {
+      return { updated: false, lengthMeters: 0, cost: 0 };
+    }
+    const last = this.freehandRawPoints[this.freehandRawPoints.length - 1];
+    if (Math.hypot(worldPos.x - last.x, worldPos.z - last.z) < 1.5) {
+      return { updated: false, lengthMeters: 0, cost: 0 };
+    }
+    this.freehandRawPoints.push({ x: worldPos.x, z: worldPos.z });
+    const stats = this.renderFreehandPreview(this.freehandRawPoints);
+    return { updated: true, ...stats };
+  }
+
+  public finishFreehandDrag(): { committed: boolean; msg: string } {
+    if (!this.isFreehandDragging) return { committed: false, msg: '' };
+    this.isFreehandDragging = false;
+    const raw = this.freehandRawPoints.slice();
+    this.freehandRawPoints = [];
+    if (raw.length < 2) {
+      return { committed: false, msg: '' };
+    }
+    const smoothed = smoothPathChaikin(filterPointsByMinDist(raw, 3.0), false, 2);
+    const totalLen = Math.round(computePolylineLength(smoothed, false));
+    if (totalLen < 4) {
+      this.clearFreehandPreview();
+      return { committed: false, msg: '' };
+    }
+    const msg = this.commitTrenchLinePath(smoothed, false);
+    this.clearFreehandPreview();
+    return { committed: true, msg };
+  }
+
+  public addFreehandControlPoint(worldPos: THREE.Vector3): string {
+    if (this.terrain.getTerrainHeight(worldPos.x, worldPos.z) < 0.8) {
+      return '战壕需绘制在陆地上';
+    }
+    this.freehandDraftWaypoints.push({ x: worldPos.x, z: worldPos.z });
+    const stats = this.renderFreehandPreview(this.freehandDraftWaypoints);
+    if (this.freehandDraftWaypoints.length === 1) {
+      return '已添加战壕起点，继续点击或右键完成';
+    }
+    return `战壕绘制中：${stats.lengthMeters}m（右键完成 · Esc 取消）`;
+  }
+
+  public finishFreehandDraft(): { committed: boolean; msg: string } {
+    if (this.freehandDraftWaypoints.length < 2) {
+      this.clearFreehandPreview();
+      return { committed: false, msg: '已取消战壕绘制' };
+    }
+    const smoothed = smoothPathChaikin(filterPointsByMinDist(this.freehandDraftWaypoints, 2.5), false, 2);
+    const totalLen = Math.round(computePolylineLength(smoothed, false));
+    if (totalLen < 4) {
+      this.clearFreehandPreview();
+      return { committed: false, msg: '战壕长度不足 4m，已取消' };
+    }
+    const msg = this.commitTrenchLinePath(smoothed, false);
+    this.clearFreehandPreview();
+    return { committed: true, msg };
+  }
+
+  private commitTrenchLinePath(points: TrenchPoint[], isClosed: boolean): string {
+    const mid = points[Math.floor(points.length / 2)];
+    const isl = this.findOrCreateHostIsland(mid.x, mid.z);
+    if (!isl.trenchLines) isl.trenchLines = [];
+    this.map.isAmphibious = true;
+
+    const totalLength = Math.round(computePolylineLength(points, isClosed));
+    const label = `${this.brush.fleet === 'teamA' ? '红方' : '蓝方'}野战防御战壕`;
+    const cleanPts = filterPointsByMinDist(points, 2.4).map((p) => ({
+      x: Math.round(p.x * 10) / 10,
+      z: Math.round(p.z * 10) / 10,
+    }));
+
+    const spec: TrenchLineSpec = {
+      id: `sb-tl-${this.nextItemId++}`,
+      label,
+      points: cleanPts,
+      totalLength,
+      fleet: this.brush.fleet,
+      fortificationType: 'trench',
+      isClosed,
+    };
+    const merged = mergeTrenchLineIntoList(isl.trenchLines, spec, 26);
+    this.saveMap();
+    const cost = getTrenchLineCost(totalLength);
+    if (merged.closedLoop) {
+      return `已拼接并闭合${label} +${totalLength}m（$${cost}）`;
+    }
+    return merged.mergedCount > 0
+      ? `已拼接${label} +${totalLength}m（$${cost}）`
+      : `已修建${label} ${totalLength}m（$${cost}）`;
+  }
+
+  private updateEraserRing(wx: number, wz: number): void {
+    while (this.eraserRingGroup.children.length > 0) {
+      const child = this.eraserRingGroup.children.pop()!;
+      this.eraserRingGroup.remove(child);
+    }
+    const r = this.brush.eraserRadius;
+    const segs = 36;
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i < segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const rx = wx + Math.cos(a) * r;
+      const rz = wz + Math.sin(a) * r;
+      const ry = Math.max(1.0, this.terrain.getTerrainHeight(rx, rz) + 2.0);
+      pts.push(new THREE.Vector3(rx, ry, rz));
+    }
+    const loop = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.95 })
+    );
+    this.eraserRingGroup.add(loop);
+
+    // Subtle translucent red disc fill
+    const discGeo = new THREE.CircleGeometry(r, 28);
+    discGeo.rotateX(-Math.PI / 2);
+    const disc = new THREE.Mesh(
+      discGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xef4444,
+        transparent: true,
+        opacity: 0.16,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    disc.position.set(wx, Math.max(1.0, this.terrain.getTerrainHeight(wx, wz) + 1.4), wz);
+    this.eraserRingGroup.add(disc);
+    this.eraserRingGroup.visible = true;
+  }
+
+  public resetEraserThrottle(): void {
+    this.lastEraserPos = null;
+  }
+
+  /**
+   * Drag circular eraser over TrenchLines (throttled at >= 1.5m movement).
+   * Splits cut lines into independent TrenchLineSpecs and removes stubs < 4m.
+   */
+  public eraseTrenchesAtCircle(
+    wx: number,
+    wz: number,
+    force = false
+  ): { changed: boolean; removedMeters: number } {
+    if (!force && this.lastEraserPos && Math.hypot(wx - this.lastEraserPos.x, wz - this.lastEraserPos.z) < 1.5) {
+      return { changed: false, removedMeters: 0 };
+    }
+    this.lastEraserPos = { x: wx, z: wz };
+
+    const r = this.brush.eraserRadius;
+    let anyChanged = false;
+    let beforeTotal = 0;
+    let afterTotal = 0;
+
+    for (const isl of this.map.islands) {
+      if (!isl.trenchLines || isl.trenchLines.length === 0) continue;
+      const nextList: TrenchLineSpec[] = [];
+      for (const line of isl.trenchLines) {
+        beforeTotal += line.totalLength;
+        const res = eraseTrenchLineByCircle(line, wx, wz, r, () => `sb-tl-${this.nextItemId++}`, 4.0);
+        if (res.changed) anyChanged = true;
+        for (const outLine of res.resultLines) {
+          afterTotal += outLine.totalLength;
+          nextList.push(outLine);
+        }
+      }
+      isl.trenchLines = nextList;
+    }
+
+    if (anyChanged) {
+      this.saveMap();
+    }
+    return { changed: anyChanged, removedMeters: Math.max(0, Math.round(beforeTotal - afterTotal)) };
+  }
+
+  /**
+   * Shift + Left-Click shortcut: removes the entire connected TrenchLine under cursor.
+   */
+  public eraseWholeTrenchLineAt(wx: number, wz: number): string | null {
+    const threshold = Math.max(24, this.brush.eraserRadius + 10);
+    let bestIsl: IslandSpec | null = null;
+    let bestIdx = -1;
+    let bestDist = threshold;
+
+    for (const isl of this.map.islands) {
+      if (!isl.trenchLines) continue;
+      for (let i = 0; i < isl.trenchLines.length; i++) {
+        const d = distancePointToTrenchLine(isl.trenchLines[i], wx, wz);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIsl = isl;
+          bestIdx = i;
+        }
+      }
+    }
+
+    if (bestIsl && bestIdx >= 0 && bestIsl.trenchLines) {
+      const removed = bestIsl.trenchLines.splice(bestIdx, 1)[0];
+      this.saveMap();
+      return `已整条删除 ${removed.label}（${removed.totalLength}m）`;
+    }
+    return null;
+  }
+
+  private getContourBrushSignature(): string {
+    const b = this.brush;
+    const tlCount = this.map.islands.reduce((s, i) => s + (i.trenchLines?.length ?? 0), 0);
+    return [
+      b.fortType,
+      b.fleet,
+      b.contourArcDegrees,
+      b.contourSpacingScale.toFixed(2),
+      b.contourZigzag ? 1 : 0,
+      b.contourMaxSlopeDeg,
+      b.contourSeaMargin,
+      b.contourTrenchLength,
+      this.map.islands.length,
+      tlCount,
+    ].join('|');
+  }
+
+  private refreshContourPreview(wx: number, wz: number, force = false): void {
+    if (!this.isContourModeActive()) {
+      this.clearContourPreview();
+      return;
+    }
+    const h0 = this.terrain.getTerrainHeight(wx, wz);
+    const sig = this.getContourBrushSignature();
+    if (
+      !force &&
+      this.lastContourHit &&
+      this.lastContourKey === sig &&
+      Math.hypot(wx - this.lastContourHit.x, wz - this.lastContourHit.z) < 10 &&
+      Math.abs(h0 - this.lastContourHit.h) < 1.8
+    ) {
+      return;
+    }
+
+    this.lastContourHit = { x: wx, z: wz, h: h0 };
+    this.lastContourKey = sig;
+
+    const b = this.brush;
+    const isTrench = b.fortType === 'trench';
+    const getH = (x: number, z: number) => this.terrain.getTerrainHeight(x, z);
+
+    while (this.contourPreviewGroup.children.length > 0) {
+      const child = this.contourPreviewGroup.children.pop()!;
+      this.contourPreviewGroup.remove(child);
+    }
+
+    if (isTrench) {
+      const res = this.contourGen.generateTrenchLines(wx, wz, getH, this.map.islands, {
+        trenchLength: b.contourTrenchLength,
+        spacingScale: b.contourSpacingScale,
+        arcDegrees: b.contourArcDegrees,
+        zigzagEnabled: b.contourZigzag,
+        zigzagOffset: 1.5,
+        maxSlopeDeg: b.contourMaxSlopeDeg,
+        seaLevelMargin: b.contourSeaMargin,
+        isTrench: true,
+      });
+      this.lastContourTrenchLines = res;
+      this.lastContourResult = null;
+
+      if (res.contourLine.length < 2) {
+        this.contourPreviewGroup.visible = false;
+        return;
+      }
+
+      // Dashed full contour reference curve
+      const linePts: THREE.Vector3[] = res.contourLine.map((p) => {
+        const y = Math.max(1.2, getH(p.x, p.z) + 2.4);
+        return new THREE.Vector3(p.x, y, p.z);
+      });
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+      const lineMat = new THREE.LineDashedMaterial({
+        color: b.fleet === 'teamA' ? 0xff8a70 : 0x38bdf8,
+        dashSize: 16,
+        gapSize: 10,
+        transparent: true,
+        opacity: 0.6,
+      });
+      const line = res.isClosed ? new THREE.LineLoop(lineGeo, lineMat) : new THREE.Line(lineGeo, lineMat);
+      line.computeLineDistances();
+      this.contourPreviewGroup.add(line);
+
+      // Render each valid continuous spline trench segment using the EXACT same TrenchMeshBuilder,
+      // snapping open ends directly onto adjacent existing same-faction trenches so there is no gap!
+      const existingAll = this.getAllExistingTrenchLines();
+      for (const path of res.lines) {
+        const snapped = snapPathEndpointsToExisting(path.points, path.isClosed, b.fleet, existingAll, 26);
+        const previewMesh = buildTrenchLinePreviewMesh(snapped.points, snapped.isClosed, b.fleet, getH);
+        this.contourPreviewGroup.add(previewMesh);
+      }
+
+      this.contourPreviewGroup.visible = true;
+      return;
+    }
+
+    // Discrete contour mode for point bunkers (pillbox / at_bunker / aa_fort)
+    const res = this.contourGen.generate(wx, wz, getH, this.map.islands, {
+      trenchLength: b.contourTrenchLength,
+      spacingScale: b.contourSpacingScale,
+      arcDegrees: b.contourArcDegrees,
+      zigzagEnabled: b.contourZigzag,
+      zigzagOffset: 1.2,
+      maxSlopeDeg: b.contourMaxSlopeDeg,
+      seaLevelMargin: b.contourSeaMargin,
+      isTrench: false,
+    });
+
+    this.lastContourResult = res;
+    this.lastContourTrenchLines = null;
+
+    if (res.contourLine.length < 2) {
+      this.contourPreviewGroup.visible = false;
+      return;
+    }
+
+    const linePts: THREE.Vector3[] = res.contourLine.map((p) => {
+      const y = Math.max(1.2, getH(p.x, p.z) + 2.6);
+      return new THREE.Vector3(p.x, y, p.z);
+    });
+    const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+    const lineMat = new THREE.LineDashedMaterial({
+      color: b.fleet === 'teamA' ? 0xff8a70 : 0x38bdf8,
+      dashSize: 18,
+      gapSize: 10,
+      transparent: true,
+      opacity: 0.9,
+    });
+    const line = res.isClosed ? new THREE.LineLoop(lineGeo, lineMat) : new THREE.Line(lineGeo, lineMat);
+    line.computeLineDistances();
+    this.contourPreviewGroup.add(line);
+
+    const previewColor = b.fleet === 'teamA' ? 0xff6b4a : 0x38bdf8;
+    const mat = new THREE.MeshBasicMaterial({
+      color: previewColor,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    });
+    const wireMat = new THREE.MeshBasicMaterial({
+      color: 0xfef08a,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.65,
+    });
+
+    const bunkerGeo = new THREE.CylinderGeometry(8.5, 9.5, 5.0, 8);
+    const arrowGeo = new THREE.ConeGeometry(2.6, 8.0, 5);
+    arrowGeo.rotateX(Math.PI / 2);
+
+    for (const pt of res.points) {
+      const g = new THREE.Group();
+      g.position.set(pt.x, Math.max(1.2, pt.y + 1.8), pt.z);
+      g.quaternion.copy(pt.quaternion);
+
+      g.add(new THREE.Mesh(bunkerGeo, mat));
+      g.add(new THREE.Mesh(bunkerGeo, wireMat));
+
+      const dirArrow = new THREE.Mesh(arrowGeo, wireMat);
+      dirArrow.position.set(0, 1.2, 11.5);
+      g.add(dirArrow);
+
+      this.contourPreviewGroup.add(g);
+    }
+
+    this.contourPreviewGroup.visible = true;
   }
 
   public updateCursor(worldPos: THREE.Vector3 | null): void {
+    this.lastCursorWorldPos = worldPos ? worldPos.clone() : null;
     if (!this.active || !worldPos) {
       this.cursorRing.visible = false;
+      this.eraserRingGroup.visible = false;
+      this.clearContourPreview();
       return;
     }
+
+    if (this.isEraserModeActive()) {
+      this.cursorRing.visible = false;
+      this.clearContourPreview();
+      this.updateEraserRing(worldPos.x, worldPos.z);
+      return;
+    }
+
+    this.eraserRingGroup.visible = false;
     const y = Math.max(1.2, this.terrain.getTerrainHeight(worldPos.x, worldPos.z) + 2.5);
     this.cursorRing.visible = true;
     this.cursorRing.position.set(worldPos.x, y, worldPos.z);
@@ -309,12 +1055,25 @@ export class SandboxEditor {
     } else if (this.brush.tool === 'spawn_blue') {
       scale = 3.2;
       color = 0x38bdf8;
-    } else if (this.brush.tool === 'erase') {
-      scale = 2.8;
-      color = 0xef4444;
+    } else if (this.isContourModeActive() || this.isFreehandTrenchMode()) {
+      scale = 0.85;
+      color = this.brush.fleet === 'teamA' ? 0xff6b4a : 0x38bdf8;
     }
     this.cursorRing.scale.setScalar(scale);
     (this.cursorRing.material as THREE.MeshBasicMaterial).color.setHex(color);
+
+    if (this.isContourModeActive()) {
+      this.refreshContourPreview(worldPos.x, worldPos.z);
+    } else if (this.contourPreviewGroup.visible) {
+      this.clearContourPreview();
+    }
+
+    // Live rubber-band preview when user is placing multi-click control points for a freehand trench
+    if (this.isFreehandTrenchMode() && !this.isFreehandDragging && this.freehandDraftWaypoints.length > 0) {
+      if (this.terrain.getTerrainHeight(worldPos.x, worldPos.z) >= 0.8) {
+        this.renderFreehandPreview([...this.freehandDraftWaypoints, { x: worldPos.x, z: worldPos.z }]);
+      }
+    }
   }
 
   public rebuildSpawnMarkers(): void {
@@ -348,18 +1107,41 @@ export class SandboxEditor {
       addSpawnBeacon(this.map.fleetSpawns.teamB.x, this.map.fleetSpawns.teamB.z, 0x38bdf8);
     }
 
-    // Also render yellow beach landing markers in editor mode
-    for (const isl of this.map.islands) {
-      for (const b of isl.beaches) {
-        const marker = new THREE.Mesh(
-          new THREE.ConeGeometry(18, 42, 6),
-          new THREE.MeshBasicMaterial({ color: 0xfacc15 })
-        );
-        marker.position.set(b.x, 24, b.z);
-        marker.rotation.x = Math.PI;
-        this.overlayGroup.add(marker);
-      }
-    }
+    // Always render both faction deployment zone boxes centered on spawn points
+    const zones = this.getDeployZones();
+    const addDeployZonePreview = (box: DeployZoneBox, colorHex: number) => {
+      const w = box.maxX - box.minX;
+      const d = box.maxZ - box.minZ;
+      const cx = (box.minX + box.maxX) * 0.5;
+      const cz = (box.minZ + box.maxZ) * 0.5;
+      const plane = new THREE.Mesh(
+        new THREE.PlaneGeometry(w, d),
+        new THREE.MeshBasicMaterial({
+          color: colorHex,
+          transparent: true,
+          opacity: 0.11,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        })
+      );
+      plane.rotation.x = -Math.PI / 2;
+      plane.position.set(cx, 1.3, cz);
+      this.overlayGroup.add(plane);
+
+      const pts = [
+        new THREE.Vector3(box.minX, 2.6, box.minZ),
+        new THREE.Vector3(box.maxX, 2.6, box.minZ),
+        new THREE.Vector3(box.maxX, 2.6, box.maxZ),
+        new THREE.Vector3(box.minX, 2.6, box.maxZ),
+      ];
+      const border = new THREE.LineLoop(
+        new THREE.BufferGeometry().setFromPoints(pts),
+        new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: 0.85 })
+      );
+      this.overlayGroup.add(border);
+    };
+    addDeployZonePreview(zones.teamA, 0xff5a3d);
+    addDeployZonePreview(zones.teamB, 0x38bdf8);
 
     // Render persistent preset ships placed on the map
     if (this.map.presetShips && this.map.presetShips.length > 0) {
@@ -435,25 +1217,39 @@ export class SandboxEditor {
   /**
    * Executes a left-click placement or deletion at world (x, z). Returns a status message for toast/log.
    */
-  public applyClick(worldPos: THREE.Vector3): string {
+  public applyClick(worldPos: THREE.Vector3, shiftKey = false): string {
     const x = Math.round(worldPos.x);
     const z = Math.round(worldPos.z);
     const b = this.brush;
 
     if (b.tool === 'spawn_red') {
+      const w = Math.max(600, Math.round(b.spawnDeployWidthA || DEFAULT_DEPLOY_SIZE.width));
+      const d = Math.max(600, Math.round(b.spawnDeployDepthA || DEFAULT_DEPLOY_SIZE.depth));
+      const cand = makeDeployZoneFromCenter(x, z, w, d);
+      const other = this.getDeployZones().teamB;
+      if (doDeployZonesOverlap(cand, other)) {
+        return '部署区域不可重叠';
+      }
       if (!this.map.fleetSpawns) this.map.fleetSpawns = {};
-      this.map.fleetSpawns.teamA = { x, z, heading: 0 };
+      this.map.fleetSpawns.teamA = { x, z, heading: 0, deployWidth: w, deployDepth: d };
       this.saveMap();
       this.rebuildSpawnMarkers();
-      return `⚓ 已设置红方舰队出生点 (${x}, ${z})`;
+      return `已设置红方出生点 (${x}, ${z})`;
     }
 
     if (b.tool === 'spawn_blue') {
+      const w = Math.max(600, Math.round(b.spawnDeployWidthB || DEFAULT_DEPLOY_SIZE.width));
+      const d = Math.max(600, Math.round(b.spawnDeployDepthB || DEFAULT_DEPLOY_SIZE.depth));
+      const cand = makeDeployZoneFromCenter(x, z, w, d);
+      const other = this.getDeployZones().teamA;
+      if (doDeployZonesOverlap(cand, other)) {
+        return '部署区域不可重叠';
+      }
       if (!this.map.fleetSpawns) this.map.fleetSpawns = {};
-      this.map.fleetSpawns.teamB = { x, z, heading: Math.PI };
+      this.map.fleetSpawns.teamB = { x, z, heading: Math.PI, deployWidth: w, deployDepth: d };
       this.saveMap();
       this.rebuildSpawnMarkers();
-      return `⚓ 已设置蓝方舰队出生点 (${x}, ${z})`;
+      return `已设置蓝方出生点 (${x}, ${z})`;
     }
 
     if (b.tool === 'preset_ship') {
@@ -476,32 +1272,46 @@ export class SandboxEditor {
     }
 
     if (b.tool === 'island') {
-      // Check if clicking near an existing island to sculpt an additional peak onto it
+      // Check if clicking near an existing island to select it & sculpt an additional peak onto it
       const nearby = this.map.islands.find(
-        (isl) => Math.hypot(x - isl.x, z - isl.z) < Math.max(900, isl.avoidRadius * 1.05)
+        (isl) => Math.hypot(x - isl.x, z - isl.z) < Math.max(850, isl.avoidRadius * 1.0)
       );
       if (nearby) {
         const dx = x - nearby.x;
         const dz = z - nearby.z;
+        if (Math.hypot(dx, dz) < 160) {
+          this.selectIsland(nearby);
+          return `已选中 ${nearby.name}（调整左侧参数可实时改变地形）`;
+        }
         nearby.peaks.push({
           dx,
           dz,
-          radiusX: b.islandRadius * 0.78,
-          radiusZ: b.islandRadius * 0.72,
+          radiusX: b.islandRadius * 0.65,
+          radiusZ: b.islandRadius * 0.6,
           height: b.islandHeight,
         });
-        const newExtent = Math.hypot(dx, dz) + b.islandRadius * 0.9;
+        const newExtent = Math.hypot(dx, dz) + b.islandRadius * 0.85;
         nearby.avoidRadius = Math.max(nearby.avoidRadius, Math.round(newExtent));
+        this.selectedIslandId = nearby.id;
         this.saveMap();
-        return `🏝 已向 ${nearby.name} 扩展山峰/陆地 (半径 ${b.islandRadius}m, 高度 ${b.islandHeight}m)`;
+        return `已向 ${nearby.name} 扩展山峰 (高度 ${b.islandHeight}m)`;
       } else {
         const newIsl: IslandSpec = {
           id: `sb-isl-${this.nextItemId++}`,
           name: `自定义岛屿 #${this.map.islands.length + 1}`,
           x,
           z,
-          avoidRadius: Math.round(b.islandRadius * 1.1),
+          avoidRadius: Math.round(b.islandRadius * 1.15),
           biome: b.biome,
+          terrainGen: {
+            shape: b.islandShape,
+            seed: Math.round(b.islandSeed) || 1945,
+            beachHeadingDeg: Math.round(b.islandBeachHeadingDeg),
+            beachCount: b.islandBeachCount,
+            beachWidthDeg: Math.max(18, Math.min(48, Math.round(b.islandBeachWidthDeg))),
+            cliffRatio: Math.max(0, Math.min(100, Math.round(b.islandCliffRatio))),
+            reefCoverage: Math.max(0, Math.min(100, Math.round(b.islandReefCoverage))),
+          },
           owner: b.fleet,
           peaks: [
             {
@@ -512,28 +1322,52 @@ export class SandboxEditor {
               height: b.islandHeight,
             },
           ],
-          beaches: [
-            { x: x - Math.round(b.islandRadius * 0.62), z, inwardX: x - Math.round(b.islandRadius * 0.2), inwardZ: z },
-          ],
+          beaches: [],
           coastalBatteries: [],
           airfields: [],
           fortifications: [],
+          trenchLines: [],
           capturePoints: [],
           initialGarrison: [],
         };
         this.map.islands.push(newIsl);
+        this.selectedIslandId = newIsl.id;
         this.map.isAmphibious = true;
         this.saveMap();
         this.rebuildSpawnMarkers();
-        return `🏝 已创建新岛屿 ${newIsl.name} (${x}, ${z})`;
+        return `已创建 ${newIsl.name} (${x}, ${z})`;
       }
     }
 
     if (b.tool === 'erase') {
+      if (shiftKey) {
+        const wholeMsg = this.eraseWholeTrenchLineAt(x, z);
+        if (wholeMsg) {
+          this.rebuildSpawnMarkers();
+          return wholeMsg;
+        }
+      }
+      const trenchErase = this.eraseTrenchesAtCircle(x, z, true);
+      if (trenchErase.changed) {
+        this.rebuildSpawnMarkers();
+        return trenchErase.removedMeters > 0
+          ? `已擦除战壕 ${trenchErase.removedMeters}m`
+          : '已擦除战壕片段';
+      }
       const removed = this.eraseNearestAt(x, z);
       this.saveMap();
       this.rebuildSpawnMarkers();
-      return removed ? `🗑 已删除 ${removed}` : '⚠ 附近没有可删除的地图元素';
+      return removed ? `已删除 ${removed}` : '附近没有可删除的地图元素';
+    }
+
+    // Freehand / contour trench tools require existing land terrain (do not auto-spawn islands on water)
+    if (b.tool === 'fortification' && (b.fortType === 'trench' || b.fortPlaceMode === 'contour')) {
+      if (this.terrain.getTerrainHeight(x, z) < 0.8) {
+        return b.fortPlaceMode === 'contour' ? '请在岛屿山坡上点击生成等高线工事' : '战壕需绘制在陆地上';
+      }
+      if (b.fortType === 'trench' && b.fortPlaceMode === 'freehand') {
+        return this.addFreehandControlPoint(worldPos);
+      }
     }
 
     // All remaining tools live on an island (auto-creates a host island if clicked on open water!)
@@ -541,22 +1375,24 @@ export class SandboxEditor {
     this.map.isAmphibious = true;
 
     if (b.tool === 'battery') {
-      const cal = b.batteryCaliberMm;
-      const range = cal === 305 ? 3550 : cal === 203 ? 3350 : 3000;
-      const reload = cal === 305 ? 13.0 : cal === 203 ? 9.5 : 7.4;
-      const label = `${b.fleet === 'teamA' ? '红方' : '蓝方'} ${cal}mm 岸防炮`;
+      const cbSpec = COASTAL_BATTERY_CATALOG[b.batteryModelId] ?? COASTAL_BATTERY_CATALOG.de_m272_150;
+      const label = `${b.fleet === 'teamA' ? '红方' : '蓝方'} ${cbSpec.nameCn}`;
+      // Orient casemate outward from island center toward sea (downhill)
+      const outwardHeading = Math.atan2(x - isl.x, z - isl.z);
       isl.coastalBatteries.push({
         id: `sb-cb-${this.nextItemId++}`,
         label,
+        modelId: cbSpec.id,
         x,
         z,
-        caliberMm: cal,
-        range,
-        reloadTime: reload,
+        heading: outwardHeading,
+        caliberMm: cbSpec.caliberMm,
+        range: cbSpec.range,
+        reloadTime: cbSpec.reloadTime,
         fleet: b.fleet,
       });
       this.saveMap();
-      return `🎯 已放置 ${label}`;
+      return `已放置 ${label}（射程 ${cbSpec.range}m · $${cbSpec.cost}）`;
     }
 
     if (b.tool === 'airfield') {
@@ -596,19 +1432,132 @@ export class SandboxEditor {
 
     if (b.tool === 'fortification') {
       if (!isl.fortifications) isl.fortifications = [];
+      if (!isl.trenchLines) isl.trenchLines = [];
       const typeNames: Record<FortificationType, string> = {
         pillbox: '混凝土机枪碉堡',
         at_bunker: '75mm 反坦克碉堡',
         aa_fort: '88mm 防空高炮阵地',
         trench: '野战防御战壕',
       };
-      const label =
+      const baseName =
         b.fortType === 'aa_fort'
           ? `${b.fleet === 'teamA' ? '红方' : '蓝方'}${AA_GUN_CATALOG[b.aaModelId].nameCn}阵地`
           : `${b.fleet === 'teamA' ? '红方' : '蓝方'}${typeNames[b.fortType]}`;
+
+      if (b.fortPlaceMode === 'contour') {
+        const isTrench = b.fortType === 'trench';
+        const getH = (px: number, pz: number) => this.terrain.getTerrainHeight(px, pz);
+
+        if (isTrench) {
+          const res =
+            this.lastContourTrenchLines &&
+            this.lastContourHit &&
+            Math.hypot(x - this.lastContourHit.x, z - this.lastContourHit.z) < 20 &&
+            this.lastContourKey === this.getContourBrushSignature()
+              ? this.lastContourTrenchLines
+              : this.contourGen.generateTrenchLines(x, z, getH, this.map.islands, {
+                  trenchLength: b.contourTrenchLength,
+                  spacingScale: b.contourSpacingScale,
+                  arcDegrees: b.contourArcDegrees,
+                  zigzagEnabled: b.contourZigzag,
+                  zigzagOffset: 1.5,
+                  maxSlopeDeg: b.contourMaxSlopeDeg,
+                  seaLevelMargin: b.contourSeaMargin,
+                  isTrench: true,
+                });
+
+          if (res.lines.length === 0) {
+            return '当前位置未提取到有效等高线战壕';
+          }
+
+          let totalMeters = 0;
+          let totalMerged = 0;
+          let closedAny = false;
+          for (const path of res.lines) {
+            const snapped = snapPathEndpointsToExisting(
+              path.points,
+              path.isClosed,
+              b.fleet,
+              isl.trenchLines,
+              26
+            );
+            const addedLen = Math.round(computePolylineLength(snapped.points, snapped.isClosed));
+            const spec: TrenchLineSpec = {
+              id: `sb-tl-${this.nextItemId++}`,
+              label: baseName,
+              points: snapped.points,
+              totalLength: addedLen,
+              fleet: b.fleet,
+              fortificationType: 'trench',
+              isClosed: snapped.isClosed,
+            };
+            const m = mergeTrenchLineIntoList(isl.trenchLines, spec, 26);
+            totalMeters += addedLen;
+            totalMerged += m.mergedCount;
+            if (m.closedLoop) closedAny = true;
+          }
+
+          this.saveMap();
+          this.lastContourTrenchLines = null;
+          this.lastContourKey = '';
+          this.refreshContourPreview(x, z, true);
+          const cost = getTrenchLineCost(totalMeters);
+          if (closedAny) {
+            return `已拼接并闭合${baseName} +${totalMeters}m（$${cost}）`;
+          }
+          return totalMerged > 0
+            ? `已沿等高线拼接${baseName} +${totalMeters}m（$${cost}）`
+            : `已沿等高线修建${baseName} ${totalMeters}m（${res.lines.length} 段 · $${cost}）`;
+        }
+
+        const res =
+          this.lastContourResult &&
+          this.lastContourHit &&
+          Math.hypot(x - this.lastContourHit.x, z - this.lastContourHit.z) < 20 &&
+          this.lastContourKey === this.getContourBrushSignature()
+            ? this.lastContourResult
+            : this.contourGen.generate(x, z, getH, this.map.islands, {
+                trenchLength: b.contourTrenchLength,
+                spacingScale: b.contourSpacingScale,
+                arcDegrees: b.contourArcDegrees,
+                zigzagEnabled: b.contourZigzag,
+                zigzagOffset: 1.2,
+                maxSlopeDeg: b.contourMaxSlopeDeg,
+                seaLevelMargin: b.contourSeaMargin,
+                isTrench: false,
+              });
+
+        if (res.points.length === 0) {
+          return '当前位置未提取到有效等高线点位';
+        }
+
+        for (const pt of res.points) {
+          isl.fortifications.push({
+            id: `sb-ft-${this.nextItemId++}`,
+            label: baseName,
+            type: b.fortType,
+            modelId: b.fortType === 'aa_fort' ? b.aaModelId : undefined,
+            x: Math.round(pt.x),
+            z: Math.round(pt.z),
+            heading: pt.heading,
+            length: b.contourTrenchLength,
+            fleet: b.fleet,
+          });
+        }
+        this.saveMap();
+        this.lastContourResult = null;
+        this.lastContourKey = '';
+        this.refreshContourPreview(x, z, true);
+        return `已沿等高线布设 ${res.points.length} 处${baseName}`;
+      }
+
+      if (b.fortType === 'trench') {
+        return this.addFreehandControlPoint(worldPos);
+      }
+
       isl.fortifications.push({
         id: `sb-ft-${this.nextItemId++}`,
-        label,
+        label: baseName,
         type: b.fortType,
         modelId: b.fortType === 'aa_fort' ? b.aaModelId : undefined,
         x,
@@ -618,7 +1567,7 @@ export class SandboxEditor {
         fleet: b.fleet,
       });
       this.saveMap();
-      return `🧱 已放置 ${label}`;
+      return `已放置 ${baseName}`;
     }
 
     if (b.tool === 'garrison') {
@@ -650,15 +1599,6 @@ export class SandboxEditor {
       });
       this.saveMap();
       return `🪖 已部署 ${label}`;
-    }
-
-    if (b.tool === 'beach') {
-      const inwardX = Math.round(THREE.MathUtils.lerp(x, isl.x, 0.35));
-      const inwardZ = Math.round(THREE.MathUtils.lerp(z, isl.z, 0.35));
-      isl.beaches.push({ x, z, inwardX, inwardZ });
-      this.saveMap();
-      this.rebuildSpawnMarkers();
-      return `🏖 已设置登陆滩头点 (${x}, ${z})`;
     }
 
     return '';
@@ -715,13 +1655,30 @@ export class SandboxEditor {
     return null;
   }
 
+  public getTotalTrenchMeters(): number {
+    let meters = 0;
+    for (const isl of this.map.islands) {
+      for (const tl of isl.trenchLines ?? []) {
+        meters += Math.round(tl.totalLength || computePolylineLength(tl.points, tl.isClosed));
+      }
+      for (const f of isl.fortifications ?? []) {
+        if (f.type === 'trench') meters += Math.round(f.length ?? 62);
+      }
+    }
+    return meters;
+  }
+
   public getStatsSummary(): string {
     const islCnt = this.map.islands.length;
     const cbCnt = this.map.islands.reduce((s, i) => s + i.coastalBatteries.length, 0);
     const afCnt = this.map.islands.reduce((s, i) => s + (i.airfield ? 1 : 0) + (i.airfields?.length ?? 0), 0);
     const cpCnt = this.map.islands.reduce((s, i) => s + i.capturePoints.length, 0);
-    const ftCnt = this.map.islands.reduce((s, i) => s + (i.fortifications?.length ?? 0), 0);
+    const bunkerCnt = this.map.islands.reduce(
+      (s, i) => s + (i.fortifications?.filter((f) => f.type !== 'trench').length ?? 0),
+      0
+    );
+    const trenchMeters = this.getTotalTrenchMeters();
     const guCnt = this.map.islands.reduce((s, i) => s + i.initialGarrison.length, 0);
-    return `岛屿 ${islCnt} · 岸炮 ${cbCnt} · 机场 ${afCnt} · 据点 ${cpCnt} · 堡垒战壕 ${ftCnt} · 陆军 ${guCnt}`;
+    return `岛屿 ${islCnt} · 岸炮 ${cbCnt} · 机场 ${afCnt} · 据点 ${cpCnt} · 碉堡 ${bunkerCnt} · 战壕 ${trenchMeters}m · 陆军 ${guCnt}`;
   }
 }

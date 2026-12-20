@@ -533,63 +533,178 @@ export function buildCoastalBatteryModel(
 } {
   const g = new THREE.Group();
   const concreteMat = new THREE.MeshStandardMaterial({ color: 0x6f7370, roughness: 0.92 });
+  const sandbagMat = new THREE.MeshStandardMaterial({ color: 0x8b7e62, roughness: 0.95 });
   const earthMat = new THREE.MeshStandardMaterial({ color: 0x4b4338, roughness: 0.96 });
   const steelMat = new THREE.MeshStandardMaterial({ color: 0x383d43, roughness: 0.52, metalness: 0.48 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x22262b, roughness: 0.65, metalness: 0.45 });
   const accentMat = new THREE.MeshBasicMaterial({ color: fleet === 'teamA' ? 0xff6b4a : 0x38bdf8 });
 
-  // Sloped earth blast berm around concrete casemate
-  const berm = new THREE.Mesh(new THREE.CylinderGeometry(16.2, 20.5, 4.2, 10), earthMat);
-  berm.position.y = 1.6;
-  berm.receiveShadow = true;
-  g.add(berm);
-
-  // Octagonal reinforced concrete gun barbette + rear entry bunker
-  const bunker = new THREE.Mesh(new THREE.CylinderGeometry(12.2, 14.8, 6.8, 8), concreteMat);
-  bunker.position.y = 3.2;
-  bunker.castShadow = true;
-  bunker.receiveShadow = true;
-  g.add(bunker);
-
-  const entry = new THREE.Mesh(new THREE.BoxGeometry(9.0, 4.4, 7.2), concreteMat);
-  entry.position.set(0, 2.2, -13.5);
-  g.add(entry);
-
-  // Rotating Armored Turret Gun House
   const turretGroup = new THREE.Group();
-  turretGroup.position.y = 6.6;
-
-  const gunHouse = new THREE.Mesh(new THREE.BoxGeometry(9.6, 3.8, 12.2), steelMat);
-  gunHouse.position.y = 1.9;
-  gunHouse.castShadow = true;
-  turretGroup.add(gunHouse);
-
-  const slopedFace = new THREE.Mesh(new THREE.BoxGeometry(9.2, 3.6, 3.2), steelMat);
-  slopedFace.position.set(0, 1.75, 5.4);
-  slopedFace.rotation.x = 0.42;
-  turretGroup.add(slopedFace);
-
-  // Armored rangefinder ears on rear of turret
-  const rfBar = new THREE.Mesh(new THREE.BoxGeometry(11.6, 1.35, 1.6), steelMat);
-  rfBar.position.set(0, 2.8, -3.4);
-  turretGroup.add(rfBar);
-
-  const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.3, 6.8), accentMat);
-  stripe.position.set(0, 3.92, -0.4);
-  turretGroup.add(stripe);
-
   const barrelGroup = new THREE.Group();
-  barrelGroup.position.set(0, 2.2, 5.2);
-  const barrelLen = caliberMm >= 200 ? 16.5 : 12.2;
-  for (const ox of [-1.6, 1.6]) {
-    const jacket = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.78, 4.5, 8), steelMat);
+
+  if (caliberMm < 180) {
+    // ===== 150mm 海岸快炮: Open-backed pedestal rapid-fire mount in sandbagged pit (SK C/28 / 6-inch coastal gun) =====
+    const pad = new THREE.Mesh(new THREE.CylinderGeometry(10.2, 11.4, 2.2, 10), concreteMat);
+    pad.position.y = 1.0;
+    pad.receiveShadow = true;
+    g.add(pad);
+    addSandbagRing(g, 10.6, 2, 14, sandbagMat);
+
+    // Side ready-ammo lockers
+    for (const side of [-1, 1]) {
+      const locker = new THREE.Mesh(new THREE.BoxGeometry(2.6, 2.1, 3.6), steelMat);
+      locker.position.set(side * 6.8, 2.1, -3.5);
+      g.add(locker);
+    }
+
+    turretGroup.position.y = 2.2;
+    const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 3.1, 3.2, 10), steelMat);
+    pedestal.position.y = 1.6;
+    turretGroup.add(pedestal);
+
+    // Curved open-backed gun shield
+    const shield = new THREE.Mesh(
+      new THREE.CylinderGeometry(4.4, 4.7, 4.2, 8, 1, true, -Math.PI * 0.42, Math.PI * 0.84),
+      steelMat
+    );
+    shield.position.set(0, 3.8, 1.0);
+    shield.castShadow = true;
+    turretGroup.add(shield);
+
+    const roofCap = new THREE.Mesh(new THREE.BoxGeometry(6.6, 0.45, 3.8), steelMat);
+    roofCap.position.set(0, 5.9, 1.4);
+    turretGroup.add(roofCap);
+
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.28, 2.6), accentMat);
+    stripe.position.set(0, 6.25, 1.4);
+    turretGroup.add(stripe);
+
+    // Single slender high-velocity 150mm barrel + recoil sleeve
+    barrelGroup.position.set(0, 4.1, 2.6);
+    const jacket = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.72, 4.0, 8), darkMat);
     jacket.rotation.x = Math.PI / 2;
-    jacket.position.set(ox, 0, 2.1);
+    jacket.position.z = 1.8;
     barrelGroup.add(jacket);
-    const b = addTaperedBarrel(barrelGroup, 0.38, 0.56, barrelLen, steelMat, false);
-    b.position.set(ox, 0, 0.8);
+    addTaperedBarrel(barrelGroup, 0.26, 0.42, 12.8, steelMat, false);
+
+    turretGroup.add(barrelGroup);
+    g.add(turretGroup);
+  } else if (caliberMm < 260) {
+    // ===== 203mm 要塞重炮: Armored octagonal concrete casemate with twin 203mm turret =====
+    const berm = new THREE.Mesh(new THREE.CylinderGeometry(16.2, 20.5, 4.2, 10), earthMat);
+    berm.position.y = 1.6;
+    berm.receiveShadow = true;
+    g.add(berm);
+
+    const bunker = new THREE.Mesh(new THREE.CylinderGeometry(12.2, 14.8, 6.8, 8), concreteMat);
+    bunker.position.y = 3.2;
+    bunker.castShadow = true;
+    bunker.receiveShadow = true;
+    g.add(bunker);
+
+    const entry = new THREE.Mesh(new THREE.BoxGeometry(9.0, 4.4, 7.2), concreteMat);
+    entry.position.set(0, 2.2, -13.5);
+    g.add(entry);
+
+    turretGroup.position.y = 6.6;
+    const gunHouse = new THREE.Mesh(new THREE.BoxGeometry(9.6, 3.8, 12.2), steelMat);
+    gunHouse.position.y = 1.9;
+    gunHouse.castShadow = true;
+    turretGroup.add(gunHouse);
+
+    const slopedFace = new THREE.Mesh(new THREE.BoxGeometry(9.2, 3.6, 3.2), steelMat);
+    slopedFace.position.set(0, 1.75, 5.4);
+    slopedFace.rotation.x = 0.42;
+    turretGroup.add(slopedFace);
+
+    const rfBar = new THREE.Mesh(new THREE.BoxGeometry(11.6, 1.35, 1.6), steelMat);
+    rfBar.position.set(0, 2.8, -3.4);
+    turretGroup.add(rfBar);
+
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.3, 6.8), accentMat);
+    stripe.position.set(0, 3.92, -0.4);
+    turretGroup.add(stripe);
+
+    barrelGroup.position.set(0, 2.2, 5.2);
+    for (const ox of [-1.6, 1.6]) {
+      const jacket = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.78, 4.5, 8), darkMat);
+      jacket.rotation.x = Math.PI / 2;
+      jacket.position.set(ox, 0, 2.1);
+      barrelGroup.add(jacket);
+      const b = addTaperedBarrel(barrelGroup, 0.36, 0.54, 16.5, steelMat, false);
+      b.position.set(ox, 0, 0.8);
+    }
+    turretGroup.add(barrelGroup);
+    g.add(turretGroup);
+  } else {
+    // ===== 305mm 巨型岸防炮: Massive stepped battleship-caliber fortress (Battery Lindemann / Fort Drum style) =====
+    const glacis = new THREE.Mesh(new THREE.CylinderGeometry(23.0, 29.5, 5.5, 12), earthMat);
+    glacis.position.y = 2.0;
+    glacis.receiveShadow = true;
+    g.add(glacis);
+
+    const citadelBase = new THREE.Mesh(new THREE.BoxGeometry(28, 8.2, 30), concreteMat);
+    citadelBase.position.set(0, 4.0, -2.5);
+    citadelBase.castShadow = true;
+    citadelBase.receiveShadow = true;
+    g.add(citadelBase);
+
+    const barbette = new THREE.Mesh(new THREE.CylinderGeometry(14.5, 16.8, 4.5, 12), concreteMat);
+    barbette.position.set(0, 9.2, 0);
+    g.add(barbette);
+
+    // Tall armored fire-control observation tower beside the main turret!
+    const tower = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 4.2, 13.5, 8), concreteMat);
+    tower.position.set(11.5, 11.2, -10.5);
+    tower.castShadow = true;
+    g.add(tower);
+    const towerCap = new THREE.Mesh(new THREE.CylinderGeometry(3.9, 3.6, 2.4, 8), steelMat);
+    towerCap.position.set(11.5, 18.6, -10.5);
+    g.add(towerCap);
+    const towerRf = new THREE.Mesh(new THREE.BoxGeometry(10.5, 1.4, 1.6), darkMat);
+    towerRf.position.set(11.5, 19.0, -10.5);
+    g.add(towerRf);
+
+    // Massive Triple 305mm Battleship-Grade Armored Turret
+    turretGroup.position.set(0, 11.4, 0);
+    const gunHouse = new THREE.Mesh(new THREE.BoxGeometry(15.2, 5.4, 18.0), steelMat);
+    gunHouse.position.set(0, 2.7, -1.0);
+    gunHouse.castShadow = true;
+    turretGroup.add(gunHouse);
+
+    const slopedFront = new THREE.Mesh(new THREE.BoxGeometry(14.8, 5.0, 4.6), steelMat);
+    slopedFront.position.set(0, 2.3, 7.6);
+    slopedFront.rotation.x = 0.52;
+    turretGroup.add(slopedFront);
+
+    // Rear counterweight armored bustle + twin rangefinder ears
+    const bustle = new THREE.Mesh(new THREE.BoxGeometry(13.6, 4.2, 5.8), darkMat);
+    bustle.position.set(0, 2.9, -11.4);
+    turretGroup.add(bustle);
+    const rfBar = new THREE.Mesh(new THREE.BoxGeometry(19.2, 1.9, 2.2), steelMat);
+    rfBar.position.set(0, 4.2, -5.8);
+    turretGroup.add(rfBar);
+
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(10.4, 0.4, 9.6), accentMat);
+    stripe.position.set(0, 5.55, -1.2);
+    turretGroup.add(stripe);
+
+    // Heavy triple 305mm tapered barrels with thick blast bags & recoil jackets
+    barrelGroup.position.set(0, 2.9, 7.8);
+    for (const ox of [-3.4, 0, 3.4]) {
+      const bag = new THREE.Mesh(new THREE.BoxGeometry(2.1, 2.0, 2.6), darkMat);
+      bag.position.set(ox, 0, 0.8);
+      barrelGroup.add(bag);
+      const jacket = new THREE.Mesh(new THREE.CylinderGeometry(1.02, 1.24, 6.2, 10), darkMat);
+      jacket.rotation.x = Math.PI / 2;
+      jacket.position.set(ox, 0, 4.0);
+      barrelGroup.add(jacket);
+      const b = addTaperedBarrel(barrelGroup, 0.54, 0.86, 22.8, steelMat, false);
+      b.position.set(ox, 0, 1.5);
+    }
+    turretGroup.add(barrelGroup);
+    g.add(turretGroup);
   }
-  turretGroup.add(barrelGroup);
-  g.add(turretGroup);
 
   return { group: g, turretGroup, barrelGroup, concreteMat, steelMat };
 }

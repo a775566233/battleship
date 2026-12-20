@@ -14,6 +14,10 @@ export const MAP_CATALOG: MapConfig[] = [
       allowLandUnits: false,
       allowAirfields: false,
     },
+    fleetSpawns: {
+      teamA: { x: -1900, z: 0, heading: 0, deployWidth: 2600, deployDepth: 4400 },
+      teamB: { x: 1900, z: 0, heading: Math.PI, deployWidth: 2600, deployDepth: 4400 },
+    },
     islands: [],
   },
   {
@@ -35,8 +39,8 @@ export const MAP_CATALOG: MapConfig[] = [
       teamB: ['akagi', 'kaga', 'hiryu', 'soryu', 'kongo', 'tone', 'yukikaze'],
     },
     fleetSpawns: {
-      teamA: { x: -2300, z: -280, heading: 0.10 },
-      teamB: { x: 2300, z: -280, heading: Math.PI - 0.10 },
+      teamA: { x: -1950, z: 200, heading: 0.10, deployWidth: 2900, deployDepth: 5000 },
+      teamB: { x: 1950, z: 200, heading: Math.PI - 0.10, deployWidth: 2900, deployDepth: 5000 },
     },
     islands: [
       {
@@ -119,6 +123,10 @@ export const MAP_CATALOG: MapConfig[] = [
     recommendedRoster: {
       teamA: ['iowa', 'enterprise', 'fletcher', 'fletcher'],
       teamB: [], // Pure island fortress defense by default (user may optionally add defending warships!)
+    },
+    fleetSpawns: {
+      teamA: { x: -1750, z: 0, heading: 0, deployWidth: 2800, deployDepth: 4200 },
+      teamB: { x: 1850, z: 0, heading: Math.PI, deployWidth: 2800, deployDepth: 4200 },
     },
     islands: [
       {
@@ -220,6 +228,10 @@ export const MAP_CATALOG: MapConfig[] = [
       allowLandUnits: true,
       allowAirfields: true,
     },
+    fleetSpawns: {
+      teamA: { x: -1775, z: 0, heading: 0, deployWidth: 2850, deployDepth: 5600 },
+      teamB: { x: 1775, z: 0, heading: Math.PI, deployWidth: 2850, deployDepth: 5600 },
+    },
     amphibiousAttacker: 'teamA',
     recommendedRoster: {
       teamA: ['enterprise', 'bismarck', 'prinz_eugen', 'fletcher'],
@@ -307,15 +319,15 @@ export const MAP_CATALOG: MapConfig[] = [
       {
         id: 'arch-south',
         name: '南礁火山岛',
-        x: -620,
-        z: -2300,
+        x: 1100,
+        z: -2100,
         avoidRadius: 660,
         biome: 'tropical',
         owner: 'teamB',
         peaks: [{ dx: 0, dz: 0, radiusX: 440, radiusZ: 390, height: 118 }],
         beaches: [],
         coastalBatteries: [
-          { id: 'arch-s1', label: '南礁蓝方 150mm 岸炮', x: -580, z: -2100, caliberMm: 150, range: 2950, reloadTime: 7.8 },
+          { id: 'arch-s1', label: '南礁蓝方 150mm 岸炮', x: 1060, z: -1900, caliberMm: 150, range: 2950, reloadTime: 7.8 },
         ],
         capturePoints: [],
         initialGarrison: [],
@@ -339,6 +351,10 @@ export const MAP_CATALOG: MapConfig[] = [
     recommendedRoster: {
       teamA: ['bismarck', 'scharnhorst', 'prinz_eugen', 'fletcher'],
       teamB: ['hood', 'warspite', 'fletcher'],
+    },
+    fleetSpawns: {
+      teamA: { x: -1800, z: 0, heading: 0, deployWidth: 3000, deployDepth: 4800 },
+      teamB: { x: 1800, z: 0, heading: Math.PI, deployWidth: 3000, deployDepth: 4800 },
     },
     islands: [
       {

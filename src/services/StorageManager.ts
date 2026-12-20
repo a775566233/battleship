@@ -1,6 +1,7 @@
 import {
   FleetSide,
   LocalSaveSlot,
+  MapConfig,
   PVPLimits,
   SaveKind,
   SavedConfigPayload,
@@ -190,19 +191,80 @@ export function validateRosterLimits(roster: ShipClassId[], limits: PVPLimits): 
   return null;
 }
 
-// ===== Faction Deployment Zone Boundaries (Strictly prevents deploying into enemy zone!) =====
-export const DEPLOY_ZONES = {
-  teamA: { minX: -3400, maxX: -450, minZ: -2400, maxZ: 2400 }, // Red: West half
-  teamB: { minX: 450, maxX: 3400, minZ: -2400, maxZ: 2400 },   // Blue: East half
+// ===== Faction Deployment Zone Boundaries (Centered on spawn points, strictly non-overlapping!) =====
+export interface DeployZoneBox {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export const DEFAULT_DEPLOY_SIZE = {
+  width: 2800,
+  depth: 4400,
 } as const;
 
-export function isInsideDeploymentZone(fleet: FleetSide, x: number, z: number): boolean {
-  const zBox = DEPLOY_ZONES[fleet];
+export const DEPLOY_ZONES: Record<FleetSide, DeployZoneBox> = {
+  teamA: { minX: -3400, maxX: -450, minZ: -2400, maxZ: 2400 }, // Red: West half
+  teamB: { minX: 450, maxX: 3400, minZ: -2400, maxZ: 2400 },   // Blue: East half
+};
+
+export function makeDeployZoneFromCenter(cx: number, cz: number, width: number, depth: number): DeployZoneBox {
+  const hw = Math.max(300, width) * 0.5;
+  const hd = Math.max(300, depth) * 0.5;
+  return {
+    minX: Math.round(cx - hw),
+    maxX: Math.round(cx + hw),
+    minZ: Math.round(cz - hd),
+    maxZ: Math.round(cz + hd),
+  };
+}
+
+export function computeMapDeployZones(mapCfg?: MapConfig | null): Record<FleetSide, DeployZoneBox> {
+  const buildFor = (fleet: FleetSide): DeployZoneBox => {
+    const sp = mapCfg?.fleetSpawns?.[fleet];
+    if (sp) {
+      return makeDeployZoneFromCenter(
+        sp.x,
+        sp.z,
+        sp.deployWidth ?? DEFAULT_DEPLOY_SIZE.width,
+        sp.deployDepth ?? DEFAULT_DEPLOY_SIZE.depth
+      );
+    }
+    return { ...DEPLOY_ZONES[fleet] };
+  };
+  return {
+    teamA: buildFor('teamA'),
+    teamB: buildFor('teamB'),
+  };
+}
+
+export function doDeployZonesOverlap(a: DeployZoneBox, b: DeployZoneBox, minGap = 40): boolean {
+  return !(
+    a.maxX + minGap <= b.minX ||
+    b.maxX + minGap <= a.minX ||
+    a.maxZ + minGap <= b.minZ ||
+    b.maxZ + minGap <= a.minZ
+  );
+}
+
+export function isInsideDeploymentZone(
+  fleet: FleetSide,
+  x: number,
+  z: number,
+  customZones?: Record<FleetSide, DeployZoneBox>
+): boolean {
+  const zBox = customZones ? customZones[fleet] : DEPLOY_ZONES[fleet];
   return x >= zBox.minX && x <= zBox.maxX && z >= zBox.minZ && z <= zBox.maxZ;
 }
 
-export function clampToDeploymentZone(fleet: FleetSide, x: number, z: number): { x: number; z: number } {
-  const zBox = DEPLOY_ZONES[fleet];
+export function clampToDeploymentZone(
+  fleet: FleetSide,
+  x: number,
+  z: number,
+  customZones?: Record<FleetSide, DeployZoneBox>
+): { x: number; z: number } {
+  const zBox = customZones ? customZones[fleet] : DEPLOY_ZONES[fleet];
   return {
     x: Math.max(zBox.minX, Math.min(zBox.maxX, x)),
     z: Math.max(zBox.minZ, Math.min(zBox.maxZ, z)),

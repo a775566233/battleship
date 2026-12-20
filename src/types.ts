@@ -483,6 +483,21 @@ export type InfantryWeaponType = 'mg' | 'mortar' | 'grenade' | 'flamethrower';
 
 export type FortificationType = 'pillbox' | 'at_bunker' | 'aa_fort' | 'trench';
 
+export interface TrenchPoint {
+  x: number;
+  z: number;
+}
+
+export interface TrenchLineSpec {
+  id: string;
+  label: string;
+  points: TrenchPoint[];
+  totalLength: number;
+  fleet: FleetSide;
+  fortificationType: FortificationType;
+  isClosed: boolean;
+}
+
 export interface FortificationSpec {
   id: string;
   label: string;
@@ -517,6 +532,10 @@ export interface FleetSpawnSpec {
   x: number;
   z: number;
   heading: number;
+  /** X-axis width (m) of the deployment zone centered at (x, z) */
+  deployWidth?: number;
+  /** Z-axis length (m) of the deployment zone centered at (x, z) */
+  deployDepth?: number;
 }
 
 export type SelectableUnitKind =
@@ -552,6 +571,27 @@ export interface CapturePointSpec {
   initialOwner?: FleetSide | 'neutral';
 }
 
+export type IslandShapePreset =
+  | 'porkchop'
+  | 'crescent_atoll'
+  | 'elongated_ridge'
+  | 'bay_peninsula';
+
+export interface IslandTerrainGenConfig {
+  shape: IslandShapePreset;
+  seed: number;
+  /** Primary landing beach facing angle in degrees (0 = +Z, 90 = +X, 180 = -Z, -90 = -X) */
+  beachHeadingDeg: number;
+  /** Number of passable landing beach sectors (1..3) */
+  beachCount: 1 | 2 | 3;
+  /** Angular half-width of each beach sector in degrees (18..48) */
+  beachWidthDeg: number;
+  /** Non-beach cliff / steep rocky coast ratio (0..100%) */
+  cliffRatio: number;
+  /** Outer coral reef / shoal coverage ratio (0..100%) */
+  reefCoverage: number;
+}
+
 export interface IslandPeakSpec {
   /** Local offset relative to island center */
   dx: number;
@@ -570,6 +610,8 @@ export interface IslandSpec {
   /** Approximate collision avoidance radius for warships */
   avoidRadius: number;
   biome: 'volcanic_black' | 'tropical' | 'rocky';
+  /** Optional procedural Pacific island morphology & coastal geology parameters (backwards compatible) */
+  terrainGen?: IslandTerrainGenConfig;
   peaks: IslandPeakSpec[];
   owner: FleetSide;
   /** Beach landing points (world coordinates) where amphibious craft come ashore */
@@ -578,8 +620,12 @@ export interface IslandSpec {
   coastalBatteries: Array<{
     id: string;
     label: string;
+    /** Optional historical coastal battery 3D model variant */
+    modelId?: string;
     x: number;
     z: number;
+    /** Base facing yaw (radians); critical for casemate bunkers with restricted firing arcs */
+    heading?: number;
     caliberMm: number;
     range: number;
     reloadTime: number;
@@ -589,8 +635,10 @@ export interface IslandSpec {
   airfield?: AirfieldSpec;
   /** Optional additional airfields (for multi-airfield or Sandbox custom maps) */
   airfields?: AirfieldSpec[];
-  /** Land fortifications: concrete pillboxes, anti-tank bunkers, AA flak forts, and defensive trenches */
+  /** Land fortifications: concrete pillboxes, anti-tank bunkers, AA flak forts, and legacy discrete trenches */
   fortifications?: FortificationSpec[];
+  /** Continuous procedural spline trench lines (auto-segmented at runtime) */
+  trenchLines?: TrenchLineSpec[];
   /** Initial defending ground units */
   initialGarrison: Array<{
     type: GroundUnitType;

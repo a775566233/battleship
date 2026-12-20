@@ -10,6 +10,7 @@ import {
   FortificationType,
   GroundUnitType,
   InfantryWeaponType,
+  IslandShapePreset,
   IslandSpec,
   MapId,
   SelectableUnitInfo,
@@ -22,7 +23,16 @@ import {
 import { Battleship } from '../simulation/Battleship';
 import { createShipConfig, SHIP_CATALOG } from '../config/ships';
 import { AIRCRAFT_CATALOG, getAircraftModel, getAircraftModelsByRole } from '../config/aircraft';
-import { AA_GUN_CATALOG, AAGunModelId, ARTILLERY_CATALOG, ArtilleryModelId, TANK_CATALOG, TankModelId } from '../config/landUnits';
+import {
+  AA_GUN_CATALOG,
+  AAGunModelId,
+  ARTILLERY_CATALOG,
+  ArtilleryModelId,
+  COASTAL_BATTERY_CATALOG,
+  CoastalBatteryModelId,
+  TANK_CATALOG,
+  TankModelId,
+} from '../config/landUnits';
 import { getMapConfig, MAP_CATALOG } from '../config/maps';
 import { AmphibiousSummary } from '../simulation/AmphibiousSystem';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
@@ -59,6 +69,7 @@ export interface HUDCallbacks {
   onOpenSavesModal: () => void;
   onReturnToMainMenu: () => void;
   onSandboxBrushChanged: () => void;
+  onSandboxSpawnZoneResize: (fleet: FleetSide, width: number, depth: number) => void;
   onSandboxTemplate: (tpl: 'blank' | 'default' | 'iwo_jima') => void;
   onSandboxPlay: (openFleetSetup: boolean) => void;
   onSandboxEditPreset: () => void;
@@ -301,26 +312,12 @@ export class BattleHUD {
     this.xrayBtn.onclick = () => this.callbacks.onToggleXRay();
     actionGroup.appendChild(this.xrayBtn);
 
-    const setupBtn = document.createElement('button');
-    setupBtn.className = 'ctrl-btn';
-    setupBtn.textContent = '⚓ 编队';
-    setupBtn.title = '重新配置双方舰队、地图与舰船参数';
-    setupBtn.onclick = () => this.callbacks.onOpenFleetSetup();
-    actionGroup.appendChild(setupBtn);
-
     const cfgBtn = document.createElement('button');
     cfgBtn.className = 'ctrl-btn';
     cfgBtn.textContent = '⚙ 预设';
     cfgBtn.title = '查看或修改当前战场预设';
     cfgBtn.onclick = () => this.callbacks.onOpenConfigModal();
     actionGroup.appendChild(cfgBtn);
-
-    const savesBtn = document.createElement('button');
-    savesBtn.className = 'ctrl-btn';
-    savesBtn.textContent = '💾 存档';
-    savesBtn.title = '存档与导出码';
-    savesBtn.onclick = () => this.callbacks.onOpenSavesModal();
-    actionGroup.appendChild(savesBtn);
 
     const restartBtn = document.createElement('button');
     restartBtn.className = 'ctrl-btn restart-btn';
@@ -610,7 +607,6 @@ export class BattleHUD {
       ['capture_point', '🚩 夺旗据点'],
       ['fortification', '🧱 堡垒/战壕'],
       ['garrison', '🪖 陆军部队'],
-      ['beach', '🏖 登陆滩头'],
       ['spawn_red', '⚓ 红方出生点'],
       ['spawn_blue', '⚓ 蓝方出生点'],
       ['preset_ship', '🚢 预设舰船'],
@@ -623,22 +619,69 @@ export class BattleHUD {
         <div class="sb-field"><span>地形风格</span>
           <select id="sb-biome">
             <option value="volcanic_black" ${brush.biome === 'volcanic_black' ? 'selected' : ''}>火山黑沙(硫磺岛)</option>
-            <option value="tropical" ${brush.biome === 'tropical' ? 'selected' : ''}>热带火山岛</option>
+            <option value="tropical" ${brush.biome === 'tropical' ? 'selected' : ''}>热带环礁/火山岛</option>
             <option value="rocky" ${brush.biome === 'rocky' ? 'selected' : ''}>岩石悬崖要塞</option>
           </select>
         </div>
-        <div class="sb-field"><span>岛屿半径 (m)</span><input type="number" id="sb-isl-r" min="300" max="1500" step="50" value="${brush.islandRadius}" /></div>
-        <div class="sb-field"><span>山峰高度 (m)</span><input type="number" id="sb-isl-h" min="30" max="260" step="10" value="${brush.islandHeight}" /></div>
-      `;
-    } else if (brush.tool === 'battery') {
-      detailHtml = `
-        <div class="sb-field"><span>岸炮口径</span>
-          <select id="sb-bat-cal">
-            <option value="150" ${brush.batteryCaliberMm === 150 ? 'selected' : ''}>150mm 海岸快炮</option>
-            <option value="203" ${brush.batteryCaliberMm === 203 ? 'selected' : ''}>203mm 要塞重炮</option>
-            <option value="305" ${brush.batteryCaliberMm === 305 ? 'selected' : ''}>305mm 巨型岸防炮</option>
+        <div class="sb-field"><span>岛屿形态</span>
+          <select id="sb-isl-shape">
+            <option value="porkchop" ${brush.islandShape === 'porkchop' ? 'selected' : ''}>火山锥 / 猪排形</option>
+            <option value="crescent_atoll" ${brush.islandShape === 'crescent_atoll' ? 'selected' : ''}>月牙环礁</option>
+            <option value="elongated_ridge" ${brush.islandShape === 'elongated_ridge' ? 'selected' : ''}>狭长多峰岛</option>
+            <option value="bay_peninsula" ${brush.islandShape === 'bay_peninsula' ? 'selected' : ''}>海湾半岛</option>
           </select>
         </div>
+        <div class="sb-field"><span>地形种子</span>
+          <div style="display:flex;gap:4px;align-items:center">
+            <input type="number" id="sb-isl-seed" value="${brush.islandSeed}" style="width:68px" />
+            <button type="button" class="sb-tool-btn" id="sb-isl-rand" style="padding:3px 7px;font-size:11px">随机</button>
+          </div>
+        </div>
+        <div class="sb-field"><span>岛屿半径 (m)</span><input type="number" id="sb-isl-r" min="300" max="1500" step="50" value="${brush.islandRadius}" style="width:68px" /></div>
+        <div class="sb-field"><span>山峰高度 (m)</span><input type="number" id="sb-isl-h" min="30" max="260" step="10" value="${brush.islandHeight}" style="width:68px" /></div>
+        <div class="sb-field"><span>滩头朝向 (${brush.islandBeachHeadingDeg}°)</span><input type="range" id="sb-isl-bh" min="-180" max="180" step="15" value="${brush.islandBeachHeadingDeg}" style="width:92px" /></div>
+        <div class="sb-field"><span>滩头数量</span>
+          <select id="sb-isl-bc">
+            <option value="1" ${brush.islandBeachCount === 1 ? 'selected' : ''}>1 处</option>
+            <option value="2" ${brush.islandBeachCount === 2 ? 'selected' : ''}>2 处</option>
+            <option value="3" ${brush.islandBeachCount === 3 ? 'selected' : ''}>3 处</option>
+          </select>
+        </div>
+        <div class="sb-field"><span>滩头宽度 (°)</span><input type="number" id="sb-isl-bw" min="18" max="48" step="3" value="${brush.islandBeachWidthDeg}" style="width:68px" /></div>
+        <div class="sb-field"><span>悬崖比例 (%)</span><input type="number" id="sb-isl-cl" min="0" max="100" step="10" value="${brush.islandCliffRatio}" style="width:68px" /></div>
+        <div class="sb-field"><span>暗礁覆盖 (%)</span><input type="number" id="sb-isl-rf" min="0" max="100" step="10" value="${brush.islandReefCoverage}" style="width:68px" /></div>
+        <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.9">
+          <span style="color:#4ade80">● 绿=沙滩</span> · <span style="color:#facc15">● 黄=暗礁</span> · <span style="color:#f87171">● 红=悬崖</span>
+        </div>
+      `;
+    } else if (brush.tool === 'battery') {
+      const groups: Array<[string, string]> = [
+        ['open_dp', '露天高平两用炮（对海/对空）'],
+        ['shielded', '带防盾中口径岸炮'],
+        ['casemate', '钢筋混凝土暗堡炮'],
+        ['turret', '全封闭重型旋转炮塔'],
+      ];
+      const allBatteries = Object.values(COASTAL_BATTERY_CATALOG);
+      const curSpec = COASTAL_BATTERY_CATALOG[brush.batteryModelId] ?? COASTAL_BATTERY_CATALOG.de_m272_150;
+      detailHtml = `
+        <div class="sb-field"><span>岸防炮型号</span>
+          <select id="sb-bat-model" style="max-width:155px">
+            ${groups
+              .map(
+                ([cat, title]) => `<optgroup label="${title}">
+                  ${allBatteries
+                    .filter((b) => b.category === cat)
+                    .map(
+                      (b) =>
+                        `<option value="${b.id}" ${brush.batteryModelId === b.id ? 'selected' : ''}>${b.shortName} (${b.nation} · $${b.cost})</option>`
+                    )
+                    .join('')}
+                </optgroup>`
+              )
+              .join('')}
+          </select>
+        </div>
+        <div class="sb-field"><span>参数</span><span style="color:#cbd5e1;font-size:11px">${curSpec.caliberMm}mm${curSpec.barrels > 1 ? `×${curSpec.barrels}` : ''} · 射程 ${curSpec.range}m${curSpec.aaRange ? ' · 防空' : ''}</span></div>
       `;
     } else if (brush.tool === 'airfield') {
       detailHtml = `
@@ -658,13 +701,20 @@ export class BattleHUD {
         </div>
       `;
     } else if (brush.tool === 'fortification') {
+      const isTrench = brush.fortType === 'trench';
       detailHtml = `
+        <div class="sb-field"><span>放置模式</span>
+          <div style="display:flex;gap:4px">
+            <button type="button" class="sb-tool-btn ${brush.fortPlaceMode === 'freehand' ? 'active' : ''}" data-sb-fort-mode="freehand" style="padding:3px 8px;font-size:11px">${isTrench ? '自由绘制' : '单点'}</button>
+            <button type="button" class="sb-tool-btn ${brush.fortPlaceMode === 'contour' ? 'active' : ''}" data-sb-fort-mode="contour" style="padding:3px 8px;font-size:11px">环山等高线</button>
+          </div>
+        </div>
         <div class="sb-field"><span>工事类型</span>
           <select id="sb-fort-t">
+            <option value="trench" ${brush.fortType === 'trench' ? 'selected' : ''}>野战防御战壕</option>
             <option value="pillbox" ${brush.fortType === 'pillbox' ? 'selected' : ''}>混凝土机枪碉堡</option>
             <option value="at_bunker" ${brush.fortType === 'at_bunker' ? 'selected' : ''}>75mm 反坦克碉堡</option>
             <option value="aa_fort" ${brush.fortType === 'aa_fort' ? 'selected' : ''}>防空高炮阵地</option>
-            <option value="trench" ${brush.fortType === 'trench' ? 'selected' : ''}>野战防御战壕(50%减伤)</option>
           </select>
         </div>
         ${
@@ -678,6 +728,37 @@ export class BattleHUD {
               </div>`
             : ''
         }
+        ${
+          isTrench && brush.fortPlaceMode === 'freehand'
+            ? `<div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">左键拖拽画弧形战壕 · 或点选后右键完成（Alt+左键旋转视角）</div>`
+            : ''
+        }
+        ${
+          brush.fortPlaceMode === 'contour'
+            ? `<div class="sb-field"><span>弧度范围 (°)</span><input type="number" id="sb-ct-arc" min="30" max="360" step="15" value="${brush.contourArcDegrees}" style="width:68px" /></div>
+               ${
+                 !isTrench
+                   ? `<div class="sb-field"><span>间距系数</span><input type="number" id="sb-ct-sp" min="0.6" max="2.0" step="0.05" value="${brush.contourSpacingScale}" style="width:68px" /></div>`
+                   : ''
+               }
+               <div class="sb-field"><span>最大坡度 (°)</span><input type="number" id="sb-ct-sl" min="15" max="75" step="5" value="${brush.contourMaxSlopeDeg}" style="width:68px" /></div>
+               <div class="sb-field"><span>锯齿偏移</span><input type="checkbox" id="sb-ct-zz" ${brush.contourZigzag ? 'checked' : ''} /></div>
+               <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">Shift+滚轮或 [ ] 调弧度${!isTrench ? ' · - / = 调间距' : ''}</div>`
+            : ''
+        }
+      `;
+    } else if (brush.tool === 'erase') {
+      detailHtml = `
+        <div class="sb-field"><span>橡皮擦半径 (m)</span><input type="number" id="sb-er-r" min="5" max="40" step="2" value="${brush.eraserRadius}" style="width:68px" /></div>
+        <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">左键拖拽擦除战壕 · Shift+点击整条删除 · Shift+滚轮或 [ ] 调半径</div>
+      `;
+    } else if (brush.tool === 'spawn_red' || brush.tool === 'spawn_blue') {
+      const isRed = brush.tool === 'spawn_red';
+      const wVal = isRed ? brush.spawnDeployWidthA : brush.spawnDeployWidthB;
+      const dVal = isRed ? brush.spawnDeployDepthA : brush.spawnDeployDepthB;
+      detailHtml = `
+        <div class="sb-field"><span>部署宽度 (m)</span><input id="sb-sp-w" type="number" min="600" max="6000" step="100" value="${wVal}" style="width:76px" /></div>
+        <div class="sb-field"><span>部署长度 (m)</span><input id="sb-sp-d" type="number" min="600" max="7000" step="100" value="${dVal}" style="width:76px" /></div>
       `;
     } else if (brush.tool === 'preset_ship') {
       detailHtml = `
@@ -764,6 +845,8 @@ export class BattleHUD {
       </div>
 
       <div class="sb-inspector" style="margin-top:6px">
+        <div class="sb-field"><span>红方范围</span><span style="color:#ff8a70;font-size:11.5px">${brush.spawnDeployWidthA} × ${brush.spawnDeployDepthA} m</span></div>
+        <div class="sb-field"><span>蓝方范围</span><span style="color:#7dd3fc;font-size:11.5px">${brush.spawnDeployWidthB} × ${brush.spawnDeployDepthB} m</span></div>
         <div class="sb-field"><span>红方经费</span><input id="sb-eco-ba" type="number" min="500" step="200" value="${brush.ecoBudgetA}" style="width:76px"/></div>
         <div class="sb-field"><span>蓝方经费</span><input id="sb-eco-bb" type="number" min="500" step="200" value="${brush.ecoBudgetB}" style="width:76px"/></div>
         <div class="sb-field"><span>部署秒数</span><input id="sb-eco-dt" type="number" min="30" max="600" step="10" value="${brush.ecoDeploySec}" style="width:68px"/></div>
@@ -812,16 +895,84 @@ export class BattleHUD {
     };
 
     bind('sb-fleet', (v) => (brush.fleet = v as FleetSide));
-    bind('sb-biome', (v) => (brush.biome = v as IslandSpec['biome']));
+    bind(
+      'sb-biome',
+      (v) => {
+        const biome = v as IslandSpec['biome'];
+        brush.biome = biome;
+        if (biome === 'volcanic_black') {
+          brush.islandShape = 'porkchop';
+          brush.islandHeight = 125;
+          brush.islandCliffRatio = 76;
+          brush.islandReefCoverage = 16;
+          brush.islandBeachCount = 2;
+        } else if (biome === 'tropical') {
+          brush.islandShape = 'crescent_atoll';
+          brush.islandHeight = 58;
+          brush.islandCliffRatio = 32;
+          brush.islandReefCoverage = 72;
+          brush.islandBeachCount = 2;
+        } else {
+          brush.islandShape = 'bay_peninsula';
+          brush.islandHeight = 135;
+          brush.islandCliffRatio = 86;
+          brush.islandReefCoverage = 24;
+          brush.islandBeachCount = 1;
+        }
+      },
+      true
+    );
+    bind('sb-isl-shape', (v) => (brush.islandShape = v as IslandShapePreset));
+    bind('sb-isl-seed', (v) => (brush.islandSeed = Math.round(Number(v) || 1945)));
+    const randBtn = this.sandboxPanelEl.querySelector('#sb-isl-rand');
+    if (randBtn) {
+      randBtn.addEventListener('click', () => {
+        brush.islandSeed = Math.floor(1000 + Math.random() * 8999);
+        this.callbacks.onSandboxBrushChanged();
+        this.showSandboxPanel(brush, statsSummary, undefined, mapPresetName);
+      });
+    }
     bind('sb-isl-r', (v) => (brush.islandRadius = Math.max(300, Math.min(1500, Number(v) || 640))));
     bind('sb-isl-h', (v) => (brush.islandHeight = Math.max(30, Math.min(260, Number(v) || 115))));
-    bind('sb-bat-cal', (v) => (brush.batteryCaliberMm = (Number(v) as 150 | 203 | 305) || 203));
+    bind('sb-isl-bh', (v) => (brush.islandBeachHeadingDeg = Math.max(-180, Math.min(180, Math.round(Number(v) || 0)))), true);
+    bind('sb-isl-bc', (v) => (brush.islandBeachCount = (Math.max(1, Math.min(3, Number(v) || 2)) as 1 | 2 | 3)));
+    bind('sb-isl-bw', (v) => (brush.islandBeachWidthDeg = Math.max(18, Math.min(48, Math.round(Number(v) || 30)))));
+    bind('sb-isl-cl', (v) => (brush.islandCliffRatio = Math.max(0, Math.min(100, Math.round(Number(v) || 0)))));
+    bind('sb-isl-rf', (v) => (brush.islandReefCoverage = Math.max(0, Math.min(100, Math.round(Number(v) || 0)))));
+    bind(
+      'sb-bat-model',
+      (v) => {
+        if (v in COASTAL_BATTERY_CATALOG) {
+          brush.batteryModelId = v as CoastalBatteryModelId;
+          brush.batteryCaliberMm = COASTAL_BATTERY_CATALOG[brush.batteryModelId].caliberMm;
+        }
+      },
+      true
+    );
     bind('sb-af-f', (v) => (brush.airfieldFighters = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
     bind('sb-af-db', (v) => (brush.airfieldDiveBombers = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
     bind('sb-af-tb', (v) => (brush.airfieldTorpBombers = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
     bind('sb-cp-r', (v) => (brush.captureRadius = Math.max(100, Math.min(300, Number(v) || 175))));
     bind('sb-cp-own', (v) => (brush.captureOwner = v as FleetSide | 'neutral'));
     bind('sb-fort-t', (v) => (brush.fortType = v as FortificationType), true);
+    bind('sb-er-r', (v) => (brush.eraserRadius = Math.max(5, Math.min(40, Math.round(Number(v) || 18)))));
+    bind('sb-ct-arc', (v) => (brush.contourArcDegrees = Math.max(30, Math.min(360, Math.round(Number(v) || 360)))));
+    bind('sb-ct-sp', (v) => (brush.contourSpacingScale = Math.max(0.6, Math.min(2.0, Number(v) || 0.95))));
+    bind('sb-ct-sl', (v) => (brush.contourMaxSlopeDeg = Math.max(15, Math.min(75, Number(v) || 35))));
+    const zzEl = this.sandboxPanelEl.querySelector('#sb-ct-zz') as HTMLInputElement | null;
+    if (zzEl) {
+      zzEl.addEventListener('change', () => {
+        brush.contourZigzag = zzEl.checked;
+        this.callbacks.onSandboxBrushChanged();
+      });
+    }
+    this.sandboxPanelEl.querySelectorAll('[data-sb-fort-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        brush.fortPlaceMode = (btn as HTMLElement).dataset.sbFortMode as 'freehand' | 'contour';
+        this.callbacks.onSandboxBrushChanged();
+        this.showSandboxPanel(brush, statsSummary, undefined, mapPresetName);
+      });
+    });
     bind('sb-aa-m', (v) => (brush.aaModelId = v as AAGunModelId));
     bind('sb-gu-t', (v) => (brush.groundType = v as GroundUnitType), true);
     bind('sb-tank-m', (v) => (brush.tankModelId = v as TankModelId));
@@ -832,6 +983,18 @@ export class BattleHUD {
     bind('sb-eco-dt', (v) => (brush.ecoDeploySec = Math.max(30, Math.min(600, Number(v) || 120))));
     bind('sb-eco-fa', (v) => (brush.ecoFactionA = v as 'allies' | 'axis' | 'both'));
     bind('sb-eco-fb', (v) => (brush.ecoFactionB = v as 'allies' | 'axis' | 'both'));
+
+    const spWEl = this.sandboxPanelEl.querySelector('#sb-sp-w') as HTMLInputElement | null;
+    const spDEl = this.sandboxPanelEl.querySelector('#sb-sp-d') as HTMLInputElement | null;
+    const onSpawnSizeChange = () => {
+      if (!spWEl || !spDEl) return;
+      const fl: FleetSide = brush.tool === 'spawn_red' ? 'teamA' : 'teamB';
+      const w = Math.max(600, Math.min(6000, Number(spWEl.value) || 2600));
+      const d = Math.max(600, Math.min(7000, Number(spDEl.value) || 4200));
+      this.callbacks.onSandboxSpawnZoneResize(fl, w, d);
+    };
+    spWEl?.addEventListener('change', onSpawnSizeChange);
+    spDEl?.addEventListener('change', onSpawnSizeChange);
 
     this.sandboxPanelEl.querySelectorAll('[data-sb-ship]').forEach((btn) => {
       btn.addEventListener('click', () => {
