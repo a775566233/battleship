@@ -64,6 +64,19 @@ export type SandboxTool =
   | 'preset_ship'
   | 'erase';
 
+export type SandboxEraseTarget =
+  | 'all_units'
+  | 'trench'
+  | 'battery'
+  | 'airfield'
+  | 'capture_point'
+  | 'bunker'
+  | 'garrison'
+  | 'preset_ship'
+  | 'island';
+
+export type SandboxTrenchEraseMode = 'brush' | 'whole';
+
 export interface SandboxBrushOptions {
   tool: SandboxTool;
   fleet: FleetSide;
@@ -93,6 +106,8 @@ export interface SandboxBrushOptions {
   contourSeaMargin: number;
   contourTrenchLength: number;
   eraserRadius: number;
+  eraseTarget: SandboxEraseTarget;
+  trenchEraseMode: SandboxTrenchEraseMode;
   aaModelId: AAGunModelId;
   groundType: GroundUnitType;
   tankModelId: TankModelId;
@@ -253,6 +268,8 @@ export class SandboxEditor {
     contourSeaMargin: 3,
     contourTrenchLength: 64,
     eraserRadius: 18,
+    eraseTarget: 'all_units',
+    trenchEraseMode: 'brush',
     aaModelId: 'flak36_88',
     groundType: 'tank',
     tankModelId: 'tiger_i',
@@ -538,6 +555,35 @@ export class SandboxEditor {
     return this.active && this.brush.tool === 'erase';
   }
 
+  /** True ONLY when erasing trenches with the circular brush eraser */
+  public isTrenchBrushEraserActive(): boolean {
+    return (
+      this.active &&
+      this.brush.tool === 'erase' &&
+      this.brush.eraseTarget === 'trench' &&
+      this.brush.trenchEraseMode === 'brush'
+    );
+  }
+
+  /** True when in delete mode using click / drag-box selection */
+  public isBoxEraseActive(): boolean {
+    return this.isEraserModeActive() && !this.isTrenchBrushEraserActive();
+  }
+
+  public syncEraseTargetFromPreviousTool(prevTool: SandboxTool): void {
+    if (prevTool === 'battery') this.brush.eraseTarget = 'battery';
+    else if (prevTool === 'airfield') this.brush.eraseTarget = 'airfield';
+    else if (prevTool === 'capture_point') this.brush.eraseTarget = 'capture_point';
+    else if (prevTool === 'garrison') this.brush.eraseTarget = 'garrison';
+    else if (prevTool === 'preset_ship') this.brush.eraseTarget = 'preset_ship';
+    else if (prevTool === 'island') this.brush.eraseTarget = 'island';
+    else if (prevTool === 'fortification') {
+      this.brush.eraseTarget = this.brush.fortType === 'trench' ? 'trench' : 'bunker';
+    } else if (prevTool !== 'erase') {
+      this.brush.eraseTarget = 'all_units';
+    }
+  }
+
   public hasActiveFreehandDraft(): boolean {
     return this.freehandDraftWaypoints.length > 0;
   }
@@ -552,7 +598,7 @@ export class SandboxEditor {
     if (!this.isFreehandTrenchMode()) {
       this.clearFreehandPreview();
     }
-    if (!this.isEraserModeActive()) {
+    if (!this.isTrenchBrushEraserActive()) {
       this.eraserRingGroup.visible = false;
     } else if (this.lastCursorWorldPos) {
       this.updateEraserRing(this.lastCursorWorldPos.x, this.lastCursorWorldPos.z);
@@ -573,7 +619,7 @@ export class SandboxEditor {
 
   public adjustEraserRadius(delta: number): number {
     this.brush.eraserRadius = Math.max(5, Math.min(40, Math.round(this.brush.eraserRadius + delta)));
-    if (this.lastCursorWorldPos && this.isEraserModeActive()) {
+    if (this.lastCursorWorldPos && this.isTrenchBrushEraserActive()) {
       this.updateEraserRing(this.lastCursorWorldPos.x, this.lastCursorWorldPos.z);
     }
     return this.brush.eraserRadius;
@@ -825,10 +871,10 @@ export class SandboxEditor {
   }
 
   /**
-   * Shift + Left-Click shortcut: removes the entire connected TrenchLine under cursor.
+   * Removes the entire connected TrenchLine closest to (wx, wz) within a strict radius.
    */
-  public eraseWholeTrenchLineAt(wx: number, wz: number): string | null {
-    const threshold = Math.max(24, this.brush.eraserRadius + 10);
+  public eraseWholeTrenchLineAt(wx: number, wz: number, maxDist?: number): string | null {
+    const threshold = maxDist ?? Math.max(22, this.brush.eraserRadius + 6);
     let bestIsl: IslandSpec | null = null;
     let bestIdx = -1;
     let bestDist = threshold;
@@ -851,6 +897,152 @@ export class SandboxEditor {
       return `已整条删除 ${removed.label}（${removed.totalLength}m）`;
     }
     return null;
+  }
+
+  /**
+   * Screen-space marquee box deletion filtered strictly by `brush.eraseTarget`.
+   * Only entities matching `eraseTarget` whose projected positions fall inside the box are removed.
+   * `all_units` removes all units inside the box while preserving islands!
+   */
+  public eraseInScreenBox(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    camera: THREE.Camera,
+    viewportW: number,
+    viewportH: number
+  ): { count: number; msg: string } {
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
+    const target = this.brush.eraseTarget;
+    const proj = new THREE.Vector3();
+
+    const isInside = (wx: number, wz: number, extraY = 3): boolean => {
+      const wy = Math.max(0.5, this.terrain.getTerrainHeight(wx, wz)) + extraY;
+      proj.set(wx, wy, wz).project(camera);
+      if (proj.z < -1 || proj.z > 1) return false;
+      const sx = (proj.x * 0.5 + 0.5) * viewportW;
+      const sy = (-proj.y * 0.5 + 0.5) * viewportH;
+      return sx >= minX && sx <= maxX && sy >= minY && sy <= maxY;
+    };
+
+    const match = (kind: SandboxEraseTarget) => target === 'all_units' || target === kind;
+
+    let removedCount = 0;
+    let removedTrenchMeters = 0;
+
+    if (target === 'island') {
+      const before = this.map.islands.length;
+      this.map.islands = this.map.islands.filter((isl) => !isInside(isl.x, isl.z, 12));
+      removedCount = before - this.map.islands.length;
+      if (removedCount > 0) {
+        this.saveMap();
+        this.rebuildSpawnMarkers();
+        return { count: removedCount, msg: `框选删除了 ${removedCount} 座岛屿` };
+      }
+      return { count: 0, msg: '框选范围内没有岛屿中心' };
+    }
+
+    if (match('preset_ship') && this.map.presetShips) {
+      const before = this.map.presetShips.length;
+      this.map.presetShips = this.map.presetShips.filter((ps) => !isInside(ps.x, ps.z, 6));
+      removedCount += before - this.map.presetShips.length;
+    }
+
+    for (const isl of this.map.islands) {
+      if (match('battery')) {
+        const before = isl.coastalBatteries.length;
+        isl.coastalBatteries = isl.coastalBatteries.filter((cb) => !isInside(cb.x, cb.z, 6));
+        removedCount += before - isl.coastalBatteries.length;
+      }
+
+      if (match('airfield')) {
+        if (isl.airfield && isInside(isl.airfield.x, isl.airfield.z, 5)) {
+          isl.airfield = undefined;
+          removedCount++;
+        }
+        if (isl.airfields) {
+          const before = isl.airfields.length;
+          isl.airfields = isl.airfields.filter((af) => !isInside(af.x, af.z, 5));
+          removedCount += before - isl.airfields.length;
+        }
+      }
+
+      if (match('capture_point')) {
+        const before = isl.capturePoints.length;
+        isl.capturePoints = isl.capturePoints.filter((cp) => !isInside(cp.x, cp.z, 15));
+        removedCount += before - isl.capturePoints.length;
+      }
+
+      if (match('bunker') && isl.fortifications) {
+        const before = isl.fortifications.length;
+        isl.fortifications = isl.fortifications.filter((f) => {
+          if (f.type === 'trench') return true;
+          return !isInside(f.x, f.z, 3);
+        });
+        removedCount += before - isl.fortifications.length;
+      }
+
+      if (match('trench')) {
+        if (isl.fortifications) {
+          const nextForts = [];
+          for (const f of isl.fortifications) {
+            if (f.type === 'trench' && isInside(f.x, f.z, 2)) {
+              removedCount++;
+              removedTrenchMeters += Math.round(f.length ?? 62);
+            } else {
+              nextForts.push(f);
+            }
+          }
+          isl.fortifications = nextForts;
+        }
+        if (isl.trenchLines) {
+          const nextLines: TrenchLineSpec[] = [];
+          for (const tl of isl.trenchLines) {
+            const hitLine = tl.points.some((p) => isInside(p.x, p.z, 2));
+            if (hitLine) {
+              removedCount++;
+              removedTrenchMeters += tl.totalLength;
+            } else {
+              nextLines.push(tl);
+            }
+          }
+          isl.trenchLines = nextLines;
+        }
+      }
+
+      if (match('garrison')) {
+        const before = isl.initialGarrison.length;
+        isl.initialGarrison = isl.initialGarrison.filter((g) => !isInside(g.x, g.z, 3));
+        removedCount += before - isl.initialGarrison.length;
+      }
+    }
+
+    if (removedCount > 0) {
+      this.saveMap();
+      this.rebuildSpawnMarkers();
+      const targetLabels: Record<SandboxEraseTarget, string> = {
+        all_units: '单位',
+        trench: '条战壕',
+        battery: '座岸防炮',
+        airfield: '座机场',
+        capture_point: '个据点',
+        bunker: '座碉堡/高炮',
+        garrison: '支陆军',
+        preset_ship: '艘预设舰船',
+        island: '座岛屿',
+      };
+      const extra = removedTrenchMeters > 0 ? `（含战壕 ${removedTrenchMeters}m）` : '';
+      return {
+        count: removedCount,
+        msg: `框选清除了 ${removedCount} ${targetLabels[target]}${extra}`,
+      };
+    }
+
+    return { count: 0, msg: '框选范围内没有匹配的单位' };
   }
 
   private getContourBrushSignature(): string {
@@ -1029,7 +1221,7 @@ export class SandboxEditor {
       return;
     }
 
-    if (this.isEraserModeActive()) {
+    if (this.isTrenchBrushEraserActive()) {
       this.cursorRing.visible = false;
       this.clearContourPreview();
       this.updateEraserRing(worldPos.x, worldPos.z);
@@ -1055,6 +1247,9 @@ export class SandboxEditor {
     } else if (this.brush.tool === 'spawn_blue') {
       scale = 3.2;
       color = 0x38bdf8;
+    } else if (this.isBoxEraseActive()) {
+      scale = 1.15;
+      color = 0xef4444;
     } else if (this.isContourModeActive() || this.isFreehandTrenchMode()) {
       scale = 0.85;
       color = this.brush.fleet === 'teamA' ? 0xff6b4a : 0x38bdf8;
@@ -1340,24 +1535,34 @@ export class SandboxEditor {
     }
 
     if (b.tool === 'erase') {
-      if (shiftKey) {
-        const wholeMsg = this.eraseWholeTrenchLineAt(x, z);
-        if (wholeMsg) {
-          this.rebuildSpawnMarkers();
-          return wholeMsg;
+      // 1. Dedicated Trench Circular Brush mode: strictly erases trenches inside circle (never nearby other units!)
+      if (this.isTrenchBrushEraserActive()) {
+        if (shiftKey) {
+          const wholeMsg = this.eraseWholeTrenchLineAt(x, z, Math.max(20, b.eraserRadius + 6));
+          if (wholeMsg) {
+            this.rebuildSpawnMarkers();
+            return wholeMsg;
+          }
+          return '红圈范围内没有战壕';
         }
+        const trenchErase = this.eraseTrenchesAtCircle(x, z, true);
+        if (trenchErase.changed) {
+          this.rebuildSpawnMarkers();
+          return trenchErase.removedMeters > 0
+            ? `已擦除战壕 ${trenchErase.removedMeters}m`
+            : '已擦除战壕片段';
+        }
+        return '红圈范围内没有战壕';
       }
-      const trenchErase = this.eraseTrenchesAtCircle(x, z, true);
-      if (trenchErase.changed) {
+
+      // 2. Filtered Click Erase (strictly matches `b.eraseTarget` and picks the closest item within tight radius)
+      const removed = this.eraseNearestMatchingAt(x, z, b.eraseTarget);
+      if (removed) {
+        this.saveMap();
         this.rebuildSpawnMarkers();
-        return trenchErase.removedMeters > 0
-          ? `已擦除战壕 ${trenchErase.removedMeters}m`
-          : '已擦除战壕片段';
+        return `已删除 ${removed}`;
       }
-      const removed = this.eraseNearestAt(x, z);
-      this.saveMap();
-      this.rebuildSpawnMarkers();
-      return removed ? `已删除 ${removed}` : '附近没有可删除的地图元素';
+      return '点击位置没有匹配的单位';
     }
 
     // Freehand / contour trench tools require existing land terrain (do not auto-spawn islands on water)
@@ -1604,55 +1809,111 @@ export class SandboxEditor {
     return '';
   }
 
-  private eraseNearestAt(x: number, z: number): string | null {
-    const threshold = 180;
-    if (this.map.presetShips && this.map.presetShips.length > 0) {
-      const pIdx = this.map.presetShips.findIndex((p) => Math.hypot(p.x - x, p.z - z) < threshold);
-      if (pIdx >= 0) {
-        const removed = this.map.presetShips.splice(pIdx, 1)[0];
-        const meta = SHIP_CATALOG.find((s) => s.classId === removed.classId);
-        return `预设舰船 ${meta?.nameCn ?? removed.classId}`;
+  /**
+   * Strictly deletes ONLY the single closest item matching `target` within a tight click radius.
+   * Never accidentally deletes islands unless `target === 'island'`, and never grabs distant unrelated units.
+   */
+  private eraseNearestMatchingAt(x: number, z: number, target: SandboxEraseTarget): string | null {
+    const match = (kind: SandboxEraseTarget) => target === 'all_units' || target === kind;
+    let bestDist = Infinity;
+    let bestRemove: (() => string) | null = null;
+
+    const consider = (dist: number, maxR: number, removeFn: () => string) => {
+      if (dist <= maxR && dist < bestDist) {
+        bestDist = dist;
+        bestRemove = removeFn;
+      }
+    };
+
+    if (target === 'island') {
+      for (let i = 0; i < this.map.islands.length; i++) {
+        const isl = this.map.islands[i];
+        const d = Math.hypot(isl.x - x, isl.z - z);
+        consider(d, isl.avoidRadius * 0.72, () => this.map.islands.splice(i, 1)[0].name);
+      }
+      return bestRemove ? (bestRemove as () => string)() : null;
+    }
+
+    if (match('preset_ship') && this.map.presetShips) {
+      for (let i = 0; i < this.map.presetShips.length; i++) {
+        const p = this.map.presetShips[i];
+        consider(Math.hypot(p.x - x, p.z - z), 95, () => {
+          const removed = this.map.presetShips!.splice(i, 1)[0];
+          const meta = SHIP_CATALOG.find((s) => s.classId === removed.classId);
+          return `预设舰船 ${meta?.nameCn ?? removed.classId}`;
+        });
       }
     }
+
     for (const isl of this.map.islands) {
-      const cbIdx = isl.coastalBatteries.findIndex((c) => Math.hypot(c.x - x, c.z - z) < threshold);
-      if (cbIdx >= 0) return isl.coastalBatteries.splice(cbIdx, 1)[0].label;
-
-      if (isl.airfield && Math.hypot(isl.airfield.x - x, isl.airfield.z - z) < threshold + 60) {
-        const name = isl.airfield.label;
-        isl.airfield = undefined;
-        return name;
-      }
-      if (isl.airfields) {
-        const afIdx = isl.airfields.findIndex((a) => Math.hypot(a.x - x, a.z - z) < threshold + 60);
-        if (afIdx >= 0) return isl.airfields.splice(afIdx, 1)[0].label;
+      if (match('battery')) {
+        for (let i = 0; i < isl.coastalBatteries.length; i++) {
+          const c = isl.coastalBatteries[i];
+          consider(Math.hypot(c.x - x, c.z - z), 55, () => isl.coastalBatteries.splice(i, 1)[0].label);
+        }
       }
 
-      if (isl.fortifications) {
-        const fIdx = isl.fortifications.findIndex((f) => Math.hypot(f.x - x, f.z - z) < threshold);
-        if (fIdx >= 0) return isl.fortifications.splice(fIdx, 1)[0].label;
+      if (match('airfield')) {
+        if (isl.airfield) {
+          const af = isl.airfield;
+          consider(Math.hypot(af.x - x, af.z - z), 115, () => {
+            const name = af.label;
+            isl.airfield = undefined;
+            return name;
+          });
+        }
+        if (isl.airfields) {
+          for (let i = 0; i < isl.airfields.length; i++) {
+            const a = isl.airfields[i];
+            consider(Math.hypot(a.x - x, a.z - z), 115, () => isl.airfields!.splice(i, 1)[0].label);
+          }
+        }
       }
 
-      const cpIdx = isl.capturePoints.findIndex((c) => Math.hypot(c.x - x, c.z - z) < threshold + 40);
-      if (cpIdx >= 0) return `据点 [${isl.capturePoints.splice(cpIdx, 1)[0].code}]`;
+      if (match('capture_point')) {
+        for (let i = 0; i < isl.capturePoints.length; i++) {
+          const c = isl.capturePoints[i];
+          consider(Math.hypot(c.x - x, c.z - z), 75, () => `据点 [${isl.capturePoints.splice(i, 1)[0].code}]`);
+        }
+      }
 
-      const gIdx = isl.initialGarrison.findIndex((g) => Math.hypot(g.x - x, g.z - z) < threshold);
-      if (gIdx >= 0) return isl.initialGarrison.splice(gIdx, 1)[0].label;
+      if (match('bunker') && isl.fortifications) {
+        for (let i = 0; i < isl.fortifications.length; i++) {
+          const f = isl.fortifications[i];
+          if (f.type === 'trench') continue;
+          consider(Math.hypot(f.x - x, f.z - z), 48, () => isl.fortifications!.splice(i, 1)[0].label);
+        }
+      }
 
-      const bIdx = isl.beaches.findIndex((b) => Math.hypot(b.x - x, b.z - z) < threshold);
-      if (bIdx >= 0) {
-        isl.beaches.splice(bIdx, 1);
-        return '登陆滩头点';
+      if (match('trench')) {
+        if (isl.trenchLines) {
+          for (let i = 0; i < isl.trenchLines.length; i++) {
+            const tl = isl.trenchLines[i];
+            const d = distancePointToTrenchLine(tl, x, z);
+            consider(d, 30, () => {
+              const removed = isl.trenchLines!.splice(i, 1)[0];
+              return `${removed.label}（${removed.totalLength}m）`;
+            });
+          }
+        }
+        if (isl.fortifications) {
+          for (let i = 0; i < isl.fortifications.length; i++) {
+            const f = isl.fortifications[i];
+            if (f.type !== 'trench') continue;
+            consider(Math.hypot(f.x - x, f.z - z), 46, () => isl.fortifications!.splice(i, 1)[0].label);
+          }
+        }
+      }
+
+      if (match('garrison')) {
+        for (let i = 0; i < isl.initialGarrison.length; i++) {
+          const g = isl.initialGarrison[i];
+          consider(Math.hypot(g.x - x, g.z - z), 46, () => isl.initialGarrison.splice(i, 1)[0].label);
+        }
       }
     }
 
-    // If clicked near an island center with nothing closer, remove the island itself
-    const islIdx = this.map.islands.findIndex((i) => Math.hypot(i.x - x, i.z - z) < i.avoidRadius * 0.65);
-    if (islIdx >= 0) {
-      return this.map.islands.splice(islIdx, 1)[0].name;
-    }
-
-    return null;
+    return bestRemove ? (bestRemove as () => string)() : null;
   }
 
   public getTotalTrenchMeters(): number {

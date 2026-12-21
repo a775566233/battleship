@@ -9,7 +9,7 @@ import {
   ShipClassId,
   ShipDeploymentPose,
 } from '../types';
-import { BattleConfig } from '../config/battleConfig';
+import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { SHIP_CATALOG } from '../config/ships';
 
 const LOCAL_SAVES_KEY = 'battleship_local_saves_v1';
@@ -349,4 +349,117 @@ export function extractPresetConfig(payload: SavedConfigPayload | null | undefin
     return JSON.parse(JSON.stringify(raw)) as BattleConfig;
   }
   return null;
+}
+
+// ===== Save File Download / Upload (.json) =====
+export interface SaveFileEnvelope {
+  format: 'battleship_save_v1';
+  name: string;
+  mode: SaveKind;
+  description: string;
+  exportedAt: string;
+  payload: SavedConfigPayload;
+}
+
+export function downloadSaveFile(
+  name: string,
+  mode: SaveKind,
+  description: string,
+  payload: SavedConfigPayload
+): string {
+  const cleanName = (name || '战舰存档').trim();
+  const envelope: SaveFileEnvelope = {
+    format: 'battleship_save_v1',
+    name: cleanName,
+    mode,
+    description: (description || '').trim(),
+    exportedAt: new Date().toISOString(),
+    payload,
+  };
+  const json = JSON.stringify(envelope, null, 2);
+  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const safeFile = cleanName.replace(/[\\/:*?"<>|]+/g, '_').slice(0, 64) || 'battleship_save';
+  const fileName = safeFile.endsWith('.json') ? safeFile : `${safeFile}.json`;
+
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return fileName;
+}
+
+export function parseSaveFileText(
+  rawText: string,
+  fallbackName = '导入存档'
+): { name: string; mode: SaveKind; description: string; payload: SavedConfigPayload } {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error('文件格式无效，请选择正确的存档文件');
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('存档文件内容无效');
+  }
+
+  const baseFallback = fallbackName.replace(/\.json$/i, '').trim() || '导入存档';
+
+  // 1. Standard SaveFileEnvelope
+  if (parsed.format === 'battleship_save_v1' && parsed.payload && typeof parsed.payload === 'object') {
+    const mode: SaveKind = ['demo', 'pvp', 'sandbox', 'preset'].includes(parsed.mode)
+      ? parsed.mode
+      : parsed.payload.mode || 'sandbox';
+    return {
+      name: String(parsed.name || baseFallback).trim() || baseFallback,
+      mode,
+      description: String(parsed.description || '').trim(),
+      payload: parsed.payload as SavedConfigPayload,
+    };
+  }
+
+  // 2. Direct SavedConfigPayload
+  if (
+    ('mapId' in parsed || 'sandboxMap' in parsed || 'battleConfig' in parsed || 'rosterA' in parsed) &&
+    typeof parsed.version === 'number'
+  ) {
+    const mode: SaveKind = ['demo', 'pvp', 'sandbox', 'preset'].includes(parsed.mode)
+      ? parsed.mode
+      : parsed.sandboxMap
+      ? 'sandbox'
+      : 'demo';
+    return {
+      name: String(parsed.presetName || parsed.sandboxMap?.name || baseFallback).trim() || baseFallback,
+      mode,
+      description: '',
+      payload: parsed as SavedConfigPayload,
+    };
+  }
+
+  // 3. Raw MapConfig (sandbox map JSON)
+  if (Array.isArray(parsed.islands)) {
+    const mapCfg = parsed as MapConfig;
+    mapCfg.id = 'sandbox';
+    const payload: SavedConfigPayload = {
+      version: 1,
+      mode: 'sandbox',
+      mapId: 'sandbox',
+      roster: { teamA: [], teamB: [] },
+      shipOverrides: {},
+      airfieldOverrides: {},
+      battleConfig: (mapCfg.defaultPreset as BattleConfig | undefined) ?? DEFAULT_BATTLE_CONFIG,
+      sandboxMap: mapCfg,
+    };
+    return {
+      name: String(mapCfg.name || baseFallback).trim() || baseFallback,
+      mode: 'sandbox',
+      description: String(mapCfg.subtitle || '').trim(),
+      payload,
+    };
+  }
+
+  throw new Error('无法识别的存档文件格式');
 }

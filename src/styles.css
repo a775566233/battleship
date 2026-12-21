@@ -2860,3 +2860,8 @@ body {
   background: rgba(56, 152, 224, 0.20);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
+.rts-marquee-box.erase-mode {
+  border: 1.5px solid rgba(239, 68, 68, 0.95);
+  background: rgba(239, 68, 68, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(254, 202, 202, 0.25);
+}

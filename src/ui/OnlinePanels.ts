@@ -63,11 +63,13 @@ import {
   createLocalSave,
   DEFAULT_PVP_LIMITS,
   deleteLocalSave,
+  downloadSaveFile,
   extractPresetConfig,
   getShipCategory,
   getShipTons,
   listLocalPresets,
   listLocalSaves,
+  parseSaveFileText,
   PVP_EXTRA_UNITS,
   updateLocalSave,
   validateRosterLimits,
@@ -723,6 +725,7 @@ export class OnlinePanels {
     let serverLoaded = false;
     let generatedCode: ExportCodeRecord | null = null;
     let fetchedExport: ExportCodeRecord | null = null;
+    let uploadedSave: { name: string; mode: SaveKind; description: string; payload: SavedConfigPayload } | null = null;
 
     const loadServerList = async () => {
       if (!this.client.isLoggedIn()) return;
@@ -751,7 +754,14 @@ export class OnlinePanels {
       if (activeTab === 'local') {
         bodyHtml = `
           <div class="online-box">
-            <div class="online-box-title">💻 本地存档</div>
+            <div class="online-box-title">
+              <span>💻 本地存档</span>
+              <div style="display:flex;gap:6px">
+                <button class="ctrl-btn" id="loc-import-file-btn" style="padding:4px 10px;font-size:12px">⬆ 上传文件</button>
+                <button class="ctrl-btn" id="loc-export-cur-btn" style="padding:4px 10px;font-size:12px">⬇ 导出当前</button>
+                <input id="loc-import-file-input" type="file" accept=".json,application/json" style="display:none" />
+              </div>
+            </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <input id="loc-save-name" class="online-input" placeholder="输入存档名称" style="flex:1;min-width:180px" />
               <input id="loc-save-desc" class="online-input" placeholder="备注（可选）" style="flex:1;min-width:160px" />
@@ -773,6 +783,7 @@ export class OnlinePanels {
                     </div>
                     <div style="display:flex;gap:6px">
                       <button class="ctrl-btn" data-loc-load="${s.id}">📂 加载</button>
+                      <button class="ctrl-btn" data-loc-export="${s.id}" title="导出为文件">⬇ 导出</button>
                       <button class="ctrl-btn" data-loc-over="${s.id}">覆盖</button>
                       <button class="rm-btn" data-loc-del="${s.id}" title="删除">×</button>
                     </div>
@@ -819,6 +830,7 @@ export class OnlinePanels {
                       </div>
                       <div style="display:flex;gap:6px">
                         <button class="ctrl-btn" data-srv-load="${s.id}">📂 加载</button>
+                        <button class="ctrl-btn" data-srv-export="${s.id}" title="导出为文件">⬇ 导出</button>
                         <button class="ctrl-btn" data-srv-over="${s.id}">覆盖</button>
                         <button class="rm-btn" data-srv-del="${s.id}" title="删除">×</button>
                       </div>
@@ -829,9 +841,36 @@ export class OnlinePanels {
             </div>`;
         }
       } else {
-        // Export & Import Code Tab
+        // Export & Import Tab (File Download/Upload + Share Codes)
         bodyHtml = `
           <div class="online-box">
+            <div class="online-box-title">📁 文件导出与上传</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <input id="file-exp-name" class="online-input" placeholder="文件名称（可选）" style="flex:1;min-width:160px" />
+              <button class="primary-restart" id="file-exp-btn" style="padding:7px 14px;font-size:13px">⬇ 下载存档文件</button>
+              <button class="ctrl-btn" id="file-imp-btn" style="padding:7px 14px;font-size:13px">⬆ 上传存档文件</button>
+              <input id="file-imp-input" type="file" accept=".json,application/json" style="display:none" />
+            </div>
+            ${
+              uploadedSave
+                ? `
+              <div class="online-list-row" style="margin-top:10px;flex-direction:column;align-items:stretch;gap:8px">
+                <div>
+                  <strong style="color:#fde68a">${uploadedSave.name}</strong>
+                  <span class="cat-pill">${modeBadge(uploadedSave.mode)}</span>
+                  <div style="font-size:11.5px;color:#9cb8d4;margin-top:3px">${uploadedSave.description || '已读取存档文件'}</div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="primary-restart" id="file-apply-now-btn" style="padding:6px 12px;font-size:12.5px">▶ 直接加载</button>
+                  <button class="ctrl-btn" id="file-save-local-btn">💻 保存到本地</button>
+                  <button class="ctrl-btn" id="file-save-server-btn" ${isLoggedIn ? '' : 'disabled title="请先登录"'}>☁ 保存到云端</button>
+                </div>
+              </div>`
+                : ''
+            }
+          </div>
+
+          <div class="online-box" style="margin-top:12px">
             <div class="online-box-title">📤 生成导出码</div>
             ${
               isLoggedIn
@@ -892,7 +931,7 @@ export class OnlinePanels {
             <div class="online-tabs">
               <button class="online-tab ${activeTab === 'local' ? 'active' : ''}" data-stab="local">💻 本地存档 (${localList.length})</button>
               <button class="online-tab ${activeTab === 'server' ? 'active' : ''}" data-stab="server">☁ 云端存档 ${isLoggedIn ? `(${serverUsed}/${serverMax})` : ''}</button>
-              <button class="online-tab ${activeTab === 'export' ? 'active' : ''}" data-stab="export">📤 导出码</button>
+              <button class="online-tab ${activeTab === 'export' ? 'active' : ''}" data-stab="export">📤 导出 / 上传</button>
             </div>
 
             ${bodyHtml}
@@ -917,13 +956,52 @@ export class OnlinePanels {
       });
 
       // Local save handlers
+      this.hostEl.querySelector('#loc-export-cur-btn')?.addEventListener('click', () => {
+        const name = (this.hostEl.querySelector('#loc-save-name') as HTMLInputElement | null)?.value.trim() || '战舰存档';
+        const desc = (this.hostEl.querySelector('#loc-save-desc') as HTMLInputElement | null)?.value.trim() || '';
+        const fileName = downloadSaveFile(name, this.callbacks.getCurrentMode(), desc, this.callbacks.getCurrentPayload());
+        statusMsg = `已导出存档文件「${fileName}」`;
+        statusErr = false;
+        render();
+      });
+
+      const locFileInput = this.hostEl.querySelector('#loc-import-file-input') as HTMLInputElement | null;
+      this.hostEl.querySelector('#loc-import-file-btn')?.addEventListener('click', () => locFileInput?.click());
+      locFileInput?.addEventListener('change', async () => {
+        const file = locFileInput.files?.[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const parsed = parseSaveFileText(text, file.name);
+          createLocalSave(parsed.name, parsed.mode, parsed.description, parsed.payload);
+          statusMsg = `已导入存档「${parsed.name}」到本地列表`;
+          statusErr = false;
+        } catch (e: any) {
+          statusMsg = e.message || '导入失败';
+          statusErr = true;
+        }
+        locFileInput.value = '';
+        render();
+      });
+
       this.hostEl.querySelector('#loc-save-btn')?.addEventListener('click', () => {
         const name = (this.hostEl.querySelector('#loc-save-name') as HTMLInputElement).value.trim() || `本地存档 ${new Date().toLocaleTimeString()}`;
         const desc = (this.hostEl.querySelector('#loc-save-desc') as HTMLInputElement).value.trim();
         createLocalSave(name, this.callbacks.getCurrentMode(), desc, this.callbacks.getCurrentPayload());
-        statusMsg = `已保存到本地浏览器栏位「${name}」`;
+        statusMsg = `已保存到本地存档「${name}」`;
         statusErr = false;
         render();
+      });
+
+      this.hostEl.querySelectorAll('[data-loc-export]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = (b as HTMLElement).dataset.locExport!;
+          const found = listLocalSaves().find((x) => x.id === id);
+          if (found) {
+            const fileName = downloadSaveFile(found.name, found.mode, found.description, found.payload);
+            this.showToast(`已下载 ${fileName}`);
+          }
+        });
       });
 
       this.hostEl.querySelectorAll('[data-loc-load]').forEach((b) => {
@@ -952,8 +1030,12 @@ export class OnlinePanels {
 
       this.hostEl.querySelectorAll('[data-loc-del]').forEach((b) => {
         b.addEventListener('click', () => {
-          deleteLocalSave((b as HTMLElement).dataset.locDel!);
-          statusMsg = '已删除本地存档';
+          const id = (b as HTMLElement).dataset.locDel!;
+          const found = listLocalSaves().find((x) => x.id === id);
+          const name = found ? `「${found.name}」` : '该存档';
+          if (!window.confirm(`确定要删除本地存档${name}吗？删除后无法恢复。`)) return;
+          deleteLocalSave(id);
+          statusMsg = `已删除本地存档${name}`;
           statusErr = false;
           render();
         });
@@ -997,6 +1079,24 @@ export class OnlinePanels {
         });
       });
 
+      this.hostEl.querySelectorAll('[data-srv-export]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = Number((b as HTMLElement).dataset.srvExport);
+          const found = serverSlots.find((x) => x.id === id);
+          if (found) {
+            try {
+              const payload = JSON.parse(found.payloadJson) as SavedConfigPayload;
+              const fileName = downloadSaveFile(found.name, found.mode, found.description, payload);
+              this.showToast(`已下载 ${fileName}`);
+            } catch {
+              statusMsg = '存档数据解析失败';
+              statusErr = true;
+              render();
+            }
+          }
+        });
+      });
+
       this.hostEl.querySelectorAll('[data-srv-over]').forEach((b) => {
         b.addEventListener('click', async () => {
           const id = Number((b as HTMLElement).dataset.srvOver);
@@ -1018,9 +1118,12 @@ export class OnlinePanels {
       this.hostEl.querySelectorAll('[data-srv-del]').forEach((b) => {
         b.addEventListener('click', async () => {
           const id = Number((b as HTMLElement).dataset.srvDel);
+          const found = serverSlots.find((x) => x.id === id);
+          const name = found ? `「${found.name}」` : '该存档';
+          if (!window.confirm(`确定要删除云端存档${name}吗？删除后无法恢复。`)) return;
           try {
             await this.client.deleteServerSave(id);
-            statusMsg = '已删除服务器存档';
+            statusMsg = `已删除云端存档${name}`;
             statusErr = false;
             await loadServerList();
           } catch (e: any) {
@@ -1029,6 +1132,67 @@ export class OnlinePanels {
             render();
           }
         });
+      });
+
+      // File Download & Upload handlers (Export tab)
+      this.hostEl.querySelector('#file-exp-btn')?.addEventListener('click', () => {
+        const name = (this.hostEl.querySelector('#file-exp-name') as HTMLInputElement | null)?.value.trim() || '战舰存档';
+        const fileName = downloadSaveFile(name, this.callbacks.getCurrentMode(), '', this.callbacks.getCurrentPayload());
+        statusMsg = `已导出存档文件「${fileName}」`;
+        statusErr = false;
+        render();
+      });
+
+      const expFileInput = this.hostEl.querySelector('#file-imp-input') as HTMLInputElement | null;
+      this.hostEl.querySelector('#file-imp-btn')?.addEventListener('click', () => expFileInput?.click());
+      expFileInput?.addEventListener('change', async () => {
+        const file = expFileInput.files?.[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          uploadedSave = parseSaveFileText(text, file.name);
+          statusMsg = `已读取存档文件「${uploadedSave.name}」`;
+          statusErr = false;
+        } catch (e: any) {
+          uploadedSave = null;
+          statusMsg = e.message || '读取失败';
+          statusErr = true;
+        }
+        expFileInput.value = '';
+        render();
+      });
+
+      this.hostEl.querySelector('#file-apply-now-btn')?.addEventListener('click', () => {
+        if (!uploadedSave) return;
+        this.callbacks.applyLoadedPayload(uploadedSave.payload, `文件「${uploadedSave.name}」`);
+        this.closeModal();
+      });
+
+      this.hostEl.querySelector('#file-save-local-btn')?.addEventListener('click', () => {
+        if (!uploadedSave) return;
+        createLocalSave(uploadedSave.name, uploadedSave.mode, uploadedSave.description, uploadedSave.payload);
+        statusMsg = `已将「${uploadedSave.name}」保存到本地存档`;
+        statusErr = false;
+        render();
+      });
+
+      this.hostEl.querySelector('#file-save-server-btn')?.addEventListener('click', async () => {
+        if (!uploadedSave) return;
+        try {
+          await this.client.createServerSave(
+            uploadedSave.name,
+            uploadedSave.mode,
+            uploadedSave.description,
+            uploadedSave.payload
+          );
+          statusMsg = `已将「${uploadedSave.name}」保存到云端存档`;
+          statusErr = false;
+          await loadServerList();
+        } catch (e: any) {
+          statusMsg = e.message;
+          statusErr = true;
+          render();
+        }
       });
 
       // Export & Import code handlers

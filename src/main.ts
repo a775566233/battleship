@@ -154,6 +154,9 @@ class NavalBattleSimulation {
   private sandboxErasingActive = false;
   private sandboxErasedAny = false;
   private sandboxErasedMeters = 0;
+  private sandboxBoxErasing = false;
+  private sandboxBoxEraseMoved = false;
+  private sandboxBoxEraseStart = { x: 0, y: 0 };
   private commanderA = new FleetCommander('teamA');
   private commanderB = new FleetCommander('teamB');
   private tacticTextA = '战列线机动';
@@ -524,11 +527,18 @@ class NavalBattleSimulation {
             return;
           }
         }
-        if (this.sandbox.isEraserModeActive() && !e.shiftKey) {
+        if (this.sandbox.isTrenchBrushEraserActive() && !e.shiftKey) {
           this.sandboxErasingActive = true;
           this.sandboxErasedAny = false;
           this.sandboxErasedMeters = 0;
           this.sandbox.resetEraserThrottle();
+          this.controls.enabled = false;
+          return;
+        }
+        if (this.sandbox.isBoxEraseActive()) {
+          this.sandboxBoxErasing = true;
+          this.sandboxBoxEraseMoved = false;
+          this.sandboxBoxEraseStart = { x: e.clientX, y: e.clientY };
           this.controls.enabled = false;
           return;
         }
@@ -591,6 +601,38 @@ class NavalBattleSimulation {
             erasedMeters > 0 ? `已擦除战壕 ${erasedMeters}m` : '已擦除战壕片段',
             this.sandbox.map.defaultPresetName
           );
+          return;
+        }
+      }
+      if (this.sandboxBoxErasing) {
+        const wasMoved = this.sandboxBoxEraseMoved;
+        const startX = this.sandboxBoxEraseStart.x;
+        const startY = this.sandboxBoxEraseStart.y;
+        this.sandboxBoxErasing = false;
+        this.sandboxBoxEraseMoved = false;
+        this.rtsMarqueeEl.style.display = 'none';
+        this.rtsMarqueeEl.classList.remove('erase-mode');
+        this.controls.enabled = true;
+        if (wasMoved && this.sandbox.active) {
+          const res = this.sandbox.eraseInScreenBox(
+            startX,
+            startY,
+            e.clientX,
+            e.clientY,
+            this.camera,
+            window.innerWidth,
+            window.innerHeight
+          );
+          if (res.count > 0) {
+            this.refreshSandboxScene(res.msg);
+          } else {
+            this.hud.showSandboxPanel(
+              this.sandbox.brush,
+              this.sandbox.getStatsSummary(),
+              res.msg,
+              this.sandbox.map.defaultPresetName
+            );
+          }
           return;
         }
       }
@@ -747,6 +789,24 @@ class NavalBattleSimulation {
         }
         return;
       }
+      if (this.sandboxBoxErasing) {
+        const dx = e.clientX - this.sandboxBoxEraseStart.x;
+        const dy = e.clientY - this.sandboxBoxEraseStart.y;
+        if (!this.sandboxBoxEraseMoved && Math.hypot(dx, dy) > 6) {
+          this.sandboxBoxEraseMoved = true;
+        }
+        if (this.sandboxBoxEraseMoved) {
+          const left = Math.min(this.sandboxBoxEraseStart.x, e.clientX);
+          const top = Math.min(this.sandboxBoxEraseStart.y, e.clientY);
+          this.rtsMarqueeEl.classList.add('erase-mode');
+          this.rtsMarqueeEl.style.display = 'block';
+          this.rtsMarqueeEl.style.left = `${left}px`;
+          this.rtsMarqueeEl.style.top = `${top}px`;
+          this.rtsMarqueeEl.style.width = `${Math.abs(dx)}px`;
+          this.rtsMarqueeEl.style.height = `${Math.abs(dy)}px`;
+        }
+        return;
+      }
       if (this.ecoDraggingId && this.ecoDeployActive) {
         const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
         if (hit && isInsideDeploymentZone(this.rts.deployFleet, hit.x, hit.z, this.rts.activeDeployZones)) {
@@ -808,7 +868,7 @@ class NavalBattleSimulation {
     this.renderer.domElement.addEventListener(
       'wheel',
       (e) => {
-        if (this.sandbox.isEraserModeActive() && e.shiftKey) {
+        if (this.sandbox.isTrenchBrushEraserActive() && e.shiftKey) {
           e.preventDefault();
           e.stopPropagation();
           const delta = e.deltaY < 0 ? 2 : -2;
@@ -868,7 +928,7 @@ class NavalBattleSimulation {
           return;
         }
       }
-      if (this.sandbox.isEraserModeActive()) {
+      if (this.sandbox.isTrenchBrushEraserActive()) {
         if (e.key === '[' || e.key === ']') {
           const rad = this.sandbox.adjustEraserRadius(e.key === '[' ? -2 : 2);
           this.hud.showSandboxPanel(

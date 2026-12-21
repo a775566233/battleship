@@ -36,7 +36,12 @@ import {
 import { getMapConfig, MAP_CATALOG } from '../config/maps';
 import { AmphibiousSummary } from '../simulation/AmphibiousSystem';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
-import { SandboxBrushOptions, SandboxTool } from '../sandbox/SandboxEditor';
+import {
+  SandboxBrushOptions,
+  SandboxEraseTarget,
+  SandboxTool,
+  SandboxTrenchEraseMode,
+} from '../sandbox/SandboxEditor';
 import { createLocalPreset, listLocalPresets } from '../services/StorageManager';
 import { XRayPanel } from './XRayPanel';
 
@@ -748,9 +753,42 @@ export class BattleHUD {
         }
       `;
     } else if (brush.tool === 'erase') {
+      const isTrenchTarget = brush.eraseTarget === 'trench';
+      const isBrush = isTrenchTarget && brush.trenchEraseMode === 'brush';
       detailHtml = `
-        <div class="sb-field"><span>橡皮擦半径 (m)</span><input type="number" id="sb-er-r" min="5" max="40" step="2" value="${brush.eraserRadius}" style="width:68px" /></div>
-        <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">左键拖拽擦除战壕 · Shift+点击整条删除 · Shift+滚轮或 [ ] 调半径</div>
+        <div class="sb-field"><span>清除目标</span>
+          <select id="sb-er-tgt">
+            <option value="all_units" ${brush.eraseTarget === 'all_units' ? 'selected' : ''}>所有单位（不含岛屿）</option>
+            <option value="trench" ${brush.eraseTarget === 'trench' ? 'selected' : ''}>战壕</option>
+            <option value="battery" ${brush.eraseTarget === 'battery' ? 'selected' : ''}>岸防炮</option>
+            <option value="airfield" ${brush.eraseTarget === 'airfield' ? 'selected' : ''}>岛屿机场</option>
+            <option value="capture_point" ${brush.eraseTarget === 'capture_point' ? 'selected' : ''}>夺旗据点</option>
+            <option value="bunker" ${brush.eraseTarget === 'bunker' ? 'selected' : ''}>碉堡 / 防空高炮</option>
+            <option value="garrison" ${brush.eraseTarget === 'garrison' ? 'selected' : ''}>陆军部队</option>
+            <option value="preset_ship" ${brush.eraseTarget === 'preset_ship' ? 'selected' : ''}>预设舰船</option>
+            <option value="island" ${brush.eraseTarget === 'island' ? 'selected' : ''}>岛屿 / 山峰</option>
+          </select>
+        </div>
+        ${
+          isTrenchTarget
+            ? `<div class="sb-field"><span>清除方式</span>
+                <div style="display:flex;gap:4px">
+                  <button type="button" class="sb-tool-btn ${isBrush ? 'active' : ''}" data-sb-tr-erase="brush" style="padding:3px 8px;font-size:11px">战壕橡皮擦</button>
+                  <button type="button" class="sb-tool-btn ${!isBrush ? 'active' : ''}" data-sb-tr-erase="whole" style="padding:3px 8px;font-size:11px">整条·框选</button>
+                </div>
+              </div>`
+            : ''
+        }
+        ${
+          isBrush
+            ? `<div class="sb-field"><span>橡皮擦半径 (m)</span><input type="number" id="sb-er-r" min="5" max="40" step="2" value="${brush.eraserRadius}" style="width:68px" /></div>
+               <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">左键拖拽擦除圈内战壕 · Shift+点击整条删 · Shift+滚轮/[ ] 调半径</div>`
+            : `<div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">${
+                brush.eraseTarget === 'island'
+                  ? '左键点击岛屿或拖拽框选中心删除（Alt+左键旋转视角）'
+                  : '左键点选或拖拽框选，仅清除当前目标类型（Alt+左键旋转视角）'
+              }</div>`
+        }
       `;
     } else if (brush.tool === 'spawn_red' || brush.tool === 'spawn_blue') {
       const isRed = brush.tool === 'spawn_red';
@@ -877,9 +915,24 @@ export class BattleHUD {
 
     this.sandboxPanelEl.querySelectorAll('[data-sb-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        brush.tool = (btn as HTMLElement).dataset.sbTool as SandboxTool;
+        const prevTool = brush.tool;
+        const nextTool = (btn as HTMLElement).dataset.sbTool as SandboxTool;
+        brush.tool = nextTool;
+        if (nextTool === 'erase' && prevTool !== 'erase') {
+          if (prevTool === 'battery') brush.eraseTarget = 'battery';
+          else if (prevTool === 'airfield') brush.eraseTarget = 'airfield';
+          else if (prevTool === 'capture_point') brush.eraseTarget = 'capture_point';
+          else if (prevTool === 'garrison') brush.eraseTarget = 'garrison';
+          else if (prevTool === 'preset_ship') brush.eraseTarget = 'preset_ship';
+          else if (prevTool === 'island') brush.eraseTarget = 'island';
+          else if (prevTool === 'fortification') {
+            brush.eraseTarget = brush.fortType === 'trench' ? 'trench' : 'bunker';
+          } else {
+            brush.eraseTarget = 'all_units';
+          }
+        }
         this.callbacks.onSandboxBrushChanged();
-        this.showSandboxPanel(brush, statsSummary);
+        this.showSandboxPanel(brush, statsSummary, undefined, mapPresetName);
       });
     });
 
@@ -955,7 +1008,15 @@ export class BattleHUD {
     bind('sb-cp-r', (v) => (brush.captureRadius = Math.max(100, Math.min(300, Number(v) || 175))));
     bind('sb-cp-own', (v) => (brush.captureOwner = v as FleetSide | 'neutral'));
     bind('sb-fort-t', (v) => (brush.fortType = v as FortificationType), true);
+    bind('sb-er-tgt', (v) => (brush.eraseTarget = v as SandboxEraseTarget), true);
     bind('sb-er-r', (v) => (brush.eraserRadius = Math.max(5, Math.min(40, Math.round(Number(v) || 18)))));
+    this.sandboxPanelEl.querySelectorAll('[data-sb-tr-erase]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        brush.trenchEraseMode = (btn as HTMLElement).dataset.sbTrErase as SandboxTrenchEraseMode;
+        this.callbacks.onSandboxBrushChanged();
+        this.showSandboxPanel(brush, statsSummary, undefined, mapPresetName);
+      });
+    });
     bind('sb-ct-arc', (v) => (brush.contourArcDegrees = Math.max(30, Math.min(360, Math.round(Number(v) || 360)))));
     bind('sb-ct-sp', (v) => (brush.contourSpacingScale = Math.max(0.6, Math.min(2.0, Number(v) || 0.95))));
     bind('sb-ct-sl', (v) => (brush.contourMaxSlopeDeg = Math.max(15, Math.min(75, Number(v) || 35))));
