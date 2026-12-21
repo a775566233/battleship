@@ -472,15 +472,24 @@ class NavalBattleSimulation {
       applyLoadedPayload: (payload, sourceLabel) => this.applySavedPayload(payload, sourceLabel),
       onAuthChanged: () => this.syncAccountBadge(),
       onSelectMode: (mode) => this.setGameMode(mode),
-      onStartDemoSetup: (mapId) => {
+      onStartDemoSetup: (mapId, customSandboxMap) => {
         this.setGameMode('demo');
         this.customDeployments = null;
-        if (mapId) this.currentMapId = mapId;
+        if (customSandboxMap) {
+          this.sandbox.setMap(customSandboxMap, false);
+          this.currentMapId = 'sandbox';
+        } else if (mapId) {
+          this.currentMapId = mapId;
+        }
         this.openFleetSetupModal();
       },
-      onOpenSandboxTerrain: (baseMapId, preset) => {
+      onOpenSandboxTerrain: (baseMapId, preset, customSandboxMap) => {
         this.setGameMode('sandbox');
-        this.sandbox.loadBaseMap(baseMapId);
+        if (customSandboxMap) {
+          this.sandbox.setMap(customSandboxMap, false);
+        } else {
+          this.sandbox.loadBaseMap(baseMapId);
+        }
         if (preset) {
           this.currentPresetName = preset.name;
           this.userConfigOverride = JSON.parse(JSON.stringify(preset.config));
@@ -2423,12 +2432,14 @@ class NavalBattleSimulation {
     payload.sandboxMap = mapCopy;
 
     const saveName = (mapCopy.name || '自定义沙盒地图').trim();
-    const desc = this.sandbox.getStatsSummary();
+    const statsSummary = this.sandbox.getStatsSummary();
     const existing = listLocalSaves().find((s) => s.mode === 'sandbox' && s.name === saveName);
     if (existing) {
-      updateLocalSave(existing.id, saveName, 'sandbox', desc, payload);
+      const keepCustomDesc =
+        existing.description && !existing.description.startsWith('岛屿 ') ? existing.description : statsSummary;
+      updateLocalSave(existing.id, saveName, 'sandbox', keepCustomDesc, payload);
     } else {
-      createLocalSave(saveName, 'sandbox', desc, payload);
+      createLocalSave(saveName, 'sandbox', statsSummary, payload);
     }
     this.onlinePanels.showToast('已保存至本地存档');
   }
