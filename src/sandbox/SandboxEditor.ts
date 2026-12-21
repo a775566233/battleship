@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import {
+  AircraftLoadoutEntry,
+  AircraftModelId,
   AirfieldSpec,
   FleetSide,
   FortificationType,
@@ -13,8 +15,14 @@ import {
   TrenchPoint,
 } from '../types';
 import { SHIP_CATALOG } from '../config/ships';
+import { getAircraftModel } from '../config/aircraft';
 import { getMapConfig } from '../config/maps';
-import { getTrenchLineCost } from '../config/economy';
+import {
+  DEFAULT_AIRFIELD_CAPACITY,
+  clampLoadoutToCapacity,
+  getLoadoutTotalCount,
+  getTrenchLineCost,
+} from '../config/economy';
 import {
   DEFAULT_DEPLOY_SIZE,
   DeployZoneBox,
@@ -92,6 +100,10 @@ export interface SandboxBrushOptions {
   islandHeight: number;
   batteryCaliberMm: number;
   batteryModelId: CoastalBatteryModelId;
+  airfieldCapacity: number;
+  airfieldSelectedModelId: AircraftModelId;
+  airfieldAddCount: number;
+  airfieldLoadout: AircraftLoadoutEntry[];
   airfieldFighters: number;
   airfieldDiveBombers: number;
   airfieldTorpBombers: number;
@@ -254,7 +266,15 @@ export class SandboxEditor {
     islandHeight: 125,
     batteryCaliberMm: 150,
     batteryModelId: 'de_m272_150',
-    airfieldFighters: 10,
+    airfieldCapacity: DEFAULT_AIRFIELD_CAPACITY,
+    airfieldSelectedModelId: 'a6m2',
+    airfieldAddCount: 6,
+    airfieldLoadout: [
+      { modelId: 'a6m2', count: 12 },
+      { modelId: 'd3a', count: 12 },
+      { modelId: 'b5n', count: 6 },
+    ],
+    airfieldFighters: 12,
     airfieldDiveBombers: 12,
     airfieldTorpBombers: 6,
     captureRadius: 175,
@@ -1602,6 +1622,18 @@ export class SandboxEditor {
 
     if (b.tool === 'airfield') {
       if (!isl.airfields) isl.airfields = [];
+      const cap = Math.max(6, Math.min(150, Math.round(b.airfieldCapacity || DEFAULT_AIRFIELD_CAPACITY)));
+      const clampedLoadout = clampLoadoutToCapacity(b.airfieldLoadout, cap);
+      let fCnt = 0;
+      let dCnt = 0;
+      let tCnt = 0;
+      for (const e of clampedLoadout) {
+        const role = getAircraftModel(e.modelId).role;
+        if (role === 'fighter') fCnt += e.count;
+        else if (role === 'dive_bomber') dCnt += e.count;
+        else tCnt += e.count;
+      }
+      const totalPlanes = getLoadoutTotalCount(clampedLoadout);
       const afSpec: AirfieldSpec = {
         id: `sb-af-${this.nextItemId++}`,
         label: `${b.fleet === 'teamA' ? '红方' : '蓝方'}机场 #${isl.airfields.length + (isl.airfield ? 2 : 1)}`,
@@ -1609,14 +1641,16 @@ export class SandboxEditor {
         z,
         heading: 0.25,
         length: 310,
-        aircraftReserve: b.airfieldDiveBombers,
-        torpBomberReserve: b.airfieldTorpBombers,
-        fighterReserve: b.airfieldFighters,
+        hangarCapacity: cap,
+        aircraftLoadout: clampedLoadout,
+        aircraftReserve: dCnt,
+        torpBomberReserve: tCnt,
+        fighterReserve: fCnt,
         fleet: b.fleet,
       };
       isl.airfields.push(afSpec);
       this.saveMap();
-      return `✈ 已放置 ${afSpec.label}（战${b.airfieldFighters} / 轰${b.airfieldDiveBombers} / 雷${b.airfieldTorpBombers}）`;
+      return `已放置 ${afSpec.label}（机库 ${totalPlanes}/${cap} 架）`;
     }
 
     if (b.tool === 'capture_point') {

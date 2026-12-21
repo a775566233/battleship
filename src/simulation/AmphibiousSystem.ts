@@ -20,7 +20,11 @@ import {
   TurretSpec,
 } from '../types';
 import { getAircraftModel } from '../config/aircraft';
-import { DeployedLandEntry } from '../config/economy';
+import {
+  DEFAULT_AIRFIELD_CAPACITY,
+  DeployedLandEntry,
+  clampLoadoutToCapacity,
+} from '../config/economy';
 import {
   AAGunModelSpec,
   ArtilleryModelSpec,
@@ -643,7 +647,7 @@ export class AmphibiousManager {
       stock = customLoadout
         .filter((e) => e.count > 0)
         .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
-    } else if (af.aircraftLoadout && af.aircraftLoadout.length > 0) {
+    } else if (af.aircraftLoadout !== undefined) {
       stock = af.aircraftLoadout
         .filter((e) => e.count > 0)
         .map((e) => ({ modelId: e.modelId, count: Math.max(0, Math.round(e.count)) }));
@@ -664,6 +668,11 @@ export class AmphibiousManager {
       if (fighterCount > 0) stock.push({ modelId: fleet === 'teamA' ? 'f4f' : 'a6m5', count: fighterCount });
       if (diveCount > 0) stock.push({ modelId: fleet === 'teamA' ? 'sbd' : 'd4y', count: diveCount });
       if (torpCount > 0) stock.push({ modelId: fleet === 'teamA' ? 'tbf' : 'b6n', count: torpCount });
+    }
+
+    // Enforce airfield hangar capacity ceiling if configured
+    if (af.hangarCapacity !== undefined && af.hangarCapacity >= 0) {
+      stock = clampLoadoutToCapacity(stock, af.hangarCapacity);
     }
 
     const runtime: AirfieldRuntime = {
@@ -847,6 +856,7 @@ export class AmphibiousManager {
           z: entry.z,
           heading: entry.heading,
           length: 280,
+          hangarCapacity: entry.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY,
           aircraftLoadout: entry.aircraftLoadout ?? [],
           aircraftReserve: 0,
           fighterReserve: 0,

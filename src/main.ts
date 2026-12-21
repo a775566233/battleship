@@ -13,6 +13,7 @@ import { getAircraftModel } from './config/aircraft';
 import {
   AIR_WING_PACKAGES,
   BattleEconomyConfig,
+  DEFAULT_AIRFIELD_CAPACITY,
   DeployableLandKind,
   SideDeploymentPlan,
   generateAIDeployment,
@@ -21,6 +22,7 @@ import {
   getEconomyForMap,
   getInfantryCost,
   getLoadoutCost,
+  getLoadoutTotalCount,
   getShipCost,
   getSidePlanCost,
   getTankCost,
@@ -3006,6 +3008,7 @@ class NavalBattleSimulation {
           z: Math.round(hit.z),
           heading: defaultHeading,
           cost: this.ecoPendingBuy.cost,
+          hangarCapacity: this.ecoPendingBuy.landKind === 'airfield' ? DEFAULT_AIRFIELD_CAPACITY : undefined,
           aircraftLoadout: this.ecoPendingBuy.landKind === 'airfield' ? [] : undefined,
         });
         this.ecoSelectedId = id;
@@ -3297,6 +3300,13 @@ class NavalBattleSimulation {
           if (!base) return;
           // Same package already active -> ignore repeat click!
           if (base.activePackageId === pkgId) return;
+          if ('kind' in base && base.kind === 'airfield') {
+            const cap = base.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY;
+            if (getLoadoutTotalCount(pkg.entries) > cap) {
+              this.onlinePanels.showToast(`超出机库库存上限（${cap} 架）`, true);
+              return;
+            }
+          }
           const budget = myFleet === 'teamA' ? eco.budgetA : eco.budgetB;
           const refund = getLoadoutCost(base.aircraftLoadout);
           const remainingAfterRefund = budget - getSidePlanCost(this.ecoPlan) + refund;
@@ -3320,6 +3330,13 @@ class NavalBattleSimulation {
             this.ecoPlan.landUnits.find((l) => l.kind === 'airfield');
           if (!base) return;
           if (!base.aircraftLoadout) base.aircraftLoadout = [];
+          if (delta > 0 && 'kind' in base && base.kind === 'airfield') {
+            const cap = base.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY;
+            if (getLoadoutTotalCount(base.aircraftLoadout) + delta > cap) {
+              this.onlinePanels.showToast(`已达机库库存上限（${cap} 架）`, true);
+              return;
+            }
+          }
           const budget = myFleet === 'teamA' ? eco.budgetA : eco.budgetB;
           const remaining = budget - getSidePlanCost(this.ecoPlan);
           const cost = getAircraftCost(modelId as any);

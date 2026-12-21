@@ -23,6 +23,7 @@ import {
 import { Battleship } from '../simulation/Battleship';
 import { createShipConfig, SHIP_CATALOG } from '../config/ships';
 import { AIRCRAFT_CATALOG, getAircraftModel, getAircraftModelsByRole } from '../config/aircraft';
+import { clampLoadoutToCapacity, getLoadoutTotalCount } from '../config/economy';
 import {
   AA_GUN_CATALOG,
   AAGunModelId,
@@ -689,10 +690,64 @@ export class BattleHUD {
         <div class="sb-field"><span>参数</span><span style="color:#cbd5e1;font-size:11px">${curSpec.caliberMm}mm${curSpec.barrels > 1 ? `×${curSpec.barrels}` : ''} · 射程 ${curSpec.range}m${curSpec.aaRange ? ' · 防空' : ''}</span></div>
       `;
     } else if (brush.tool === 'airfield') {
+      const cap = Math.max(6, Math.min(150, Math.round(brush.airfieldCapacity || 36)));
+      const used = getLoadoutTotalCount(brush.airfieldLoadout);
+      const rem = Math.max(0, cap - used);
+      const roleGroups: Array<['fighter' | 'dive_bomber' | 'torp_bomber', string]> = [
+        ['fighter', '战斗机'],
+        ['dive_bomber', '俯冲轰炸机'],
+        ['torp_bomber', '鱼雷攻击机'],
+      ];
       detailHtml = `
-        <div class="sb-field"><span>战斗机数量</span><input type="number" id="sb-af-f" min="0" max="80" value="${brush.airfieldFighters}" /></div>
-        <div class="sb-field"><span>俯冲轰炸机数</span><input type="number" id="sb-af-db" min="0" max="80" value="${brush.airfieldDiveBombers}" /></div>
-        <div class="sb-field"><span>鱼雷攻击机数</span><input type="number" id="sb-af-tb" min="0" max="80" value="${brush.airfieldTorpBombers}" /></div>
+        <div class="sb-field"><span>库存容量</span>
+          <div style="display:flex;align-items:center;gap:6px">
+            <input type="number" id="sb-af-cap" min="6" max="150" step="6" value="${cap}" style="width:64px" />
+            <span style="font-size:11px;color:${used >= cap ? '#fbbf24' : '#93c5fd'}">${used}/${cap} 架</span>
+          </div>
+        </div>
+        <div class="sb-field"><span>飞机型号</span>
+          <select id="sb-af-model" style="max-width:155px">
+            ${roleGroups
+              .map(
+                ([role, title]) => `<optgroup label="${title}">
+                  ${AIRCRAFT_CATALOG.filter((m) => m.role === role)
+                    .map(
+                      (m) =>
+                        `<option value="${m.id}" ${brush.airfieldSelectedModelId === m.id ? 'selected' : ''}>${m.nameCn} (${m.nation})</option>`
+                    )
+                    .join('')}
+                </optgroup>`
+              )
+              .join('')}
+          </select>
+        </div>
+        <div class="sb-field"><span>添加数量</span>
+          <div style="display:flex;gap:4px;align-items:center">
+            <input type="number" id="sb-af-qty" min="1" max="${Math.max(1, rem)}" value="${Math.min(Math.max(1, brush.airfieldAddCount || 6), Math.max(1, rem))}" style="width:58px" />
+            <button type="button" class="sb-tool-btn" id="sb-af-add-btn" ${rem <= 0 ? 'disabled style="opacity:0.45;padding:3px 8px;font-size:11px"' : 'style="padding:3px 8px;font-size:11px"'}>+ 添加</button>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px;max-height:135px;overflow-y:auto;margin-top:4px">
+          ${
+            brush.airfieldLoadout.length === 0
+              ? '<div style="font-size:11px;color:#94a3b8;text-align:center;padding:4px">机库为空</div>'
+              : brush.airfieldLoadout
+                  .map((e) => {
+                    const m = getAircraftModel(e.modelId);
+                    return `
+                      <div class="dep-item" style="cursor:default;padding:3px 6px;font-size:11px">
+                        <span><strong>${m.nameCn}</strong></span>
+                        <span style="display:flex;align-items:center;gap:3px">
+                          <button type="button" class="ctrl-btn" data-sb-af-adj="${e.modelId}" data-sb-af-d="-1" style="padding:0 5px;font-size:11px">-</button>
+                          <span style="min-width:18px;text-align:center">${e.count}</span>
+                          <button type="button" class="ctrl-btn" data-sb-af-adj="${e.modelId}" data-sb-af-d="1" style="padding:0 5px;font-size:11px" ${rem <= 0 ? 'disabled' : ''}>+</button>
+                          <button type="button" class="rm-btn" data-sb-af-rm="${e.modelId}" style="padding:0 4px;font-size:11px" title="移除">×</button>
+                        </span>
+                      </div>`;
+                  })
+                  .join('')
+          }
+        </div>
       `;
     } else if (brush.tool === 'capture_point') {
       detailHtml = `
@@ -1002,9 +1057,58 @@ export class BattleHUD {
       },
       true
     );
-    bind('sb-af-f', (v) => (brush.airfieldFighters = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
-    bind('sb-af-db', (v) => (brush.airfieldDiveBombers = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
-    bind('sb-af-tb', (v) => (brush.airfieldTorpBombers = Math.max(0, Math.min(80, Math.round(Number(v) || 0)))));
+    bind(
+      'sb-af-cap',
+      (v) => {
+        const cap = Math.max(6, Math.min(150, Math.round(Number(v) || 36)));
+        brush.airfieldCapacity = cap;
+        brush.airfieldLoadout = clampLoadoutToCapacity(brush.airfieldLoadout, cap);
+      },
+      true
+    );
+    bind('sb-af-model', (v) => (brush.airfieldSelectedModelId = v as AircraftModelId));
+    bind('sb-af-qty', (v) => (brush.airfieldAddCount = Math.max(1, Math.min(150, Math.round(Number(v) || 1)))));
+    this.sandboxPanelEl.querySelector('#sb-af-add-btn')?.addEventListener('click', () => {
+      const cap = Math.max(6, Math.min(150, Math.round(brush.airfieldCapacity || 36)));
+      const used = getLoadoutTotalCount(brush.airfieldLoadout);
+      const rem = Math.max(0, cap - used);
+      if (rem <= 0) return;
+      const qtyInput = this.sandboxPanelEl.querySelector('#sb-af-qty') as HTMLInputElement | null;
+      const req = Math.max(1, Math.round(Number(qtyInput?.value) || brush.airfieldAddCount || 1));
+      const add = Math.min(rem, req);
+      const mid = brush.airfieldSelectedModelId;
+      const existing = brush.airfieldLoadout.find((e) => e.modelId === mid);
+      if (existing) existing.count += add;
+      else brush.airfieldLoadout.push({ modelId: mid, count: add });
+      this.callbacks.onSandboxBrushChanged();
+      this.showSandboxPanel(brush, statsSummary, undefined, mapPresetName);
+    });
+    this.sandboxPanelEl.querySelectorAll('[data-sb-af-adj]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const el = btn as HTMLElement;
+        const mid = el.dataset.sbAfAdj as AircraftModelId;
+        const delta = Number(el.dataset.sbAfD);
+        const cap = Math.max(6, Math.min(150, Math.round(brush.airfieldCapacity || 36)));
+        const used = getLoadoutTotalCount(brush.airfieldLoadout);
+        if (delta > 0 && used >= cap) return;
+        const existing = brush.airfieldLoadout.find((e) => e.modelId === mid);
+        if (!existing) return;
+        existing.count = Math.max(0, existing.count + delta);
+        if (existing.count === 0) {
+          brush.airfieldLoadout = brush.airfieldLoadout.filter((e) => e.modelId !== mid);
+        }
+        this.callbacks.onSandboxBrushChanged();
+        this.showSandboxPanel(brush, statsSummary, undefined, mapPresetName);
+      });
+    });
+    this.sandboxPanelEl.querySelectorAll('[data-sb-af-rm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mid = (btn as HTMLElement).dataset.sbAfRm as AircraftModelId;
+        brush.airfieldLoadout = brush.airfieldLoadout.filter((e) => e.modelId !== mid);
+        this.callbacks.onSandboxBrushChanged();
+        this.showSandboxPanel(brush, statsSummary, undefined, mapPresetName);
+      });
+    });
     bind('sb-cp-r', (v) => (brush.captureRadius = Math.max(100, Math.min(300, Number(v) || 175))));
     bind('sb-cp-own', (v) => (brush.captureOwner = v as FleetSide | 'neutral'));
     bind('sb-fort-t', (v) => (brush.fortType = v as FortificationType), true);

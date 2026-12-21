@@ -83,6 +83,7 @@ export interface DeployedLandEntry {
   z: number;
   heading: number;
   cost: number;
+  hangarCapacity?: number;
   aircraftLoadout?: AircraftLoadoutEntry[];
   activePackageId?: string;
 }
@@ -314,6 +315,33 @@ export function getCoastalBatteryCost(caliberOrModelId: number | CoastalBatteryM
 }
 
 export const AIRFIELD_BASE_COST = 520;
+export const DEFAULT_AIRFIELD_CAPACITY = 36;
+
+export function getLoadoutTotalCount(entries?: AircraftLoadoutEntry[]): number {
+  if (!entries || entries.length === 0) return 0;
+  let total = 0;
+  for (const e of entries) {
+    if (e.count > 0) total += Math.round(e.count);
+  }
+  return total;
+}
+
+export function clampLoadoutToCapacity(
+  entries: AircraftLoadoutEntry[],
+  capacity: number
+): AircraftLoadoutEntry[] {
+  let rem = Math.max(0, Math.round(capacity));
+  const out: AircraftLoadoutEntry[] = [];
+  for (const e of entries) {
+    if (rem <= 0) break;
+    const take = Math.min(Math.max(0, Math.round(e.count)), rem);
+    if (take > 0) {
+      out.push({ modelId: e.modelId, count: take });
+      rem -= take;
+    }
+  }
+  return out;
+}
 
 export function getCraftEntryCost(entry: LoadedCraftEntry): number {
   const base = LANDING_CRAFT_CATALOG[entry.craftId].emptyCost;
@@ -600,7 +628,8 @@ export function generateAIDeployment(
         const pkg = AIR_WING_PACKAGES.find(
           (p) => p.target === 'airfield' && isNationAllowed(p.faction === 'axis' ? '日本' : '美国', eco.allowedFactions[fleet])
         );
-        const airCost = pkg ? getLoadoutCost(pkg.entries) : 0;
+        const cappedEntries = pkg ? clampLoadoutToCapacity(pkg.entries, DEFAULT_AIRFIELD_CAPACITY) : [];
+        const airCost = getLoadoutCost(cappedEntries);
         landUnits.push({
           id: `ai-l-${seq++}`,
           kind: 'airfield',
@@ -609,7 +638,8 @@ export function generateAIDeployment(
           z: pt.z,
           heading: 0,
           cost: AIRFIELD_BASE_COST,
-          aircraftLoadout: pkg ? pkg.entries.map((e) => ({ ...e })) : [],
+          hangarCapacity: DEFAULT_AIRFIELD_CAPACITY,
+          aircraftLoadout: cappedEntries,
         });
         budget -= AIRFIELD_BASE_COST + airCost;
         spentLand += AIRFIELD_BASE_COST + airCost;

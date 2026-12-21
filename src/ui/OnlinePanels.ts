@@ -20,6 +20,7 @@ import {
   AIR_WING_PACKAGES,
   AIRFIELD_BASE_COST,
   BattleEconomyConfig,
+  DEFAULT_AIRFIELD_CAPACITY,
   DeployableLandKind,
   DeployedLandEntry,
   DeployedShipEntry,
@@ -39,6 +40,7 @@ import {
   getFortCost,
   getInfantryCost,
   getLoadoutCost,
+  getLoadoutTotalCount,
   getShipCost,
   getSidePlanCost,
   getTankCost,
@@ -2392,12 +2394,20 @@ export class OnlinePanels {
     } else if (opts.activeTab === 'air') {
       const carriers = opts.plan.ships.filter((s) => SHIP_CATALOG.find((m) => m.classId === s.classId)?.category === 'CV');
       const airfields = opts.plan.landUnits.filter((l) => l.kind === 'airfield');
-      const bases: Array<{ id: string; label: string; kind: 'carrier' | 'airfield'; loadout: Array<{ modelId: any; count: number }>; activePackageId?: string }> = [
+      const bases: Array<{
+        id: string;
+        label: string;
+        kind: 'carrier' | 'airfield';
+        loadout: Array<{ modelId: any; count: number }>;
+        capacity: number | null;
+        activePackageId?: string;
+      }> = [
         ...carriers.map((c) => ({
           id: c.id,
           label: SHIP_CATALOG.find((m) => m.classId === c.classId)?.nameCn || c.classId,
           kind: 'carrier' as const,
           loadout: c.aircraftLoadout ?? [],
+          capacity: null,
           activePackageId: c.activePackageId,
         })),
         ...airfields.map((a) => ({
@@ -2405,6 +2415,7 @@ export class OnlinePanels {
           label: a.label,
           kind: 'airfield' as const,
           loadout: a.aircraftLoadout ?? [],
+          capacity: a.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY,
           activePackageId: a.activePackageId,
         })),
       ];
@@ -2412,6 +2423,9 @@ export class OnlinePanels {
         bodyHtml = `<div class="dep-sub">请先部署航母或机场</div>`;
       } else {
         const curBase = bases.find((b) => b.id === opts.selectedUnitId) ?? bases[0];
+        const curUsed = getLoadoutTotalCount(curBase.loadout);
+        const curCap = curBase.capacity;
+        const capFull = curCap !== null && curUsed >= curCap;
         const curLoadoutCost = getLoadoutCost(curBase.loadout);
         const availWithRefund = remaining + curLoadoutCost;
         const pkgs = AIR_WING_PACKAGES.filter(
@@ -2420,16 +2434,29 @@ export class OnlinePanels {
         const aircraftIds = getAllowedAircraftForSide(opts.economy, opts.myFleet);
         bodyHtml = `
           <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px">
-            ${bases.map((b) => `<button class="ctrl-btn ${b.id === curBase.id ? 'active' : ''}" data-air-base="${b.id}" style="padding:3px 7px;font-size:11px">${b.label}</button>`).join('')}
+            ${bases
+              .map((b) => {
+                const used = getLoadoutTotalCount(b.loadout);
+                const capTag = b.capacity !== null ? ` (${used}/${b.capacity})` : ` (${used})`;
+                return `<button class="ctrl-btn ${b.id === curBase.id ? 'active' : ''}" data-air-base="${b.id}" style="padding:3px 7px;font-size:11px">${b.label}${capTag}</button>`;
+              })
+              .join('')}
           </div>
+          ${
+            curCap !== null
+              ? `<div style="font-size:11px;color:${capFull ? '#fbbf24' : '#93c5fd'};margin-bottom:6px">机库容量：${curUsed} / ${curCap} 架</div>`
+              : ''
+          }
           <div style="font-size:11px;color:#93c5fd;margin:4px 0">历史编队套餐</div>
           <div style="display:flex;flex-direction:column;gap:4px;margin-bottom:8px">
             ${pkgs
               .map((p) => {
                 const c = getLoadoutCost(p.entries);
+                const pkgCount = getLoadoutTotalCount(p.entries);
+                const overCap = curCap !== null && pkgCount > curCap;
                 const isActive = curBase.activePackageId === p.id;
-                const canBuy = !isActive && availWithRefund >= c;
-                return `<button class="dep-item ${isActive ? 'selected' : ''}" data-air-pkg="${p.id}" ${isActive || !canBuy ? 'disabled' : ''} style="opacity:${isActive || canBuy ? 1 : 0.45}"><span>${p.name}${isActive ? ' <small>已选</small>' : ''}</span><span style="color:#fbbf24">$${c}</span></button>`;
+                const canBuy = !isActive && !overCap && availWithRefund >= c;
+                return `<button class="dep-item ${isActive ? 'selected' : ''}" data-air-pkg="${p.id}" ${isActive || !canBuy ? 'disabled' : ''} style="opacity:${isActive || canBuy ? 1 : 0.45}"><span>${p.name}${isActive ? ' <small>已选</small>' : overCap ? ' <small style="color:#f87171">超容</small>' : ''}</span><span style="color:#fbbf24">$${c}</span></button>`;
               })
               .join('')}
           </div>
@@ -2445,7 +2472,7 @@ export class OnlinePanels {
                   <span style="display:flex;align-items:center;gap:4px">
                     <button class="ctrl-btn" data-ac-adj="${mid}" data-ac-d="-1" style="padding:1px 6px;font-size:11px">-</button>
                     <span style="min-width:18px;text-align:center">${cur}</span>
-                    <button class="ctrl-btn" data-ac-adj="${mid}" data-ac-d="1" style="padding:1px 6px;font-size:11px" ${remaining >= cost ? '' : 'disabled'}>+</button>
+                    <button class="ctrl-btn" data-ac-adj="${mid}" data-ac-d="1" style="padding:1px 6px;font-size:11px" ${remaining >= cost && !capFull ? '' : 'disabled'}>+</button>
                   </span>
                 </div>
               `;

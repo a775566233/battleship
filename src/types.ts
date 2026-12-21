@@ -518,6 +518,8 @@ export interface AirfieldSpec {
   z: number;
   heading: number;
   length: number;
+  /** Maximum total aircraft capacity of this airfield hangar */
+  hangarCapacity?: number;
   /** Concrete per-model aircraft roster stationed at this airfield */
   aircraftLoadout?: AircraftLoadoutEntry[];
   /** Legacy dive bomber reserve count (kept for backward compatibility with sandbox saves) */
