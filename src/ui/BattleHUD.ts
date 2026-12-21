@@ -35,7 +35,7 @@ import {
   TankModelId,
 } from '../config/landUnits';
 import { getMapConfig, MAP_CATALOG } from '../config/maps';
-import { AmphibiousSummary } from '../simulation/AmphibiousSystem';
+import { AmphibiousShipHudInfo, AmphibiousSummary } from '../simulation/AmphibiousSystem';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import {
   SandboxBrushOptions,
@@ -64,6 +64,8 @@ export interface PresetModalOptions {
 export interface HUDCallbacks {
   onCameraModeChange: (mode: CameraMode) => void;
   onSelectFollowShip: (shipId: string) => void;
+  onSelectAmphibShip: (unitId: string) => void;
+  onDeployAmphibCraft: (unitId: string, deployAll: boolean) => void;
   onSelectFollowUnit: (unitId: string) => void;
   onClearFollowUnit: () => void;
   onSpeedChange: (speed: number) => void;
@@ -149,6 +151,16 @@ export class BattleHUD {
       physRowEl: HTMLElement;
       statusRowEl: HTMLElement;
       weaponsRowEl: HTMLElement;
+    }
+  >();
+  private amphibCardCache = new Map<
+    string,
+    {
+      el: HTMLElement;
+      subEl: HTMLElement;
+      barFillEl: HTMLElement;
+      statusRowEl: HTMLElement;
+      actionsRowEl: HTMLElement;
     }
   >();
   private renderedRosterKeyA = '';
@@ -246,7 +258,26 @@ export class BattleHUD {
 
     // Instant responsive selection on pointerdown (never swallowed by periodic updates & never conflicts with OrbitControls!)
     const onCardPointerDown = (e: PointerEvent) => {
-      const card = (e.target as HTMLElement).closest('[data-ship-id]') as HTMLElement | null;
+      const target = e.target as HTMLElement;
+      const depBtn = target.closest('[data-amphib-deploy]') as HTMLElement | null;
+      if (depBtn?.dataset.amphibDeploy) {
+        e.stopPropagation();
+        this.callbacks.onDeployAmphibCraft(depBtn.dataset.amphibDeploy, false);
+        return;
+      }
+      const depAllBtn = target.closest('[data-amphib-deploy-all]') as HTMLElement | null;
+      if (depAllBtn?.dataset.amphibDeployAll) {
+        e.stopPropagation();
+        this.callbacks.onDeployAmphibCraft(depAllBtn.dataset.amphibDeployAll, true);
+        return;
+      }
+      const amphibCard = target.closest('[data-amphib-id]') as HTMLElement | null;
+      if (amphibCard?.dataset.amphibId) {
+        e.stopPropagation();
+        this.callbacks.onSelectAmphibShip(amphibCard.dataset.amphibId);
+        return;
+      }
+      const card = target.closest('[data-ship-id]') as HTMLElement | null;
       if (card?.dataset.shipId) {
         e.stopPropagation();
         this.callbacks.onSelectFollowShip(card.dataset.shipId);
@@ -1197,7 +1228,9 @@ export class BattleHUD {
     tacticTextA = '',
     tacticTextB = '',
     amphibSummary?: AmphibiousSummary,
-    selectableUnits: SelectableUnitInfo[] = []
+    selectableUnits: SelectableUnitInfo[] = [],
+    amphibShips: AmphibiousShipHudInfo[] = [],
+    controllableFleet: FleetSide | 'both' | null = null
   ): void {
     this.latestSelectableUnits = selectableUnits;
     this.latestFocusedId = focusedShipId;
@@ -1243,9 +1276,11 @@ export class BattleHUD {
     }
     this.clockEl.innerHTML = `时长 ${formatClock(battleTime)} · 红方 ${afloatA}/${teamA.length} vs 蓝方 ${afloatB}/${teamB.length}${continueUntilSunkMode ? ' · 追击击沉' : ''}${tacticLine}${amphibLine}`;
 
-    const compact = teamA.length > 1 || teamB.length > 1;
-    this.syncFleetColumn(this.fleetACol, teamA, focusedShipId, compact, 'A');
-    this.syncFleetColumn(this.fleetBCol, teamB, focusedShipId, compact, 'B');
+    const amphibA = amphibShips.filter((a) => a.fleet === 'teamA');
+    const amphibB = amphibShips.filter((a) => a.fleet === 'teamB');
+    const compact = teamA.length + amphibA.length > 1 || teamB.length + amphibB.length > 1;
+    this.syncFleetColumn(this.fleetACol, teamA, amphibA, focusedShipId, compact, 'A', controllableFleet);
+    this.syncFleetColumn(this.fleetBCol, teamB, amphibB, focusedShipId, compact, 'B', controllableFleet);
 
     this.xrayPanel.update(teamA, teamB);
 
@@ -1267,11 +1302,17 @@ export class BattleHUD {
   private syncFleetColumn(
     colEl: HTMLElement,
     ships: Battleship[],
+    amphibShips: AmphibiousShipHudInfo[],
     focusedShipId: string | null,
     compact: boolean,
-    sideKey: 'A' | 'B'
+    sideKey: 'A' | 'B',
+    controllableFleet: FleetSide | 'both' | null
   ): void {
-    const rosterKey = ships.map((s) => s.config.id).join(',') + `|${compact}`;
+    const rosterKey =
+      ships.map((s) => s.config.id).join(',') +
+      '|AS:' +
+      amphibShips.map((a) => a.unitId).join(',') +
+      `|${compact}|${controllableFleet ?? 'none'}`;
     const prevKey = sideKey === 'A' ? this.renderedRosterKeyA : this.renderedRosterKeyB;
 
     if (rosterKey !== prevKey) {
@@ -1304,10 +1345,72 @@ export class BattleHUD {
           weaponsRowEl: card.querySelector('.weapon-badges-row')!,
         });
       }
+
+      for (const as of amphibShips) {
+        const accent = as.fleet === 'teamA' ? '#ff8a6b' : '#7dd3fc';
+        const card = document.createElement('div');
+        card.className = `hud-panel ship-card ${compact ? 'ship-card-compact' : ''}`;
+        card.dataset.amphibId = as.unitId;
+        card.title = '点击选中并跟随，右键海面指挥移动';
+        card.innerHTML = `
+          <div class="ship-header">
+            <span class="ship-title" style="color:${accent}">${as.nameCn} <small class="ship-cat-tag">${as.shortTag}</small></span>
+            <span class="ship-sub"></span>
+          </div>
+          <div class="mini-bar" style="margin-bottom:5px"><div class="mini-bar-fill"></div></div>
+          <div class="status-row"></div>
+          <div class="weapon-badges-row"></div>
+        `;
+        colEl.appendChild(card);
+        this.amphibCardCache.set(as.unitId, {
+          el: card,
+          subEl: card.querySelector('.ship-sub')!,
+          barFillEl: card.querySelector('.mini-bar-fill')!,
+          statusRowEl: card.querySelector('.status-row')!,
+          actionsRowEl: card.querySelector('.weapon-badges-row')!,
+        });
+      }
     }
 
     for (const ship of ships) {
       this.updateShipCardInPlace(ship, ship.config.id === focusedShipId);
+    }
+    for (const as of amphibShips) {
+      const canControl = controllableFleet === 'both' || controllableFleet === as.fleet;
+      this.updateAmphibCardInPlace(as, as.unitId === focusedShipId, canControl);
+    }
+  }
+
+  private updateAmphibCardInPlace(as: AmphibiousShipHudInfo, focused: boolean, canControl: boolean): void {
+    const ref = this.amphibCardCache.get(as.unitId);
+    if (!ref) return;
+    ref.el.classList.toggle('ship-card-focused', focused);
+    ref.el.classList.toggle('ship-card-sunk', !as.alive);
+
+    const hpPct = Math.round(as.hpRatio * 100);
+    ref.subEl.textContent = `舰体 ${hpPct}% · 待投 ${as.craftRemaining}/${as.maxCraftSlots}`;
+    ref.barFillEl.style.width = `${hpPct}%`;
+    ref.barFillEl.style.background = hpPct > 55 ? '#38bdf8' : hpPct > 25 ? '#f59e0b' : '#ef4444';
+
+    const stateTag = !as.alive
+      ? '已沉没'
+      : as.moving
+      ? `机动中 ${as.speedKt.toFixed(1)} kt`
+      : '待命（右键海面移动）';
+    const nextTag = as.nextCraftLabel ? `下一波：${as.nextCraftLabel}` : '登陆艇已投完';
+    ref.statusRowEl.innerHTML = `<span class="badge">${stateTag}</span><span class="badge">${nextTag}</span>`;
+
+    if (canControl && as.alive && as.craftRemaining > 0) {
+      ref.actionsRowEl.innerHTML = `
+        <button type="button" class="ctrl-btn" data-amphib-deploy="${as.unitId}" style="padding:2px 8px;font-size:11px;border-color:#f59e0b;color:#fde68a">投放登陆 (${as.craftRemaining})</button>
+        ${
+          as.craftRemaining > 1
+            ? `<button type="button" class="ctrl-btn" data-amphib-deploy-all="${as.unitId}" style="padding:2px 7px;font-size:11px">全部投放</button>`
+            : ''
+        }
+      `;
+    } else {
+      ref.actionsRowEl.innerHTML = '';
     }
   }
 

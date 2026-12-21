@@ -260,6 +260,38 @@ class NavalBattleSimulation {
         this.cameraMode = 'follow';
         this.hud.setActiveCamera('follow');
       },
+      onSelectAmphibShip: (unitId) => {
+        this.focusedUnitId = unitId;
+        this.cameraMode = 'follow';
+        this.hud.setActiveCamera('follow');
+        if (this.isRTSEnabled()) {
+          const allowed = this.getRTSAllowedFleet();
+          const unit = this.getAllSelectableUnits().find((u) => u.id === unitId);
+          if (unit && (allowed === 'both' || unit.fleet === allowed)) {
+            this.rts.selectUnit(unit, false);
+            this.rtsBarDirty = false;
+            this.refreshRTSBar();
+          }
+        }
+      },
+      onDeployAmphibCraft: (unitId, deployAll) => {
+        const allowed = this.getRTSAllowedFleet();
+        let deployed = 0;
+        if (deployAll) {
+          while (
+            this.amphibious.deployNextCraftFromShip(unitId, allowed, this.battleTime, (entry) => this.addLog(entry))
+          ) {
+            deployed++;
+          }
+        } else if (
+          this.amphibious.deployNextCraftFromShip(unitId, allowed, this.battleTime, (entry) => this.addLog(entry))
+        ) {
+          deployed = 1;
+        }
+        if (deployed > 0) {
+          this.refreshRTSBar();
+        }
+      },
       onSelectFollowUnit: (unitId) => {
         this.focusedUnitId = unitId;
         if (this.shipById.has(unitId)) this.focusedShipId = unitId;
@@ -479,11 +511,16 @@ class NavalBattleSimulation {
         }
         this.enterDeploymentPhase(false, 'teamA', this.currentRoster);
       },
-      onStartVsAIDeploy: (mapId, roster, preset) => {
+      onStartVsAIDeploy: (mapId, roster, preset, customSandboxMap) => {
         this.setGameMode('pvp');
         this.pvpSubMode = 'vs_ai';
         this.pvpMyFleet = 'teamA';
-        this.currentMapId = mapId;
+        if (customSandboxMap) {
+          this.sandbox.setMap(customSandboxMap, false);
+          this.currentMapId = 'sandbox';
+        } else {
+          this.currentMapId = mapId;
+        }
         this.currentRoster = roster;
         if (preset) {
           this.currentPresetName = preset.name;
@@ -2258,7 +2295,9 @@ class NavalBattleSimulation {
         this.tacticTextA,
         this.tacticTextB,
         this.amphibious.getSummary(),
-        this.getAllSelectableUnits()
+        this.getAllSelectableUnits(),
+        this.amphibious.getAmphibiousShipsHudInfo(),
+        this.isRTSEnabled() ? this.getRTSAllowedFleet() : null
       );
     }
   };

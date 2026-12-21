@@ -58,6 +58,7 @@ import {
   AMPHIBIOUS_SHIP_CATALOG,
   AmphibiousShipClassId,
   AmphibiousShipSpec,
+  LANDING_CRAFT_CATALOG,
   LandingCraftCargoItem,
   LoadedCraftEntry,
 } from '../config/amphibiousUnits';
@@ -300,6 +301,20 @@ interface GroundUnitRuntime {
   rtsMoveTarget?: THREE.Vector3 | null;
   tankSpec?: TankModelSpec;
   artSpec?: ArtilleryModelSpec;
+}
+
+export interface AmphibiousShipHudInfo {
+  unitId: string;
+  fleet: FleetSide;
+  nameCn: string;
+  shortTag: string;
+  hpRatio: number;
+  alive: boolean;
+  moving: boolean;
+  speedKt: number;
+  craftRemaining: number;
+  maxCraftSlots: number;
+  nextCraftLabel: string | null;
 }
 
 export interface AmphibiousSummary {
@@ -743,6 +758,28 @@ export class AmphibiousManager {
   public getAmphibiousShipById(unitId: string): AmphibiousShipRuntime | undefined {
     const rawId = unitId.startsWith('as-') ? unitId.slice(3) : unitId;
     return this.amphibShips.find((s) => s.id === rawId && s.alive);
+  }
+
+  public getAmphibiousShipsHudInfo(): AmphibiousShipHudInfo[] {
+    return this.amphibShips.map((as) => {
+      const next = as.craftList[0];
+      const nextCraftLabel = next
+        ? LANDING_CRAFT_CATALOG[next.craftId].nameCn
+        : null;
+      return {
+        unitId: `as-${as.id}`,
+        fleet: as.fleet,
+        nameCn: as.spec.nameCn,
+        shortTag: as.spec.shortTag,
+        hpRatio: Math.max(0, Math.min(1, as.hp / Math.max(1, as.maxHp))),
+        alive: as.alive,
+        moving: as.alive && !!as.rtsMoveTarget,
+        speedKt: as.alive && as.rtsMoveTarget ? Math.round(as.spec.speed * 0.55 * 10) / 10 : 0,
+        craftRemaining: as.craftList.length,
+        maxCraftSlots: as.spec.maxCraftSlots,
+        nextCraftLabel,
+      };
+    });
   }
 
   /**
@@ -1451,13 +1488,15 @@ export class AmphibiousManager {
         }
       }
     }
+    let movedAmphib = 0;
     for (const as of this.amphibShips) {
       if (as.alive && idSet.has(`as-${as.id}`) && (allowedFleet === 'both' || as.fleet === allowedFleet)) {
         as.rtsMoveTarget = new THREE.Vector3(targetPos.x, 0.5, targetPos.z);
+        movedAmphib++;
       }
     }
 
-    return matchedGround.length + matchedLC.length;
+    return matchedGround.length + matchedLC.length + movedAmphib;
   }
 
   public applyRTSStopToUnits(unitIds: string[], allowedFleet: FleetSide | 'both'): number {

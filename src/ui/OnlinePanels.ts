@@ -103,7 +103,12 @@ export interface OnlinePanelsCallbacks {
   onStartDemoSetup: (mapId?: MapId) => void;
   onOpenSandboxTerrain: (baseMapId: MapId, preset?: PresetSelection) => void;
   onOpenSandboxUnitDeploy: (baseMapId: MapId, preset?: PresetSelection) => void;
-  onStartVsAIDeploy: (mapId: MapId, roster: FleetRosterConfig, preset?: PresetSelection) => void;
+  onStartVsAIDeploy: (
+    mapId: MapId,
+    roster: FleetRosterConfig,
+    preset?: PresetSelection,
+    customSandboxMap?: MapConfig
+  ) => void;
   onJoinOnlineRoom: (room: PVPRoomSummary, myFleet: FleetSide) => void;
   onOpenConfigFromMenu: () => void;
 }
@@ -989,7 +994,15 @@ export class OnlinePanels {
       this.hostEl.querySelector('#loc-save-btn')?.addEventListener('click', () => {
         const name = (this.hostEl.querySelector('#loc-save-name') as HTMLInputElement).value.trim() || `本地存档 ${new Date().toLocaleTimeString()}`;
         const desc = (this.hostEl.querySelector('#loc-save-desc') as HTMLInputElement).value.trim();
-        createLocalSave(name, this.callbacks.getCurrentMode(), desc, this.callbacks.getCurrentPayload());
+        const payload = this.callbacks.getCurrentPayload();
+        if (payload.sandboxMap) {
+          payload.sandboxMap.name = name;
+          if (desc) payload.sandboxMap.subtitle = desc;
+          const activeSb = this.callbacks.getSandboxMap();
+          activeSb.name = name;
+          if (desc) activeSb.subtitle = desc;
+        }
+        createLocalSave(name, this.callbacks.getCurrentMode(), desc, payload);
         statusMsg = `已保存到本地存档「${name}」`;
         statusErr = false;
         render();
@@ -1313,6 +1326,7 @@ export class OnlinePanels {
     let mode: GameMode = initialMode;
     let selectedMapId: MapId = 'midway';
     let sandboxBaseMap: MapId = 'iwo_jima';
+    let aiMapChoice: string = selectedMapId;
     let pvpSub: 'vs_ai' | 'vs_player' = 'vs_ai';
     let pvpSubView: 'lobby' | 'create' = 'lobby';
     let statusMsg = '';
@@ -1486,7 +1500,7 @@ export class OnlinePanels {
       const localSandboxSaves = listLocalSaves().filter((s) => !!s.payload?.sandboxMap);
       const curSbMap = this.callbacks.getSandboxMap();
       const sbBundled = getBundledPresetForMap(sandboxBaseMap);
-      const aiBundled = getBundledPresetForMap(selectedMapId);
+      const aiBundled = getBundledPresetForMap(aiMapChoice);
       const crBundled = getBundledPresetForMap(crMapChoice);
 
       let contentHtml = '';
@@ -1541,19 +1555,41 @@ export class OnlinePanels {
             <div class="online-box">
               <div class="online-box-title">🤖 人机对战 · 选择地图与双方舰队</div>
               <div class="map-selector-grid" style="margin-bottom:10px">
-                ${MAP_CATALOG
+                ${nonSandboxMaps
                   .map(
                     (m) => `
-                  <button class="map-card ${selectedMapId === m.id ? 'active' : ''}" data-pvp-map="${m.id}">
-                    <div class="map-card-name">${m.id === 'sandbox' ? `🛠 ${curSbMap.name || m.name}` : m.name}</div>
+                  <button class="map-card ${aiMapChoice === m.id ? 'active' : ''}" data-pvp-map="${m.id}">
+                    <div class="map-card-name">${m.name}</div>
                     <div class="map-card-sub">${m.subtitle}</div>
                   </button>`
                   )
                   .join('')}
+                ${
+                  localSandboxSaves.length > 0
+                    ? localSandboxSaves
+                        .map(
+                          (s) => `
+                  <button class="map-card ${aiMapChoice === `local:${s.id}` ? 'active' : ''}" data-pvp-map="local:${s.id}">
+                    <div class="map-card-name">🛠 ${s.name}</div>
+                    <div class="map-card-sub">${s.description || s.payload.sandboxMap?.subtitle || '自定义沙盒地图'}</div>
+                  </button>`
+                        )
+                        .join('')
+                    : `
+                  <button class="map-card ${aiMapChoice === 'sandbox' ? 'active' : ''}" data-pvp-map="sandbox">
+                    <div class="map-card-name">🛠 ${curSbMap.name || '自定义沙盒地图'}</div>
+                    <div class="map-card-sub">${curSbMap.subtitle || '自定义沙盒地图'}</div>
+                  </button>`
+                }
               </div>
               ${renderPresetBarHtml('ai', aiBundled)}
               ${(() => {
-                const chosenMap = selectedMapId === 'sandbox' ? curSbMap : (MAP_CATALOG.find((m) => m.id === selectedMapId) ?? MAP_CATALOG[0]);
+                const chosenMap =
+                  aiMapChoice === 'sandbox'
+                    ? curSbMap
+                    : aiMapChoice.startsWith('local:')
+                    ? localSandboxSaves.find((s) => s.id === aiMapChoice.slice(6))?.payload?.sandboxMap ?? curSbMap
+                    : (MAP_CATALOG.find((m) => m.id === aiMapChoice) ?? MAP_CATALOG[0]);
                 const eco = getEconomyForMap(chosenMap);
                 const fLbl = (f: FactionPool) => (f === 'allies' ? '同盟国' : f === 'axis' ? '轴心国' : '不限');
                 return `
@@ -1822,8 +1858,10 @@ export class OnlinePanels {
 
       this.hostEl.querySelectorAll('[data-pvp-map]').forEach((b) => {
         b.addEventListener('click', () => {
-          selectedMapId = (b as HTMLElement).dataset.pvpMap as MapId;
-          maybeAutoSelectMapPreset(selectedMapId);
+          const val = (b as HTMLElement).dataset.pvpMap || 'open_ocean';
+          aiMapChoice = val;
+          selectedMapId = val.startsWith('local:') ? 'sandbox' : (val as MapId);
+          maybeAutoSelectMapPreset(aiMapChoice);
           render();
         });
       });
@@ -1854,14 +1892,27 @@ export class OnlinePanels {
         });
       });
       this.hostEl.querySelector('#hub-start-vs-ai-btn')?.addEventListener('click', () => {
+        let customSb: MapConfig | undefined;
+        let finalMapId: MapId = selectedMapId;
+        if (aiMapChoice.startsWith('local:')) {
+          const sid = aiMapChoice.slice(6);
+          const found = listLocalSaves().find((s) => s.id === sid);
+          if (found?.payload?.sandboxMap) {
+            customSb = JSON.parse(JSON.stringify(found.payload.sandboxMap)) as MapConfig;
+            customSb.name = found.name || customSb.name;
+            if (found.description) customSb.subtitle = found.description;
+            finalMapId = 'sandbox';
+          }
+        }
         this.closeModal();
         this.callbacks.onStartVsAIDeploy(
-          selectedMapId,
+          finalMapId,
           {
             teamA: [...aiRoster.teamA],
             teamB: [...aiRoster.teamB],
           },
-          { name: chosenPresetName, config: chosenPresetCfg }
+          { name: chosenPresetName, config: chosenPresetCfg },
+          customSb
         );
       });
 
@@ -2017,6 +2068,8 @@ export class OnlinePanels {
         const baseMapForEco =
           rawMapChoice === 'sandbox'
             ? this.callbacks.getSandboxMap()
+            : rawMapChoice.startsWith('local:')
+            ? listLocalSaves().find((s) => s.id === rawMapChoice.slice(6))?.payload?.sandboxMap ?? this.callbacks.getSandboxMap()
             : rawMapChoice === 'export' && importedPVPMap
             ? importedPVPMap.map
             : MAP_CATALOG.find((m) => m.id === rawMapChoice) ?? MAP_CATALOG[0];
