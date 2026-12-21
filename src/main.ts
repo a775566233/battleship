@@ -148,6 +148,8 @@ class NavalBattleSimulation {
   private ecoTimeLeftSec = 120;
   private ecoTimerAccum = 0;
   private ecoNextSeq = 1;
+  private ecoSubmittedOnline = false;
+  private lastOnlineCustomMapJson: string | null = null;
   private activeBattlePlans: { teamA: SideDeploymentPlan; teamB: SideDeploymentPlan } | null = null;
   private battleInitialFlags: { teamA: number; teamB: number } | null = null;
   private sandboxEntrySnapshotJson: string | null = null;
@@ -2893,6 +2895,7 @@ class NavalBattleSimulation {
       this.ecoSelectedId = null;
       this.ecoTimeLeftSec = eco.deployTimeSec;
       this.ecoTimerAccum = 0;
+      this.ecoSubmittedOnline = false;
       this.rebuildEcoMarkers();
     } else {
       this.ecoDeployActive = false;
@@ -3145,6 +3148,8 @@ class NavalBattleSimulation {
     }));
 
     if (isOnlinePVP && this.onlineWS) {
+      if (this.ecoSubmittedOnline) return;
+      this.ecoSubmittedOnline = true;
       this.onlineWS.sendDeployment(shipPoses, true, JSON.stringify(this.ecoPlan));
       this.onlinePanels.showToast('已确认部署，等待对手...');
       return;
@@ -3506,22 +3511,29 @@ class NavalBattleSimulation {
     this.activeOnlineRoomId = roomSummary.id;
     this.currentMapId = roomSummary.mapId;
     this.onlineChatLines = [];
+    this.lastOnlineCustomMapJson = null;
+    this.ecoSubmittedOnline = false;
 
     this.onlineWS = this.serverClient.connectRoomWS(roomSummary.id, {
       onRoomState: (state) => {
         this.onlineRoomState = state;
-        this.currentMapId = state.mapId;
-        if (state.mapId === 'sandbox' && state.customMapJson) {
-          try {
-            const parsedMap = JSON.parse(state.customMapJson) as MapConfig;
-            this.sandbox.setMap(parsedMap, false);
-            if (!state.presetJson && parsedMap.defaultPreset && typeof parsedMap.defaultPreset === 'object') {
-              this.userConfigOverride = JSON.parse(JSON.stringify(parsedMap.defaultPreset)) as BattleConfig;
-              this.battleConfig = this.userConfigOverride;
-              this.currentPresetName = parsedMap.defaultPresetName || '地图默认预设';
+        this.currentMapId = state.hasCustomMap ? 'sandbox' : state.mapId;
+        let customMapUpdated = false;
+        if ((state.mapId === 'sandbox' || state.hasCustomMap) && state.customMapJson) {
+          if (state.customMapJson !== this.lastOnlineCustomMapJson) {
+            try {
+              const parsedMap = JSON.parse(state.customMapJson) as MapConfig;
+              this.sandbox.setMap(parsedMap, false);
+              this.lastOnlineCustomMapJson = state.customMapJson;
+              customMapUpdated = true;
+              if (!state.presetJson && parsedMap.defaultPreset && typeof parsedMap.defaultPreset === 'object') {
+                this.userConfigOverride = JSON.parse(JSON.stringify(parsedMap.defaultPreset)) as BattleConfig;
+                this.battleConfig = this.userConfigOverride;
+                this.currentPresetName = parsedMap.defaultPresetName || '地图默认预设';
+              }
+            } catch {
+              // ignore malformed custom map JSON
             }
-          } catch {
-            // ignore malformed custom map JSON
           }
         }
         if (state.presetJson) {
@@ -3552,16 +3564,34 @@ class NavalBattleSimulation {
           if (!this.rts.deploymentActive) {
             this.enterDeploymentPhase(true, myFleet, this.currentRoster);
           } else {
+            if (customMapUpdated) {
+              const mapCfg = this.currentMapId === 'sandbox' ? this.sandbox.map : getMapConfig(this.currentMapId);
+              this.terrain.loadMap(mapCfg);
+              this.amphibious.loadMap(mapCfg, this.battleConfig, this.currentAirfieldOverrides);
+              const zones = computeMapDeployZones(mapCfg);
+              this.rts.activeDeployZones = zones;
+              let eco = getEconomyForMap(mapCfg);
+              if (state.limits?.economyConfigJson) {
+                try {
+                  eco = JSON.parse(state.limits.economyConfigJson) as BattleEconomyConfig;
+                } catch {
+                  // fallback
+                }
+              }
+              this.ecoConfig = eco;
+              this.rebuildEcoMarkers();
+            }
             this.refreshDeploymentPanel();
           }
         }
       },
       onBattleStart: (msg) => {
-        this.currentMapId = msg.mapId;
-        if (msg.mapId === 'sandbox' && msg.customMapJson) {
+        this.currentMapId = msg.customMapJson ? 'sandbox' : msg.mapId;
+        if ((msg.mapId === 'sandbox' || msg.customMapJson) && msg.customMapJson) {
           try {
             const parsedMap = JSON.parse(msg.customMapJson) as MapConfig;
             this.sandbox.setMap(parsedMap, false);
+            this.lastOnlineCustomMapJson = msg.customMapJson;
             if (!msg.presetJson && parsedMap.defaultPreset && typeof parsedMap.defaultPreset === 'object') {
               this.userConfigOverride = JSON.parse(JSON.stringify(parsedMap.defaultPreset)) as BattleConfig;
               this.battleConfig = this.userConfigOverride;
@@ -3581,33 +3611,51 @@ class NavalBattleSimulation {
             // ignore malformed preset JSON
           }
         }
-        if (msg.teamADeployJson && msg.teamBDeployJson) {
+        let parsedPlanA: SideDeploymentPlan | null = null;
+        let parsedPlanB: SideDeploymentPlan | null = null;
+        if (msg.teamADeployJson) {
           try {
-            const pA = JSON.parse(msg.teamADeployJson) as SideDeploymentPlan;
-            const pB = JSON.parse(msg.teamBDeployJson) as SideDeploymentPlan;
-            this.activeBattlePlans = { teamA: pA, teamB: pB };
-            this.currentRoster = {
-              teamA: pA.ships.map((s) => s.classId),
-              teamB: pB.ships.map((s) => s.classId),
-            };
+            parsedPlanA = JSON.parse(msg.teamADeployJson) as SideDeploymentPlan;
           } catch {
-            // fallback to legacy roster/deployments
+            parsedPlanA = null;
           }
-        } else {
-          this.currentRoster = { teamA: msg.teamARoster, teamB: msg.teamBRoster };
         }
-        this.customDeployments = {
-          teamA: msg.teamADeployments,
-          teamB: msg.teamBDeployments,
-        };
+        if (msg.teamBDeployJson) {
+          try {
+            parsedPlanB = JSON.parse(msg.teamBDeployJson) as SideDeploymentPlan;
+          } catch {
+            parsedPlanB = null;
+          }
+        }
+        if (parsedPlanA || parsedPlanB) {
+          const pA: SideDeploymentPlan = parsedPlanA ?? { ships: [], landUnits: [] };
+          const pB: SideDeploymentPlan = parsedPlanB ?? { ships: [], landUnits: [] };
+          this.activeBattlePlans = { teamA: pA, teamB: pB };
+          this.currentRoster = {
+            teamA: pA.ships.map((s) => s.classId),
+            teamB: pB.ships.map((s) => s.classId),
+          };
+          this.customDeployments = {
+            teamA: pA.ships.map((s, i) => ({ rosterIdx: i, classId: s.classId, x: s.x, z: s.z, heading: s.heading })),
+            teamB: pB.ships.map((s, i) => ({ rosterIdx: i, classId: s.classId, x: s.x, z: s.z, heading: s.heading })),
+          };
+        } else {
+          this.activeBattlePlans = null;
+          this.currentRoster = { teamA: msg.teamARoster ?? [], teamB: msg.teamBRoster ?? [] };
+          this.customDeployments = {
+            teamA: msg.teamADeployments ?? [],
+            teamB: msg.teamBDeployments ?? [],
+          };
+        }
         this.ecoDeployActive = false;
+        this.ecoSubmittedOnline = false;
         this.rts.exitDeployment();
         this.onlinePanels.hideDeploymentPanel();
         this.onlinePanels.closeModal();
         this.inSetupScreen = false;
         this.startNewBattle(false).then(() => {
-          this.rts.selectAllFleet(this.allShips, this.pvpMyFleet);
-          this.rtsBarDirty = true;
+          this.rts.selectAllUnits(this.getAllSelectableUnits(), this.pvpMyFleet);
+          this.rtsBarDirty = false;
           this.refreshRTSBar();
           this.onlinePanels.showToast('⚔ 双方部署完成，联机 PVP 海战正式打响！');
         });
@@ -3644,7 +3692,10 @@ class NavalBattleSimulation {
           });
         }
       },
-      onError: (err) => this.onlinePanels.showToast(err, true),
+      onError: (err) => {
+        this.ecoSubmittedOnline = false;
+        this.onlinePanels.showToast(err, true);
+      },
       onClosed: (reason) => {
         if (this.activeOnlineRoomId === roomSummary.id) {
           this.onlinePanels.showToast(`房间已结束：${reason}`, true);
