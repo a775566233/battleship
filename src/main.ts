@@ -3197,6 +3197,7 @@ class NavalBattleSimulation {
       this.onlinePanels.showEconomyDeploymentPanel({
         myFleet,
         economy: eco,
+        limits: this.onlineRoomState?.limits ?? null,
         plan: this.ecoPlan,
         activeTab: this.ecoTab,
         canBuyAmphib,

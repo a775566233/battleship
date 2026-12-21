@@ -62,23 +62,26 @@ export const PVP_EXTRA_UNITS: Array<{
     | 'tank'
     | 'artillery'
     | 'infantry'
+    | 'amphibious_ship'
     | 'landing_craft'
     | 'aircraft';
   name: string;
   unit: string;
   defaultMax: number;
+  group?: 'ship' | 'land_air';
 }> = [
-  { id: 'coastal_battery', name: '🎯 岸防炮', unit: '座', defaultMax: 6 },
-  { id: 'airfield', name: '🛫 岛屿机场', unit: '座', defaultMax: 2 },
-  { id: 'pillbox', name: '🧱 机枪碉堡', unit: '座', defaultMax: 8 },
-  { id: 'at_bunker', name: '🛡 反坦克碉堡', unit: '座', defaultMax: 6 },
-  { id: 'aa_fort', name: '💥 88防空阵地', unit: '座', defaultMax: 6 },
-  { id: 'trench', name: '🪖 防御战壕', unit: '条', defaultMax: 10 },
-  { id: 'tank', name: '🚜 坦克', unit: '辆', defaultMax: 10 },
-  { id: 'artillery', name: '💣 野战火炮', unit: '门', defaultMax: 6 },
-  { id: 'infantry', name: '🔫 步兵班', unit: '支', defaultMax: 16 },
-  { id: 'landing_craft', name: '🚤 登陆艇', unit: '艘', defaultMax: 8 },
-  { id: 'aircraft', name: '✈ 机库上限', unit: '架', defaultMax: 90 },
+  { id: 'amphibious_ship', name: '🚢 登陆舰 AMPH', unit: '艘', defaultMax: 4, group: 'ship' },
+  { id: 'landing_craft', name: '🚤 登陆艇 LC', unit: '艘', defaultMax: 8, group: 'ship' },
+  { id: 'coastal_battery', name: '🎯 岸防炮', unit: '座', defaultMax: 6, group: 'land_air' },
+  { id: 'airfield', name: '🛫 岛屿机场', unit: '座', defaultMax: 2, group: 'land_air' },
+  { id: 'pillbox', name: '🧱 机枪碉堡', unit: '座', defaultMax: 8, group: 'land_air' },
+  { id: 'at_bunker', name: '🛡 反坦克碉堡', unit: '座', defaultMax: 6, group: 'land_air' },
+  { id: 'aa_fort', name: '💥 防空阵地', unit: '座', defaultMax: 6, group: 'land_air' },
+  { id: 'trench', name: '🪖 防御战壕(m)', unit: 'm', defaultMax: 600, group: 'land_air' },
+  { id: 'tank', name: '🚜 坦克', unit: '辆', defaultMax: 10, group: 'land_air' },
+  { id: 'artillery', name: '💣 野战火炮', unit: '门', defaultMax: 6, group: 'land_air' },
+  { id: 'infantry', name: '🔫 步兵班', unit: '支', defaultMax: 16, group: 'land_air' },
+  { id: 'aircraft', name: '✈ 机库上限', unit: '架', defaultMax: 90, group: 'land_air' },
 ];
 
 export const DEFAULT_PVP_LIMITS: PVPLimits = {

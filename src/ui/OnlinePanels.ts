@@ -825,7 +825,7 @@ export class OnlinePanels {
                   </span>
                 </div>
               </div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid rgba(148,197,255,0.14)">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
                 ${
                   localList.length > 0
                     ? `
@@ -837,11 +837,6 @@ export class OnlinePanels {
                   <button class="primary-restart" id="srv-from-local-btn" style="padding:7px 14px;font-size:13px" ${serverUsed >= serverMax ? 'disabled' : ''}>☁ 转存到云端</button>`
                     : `<span style="font-size:12px;color:#8fb0cf">暂无可转存的本地存档</span>`
                 }
-              </div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <input id="srv-save-name" class="online-input" placeholder="输入存档名称" style="flex:1;min-width:180px" />
-                <input id="srv-save-desc" class="online-input" placeholder="备注（可选）" style="flex:1;min-width:160px" />
-                <button class="ctrl-btn" id="srv-save-btn" style="padding:7px 14px;font-size:13px" ${serverUsed >= serverMax ? 'disabled' : ''}>☁ 保存当前到云端</button>
               </div>
             </div>
             <div class="online-list" style="margin-top:10px;max-height:280px;overflow-y:auto">
@@ -1158,26 +1153,6 @@ export class OnlinePanels {
         }
       });
 
-      this.hostEl.querySelector('#srv-save-btn')?.addEventListener('click', async () => {
-        const name = (this.hostEl.querySelector('#srv-save-name') as HTMLInputElement).value.trim() || `云端存档 ${new Date().toLocaleTimeString()}`;
-        const desc = (this.hostEl.querySelector('#srv-save-desc') as HTMLInputElement).value.trim();
-        try {
-          const payload = this.callbacks.getCurrentPayload();
-          if (payload.sandboxMap) {
-            payload.sandboxMap.name = name;
-            if (desc) payload.sandboxMap.subtitle = desc;
-          }
-          await this.client.createServerSave(name, this.callbacks.getCurrentMode(), desc, payload);
-          statusMsg = `已保存到云端存档「${name}」`;
-          statusErr = false;
-          await loadServerList();
-        } catch (e: any) {
-          statusMsg = e.message;
-          statusErr = true;
-          render();
-        }
-      });
-
       this.hostEl.querySelectorAll('[data-srv-load]').forEach((b) => {
         b.addEventListener('click', () => {
           const id = Number((b as HTMLElement).dataset.srvLoad);
@@ -1488,6 +1463,17 @@ export class OnlinePanels {
     let foundRoomByCode: PVPRoomSummary | null = null;
     let crMapChoice = 'open_ocean';
     let importedPVPMap: { name: string; map: MapConfig } | null = null;
+    const initCrEco = getEconomyForMap(MAP_CATALOG.find((m) => m.id === crMapChoice) ?? MAP_CATALOG[0]);
+    let crName = '';
+    let crPass = '';
+    let crHidden = false;
+    let crMaxShips = Math.min(5, serverLimits.maxShipsPerFleet);
+    let crMaxTons = serverLimits.maxTotalTons;
+    let crEcoBudgetA = initCrEco.budgetA;
+    let crEcoBudgetB = initCrEco.budgetB;
+    let crEcoFactionA: FactionPool = initCrEco.allowedFactions.teamA;
+    let crEcoFactionB: FactionPool = initCrEco.allowedFactions.teamB;
+    let crEcoDeploySec = initCrEco.deployTimeSec;
     const initActive = this.callbacks.getActivePreset();
     let chosenPresetKey = initActive.name === '默认预设' ? 'default' : 'custom';
     let chosenPresetName = initActive.name || '默认预设';
@@ -1590,6 +1576,19 @@ export class OnlinePanels {
         statusMsg = `已自动选用地图附带预设「${bundled.name}」`;
         statusErr = false;
       }
+    };
+
+    const syncCreateRoomMapConfig = (mapKey: string) => {
+      const chosenMap =
+        resolveCustomMapChoice(mapKey)?.map ??
+        (MAP_CATALOG.find((m) => m.id === mapKey) ?? MAP_CATALOG[0]);
+      const eco = getEconomyForMap(chosenMap);
+      crEcoBudgetA = eco.budgetA;
+      crEcoBudgetB = eco.budgetB;
+      crEcoFactionA = eco.allowedFactions.teamA;
+      crEcoFactionB = eco.allowedFactions.teamB;
+      crEcoDeploySec = eco.deployTimeSec;
+      maybeAutoSelectMapPreset(mapKey);
     };
 
     const renderPresetBarHtml = (prefix: string, bundled: PresetSelection | null): string => {
@@ -1880,7 +1879,7 @@ export class OnlinePanels {
               <div class="pvp-create-grid">
                 <div class="online-form-row">
                   <label>房间名称</label>
-                  <input id="cr-name" class="online-input" placeholder="输入房间名称" />
+                  <input id="cr-name" class="online-input" placeholder="输入房间名称" value="${crName.replace(/"/g, '&quot;')}" />
                 </div>
                 <div class="online-form-row">
                   <label>对战地图</label>
@@ -1914,48 +1913,48 @@ export class OnlinePanels {
                 </div>
                 <div class="online-form-row">
                   <label>房间密码（可选）</label>
-                  <input id="cr-pass" type="password" class="online-input" placeholder="留空无密码" />
+                  <input id="cr-pass" type="password" class="online-input" placeholder="留空无密码" value="${crPass.replace(/"/g, '&quot;')}" />
                 </div>
                 <div class="online-form-row" style="justify-content:flex-end">
                   <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:18px">
-                    <input type="checkbox" id="cr-hidden" /> 🙈 隐藏房间（仅房间码可见）
+                    <input type="checkbox" id="cr-hidden" ${crHidden ? 'checked' : ''} /> 🙈 隐藏房间（仅房间码可见）
                   </label>
                 </div>
                 <div class="online-form-row">
                   <label>单方舰船上限（最大 ${serverLimits.maxShipsPerFleet}）</label>
-                  <input id="cr-max-ships" type="number" class="online-input" min="1" max="${serverLimits.maxShipsPerFleet}" value="${Math.min(5, serverLimits.maxShipsPerFleet)}" />
+                  <input id="cr-max-ships" type="number" class="online-input" min="1" max="${serverLimits.maxShipsPerFleet}" value="${Math.min(crMaxShips, serverLimits.maxShipsPerFleet)}" />
                 </div>
                 <div class="online-form-row">
                   <label>总吨位上限（最大 ${serverLimits.maxTotalTons}t）</label>
-                  <input id="cr-max-tons" type="number" class="online-input" min="5000" max="${serverLimits.maxTotalTons}" step="5000" value="${serverLimits.maxTotalTons}" />
+                  <input id="cr-max-tons" type="number" class="online-input" min="5000" max="${serverLimits.maxTotalTons}" step="5000" value="${Math.min(crMaxTons, serverLimits.maxTotalTons)}" />
                 </div>
                 <div class="online-form-row">
                   <label>红方经费</label>
-                  <input id="cr-eco-ba" type="number" class="online-input" min="500" step="200" value="6000" />
+                  <input id="cr-eco-ba" type="number" class="online-input" min="500" step="200" value="${crEcoBudgetA}" />
                 </div>
                 <div class="online-form-row">
                   <label>蓝方经费</label>
-                  <input id="cr-eco-bb" type="number" class="online-input" min="500" step="200" value="6000" />
+                  <input id="cr-eco-bb" type="number" class="online-input" min="500" step="200" value="${crEcoBudgetB}" />
                 </div>
                 <div class="online-form-row">
                   <label>红方阵营</label>
                   <select id="cr-eco-fa" class="online-input">
-                    <option value="allies" selected>同盟国</option>
-                    <option value="axis">轴心国</option>
-                    <option value="both">不限</option>
+                    <option value="allies" ${crEcoFactionA === 'allies' ? 'selected' : ''}>同盟国</option>
+                    <option value="axis" ${crEcoFactionA === 'axis' ? 'selected' : ''}>轴心国</option>
+                    <option value="both" ${crEcoFactionA === 'both' ? 'selected' : ''}>不限</option>
                   </select>
                 </div>
                 <div class="online-form-row">
                   <label>蓝方阵营</label>
                   <select id="cr-eco-fb" class="online-input">
-                    <option value="axis" selected>轴心国</option>
-                    <option value="allies">同盟国</option>
-                    <option value="both">不限</option>
+                    <option value="axis" ${crEcoFactionB === 'axis' ? 'selected' : ''}>轴心国</option>
+                    <option value="allies" ${crEcoFactionB === 'allies' ? 'selected' : ''}>同盟国</option>
+                    <option value="both" ${crEcoFactionB === 'both' ? 'selected' : ''}>不限</option>
                   </select>
                 </div>
                 <div class="online-form-row">
                   <label>部署时间（秒）</label>
-                  <input id="cr-eco-dt" type="number" class="online-input" min="30" max="600" step="10" value="120" />
+                  <input id="cr-eco-dt" type="number" class="online-input" min="30" max="600" step="10" value="${crEcoDeploySec}" />
                 </div>
               </div>
               ${renderPresetBarHtml('cr', crBundled)}
@@ -1970,19 +1969,37 @@ export class OnlinePanels {
                       <input type="number" data-cr-cat-max="${c.id}" min="0" max="${srvMax}" value="${srvMax}" ${srvAllowed ? '' : 'disabled'} style="width:52px" />
                     </div>`;
                 }).join('')}
-              </div>
-              <div style="font-size:12px;color:#fde68a;margin:10px 0 6px">🏝 两栖与陆空单位限制：</div>
-              <div class="pvp-cat-limits-row">
-                ${PVP_EXTRA_UNITS.map((u) => {
-                  const srvList = serverLimits.allowedUnitTypes ?? PVP_EXTRA_UNITS.map((x) => x.id);
-                  const srvAllowed = srvList.includes(u.id);
-                  const srvMax = serverLimits.maxPerUnitType?.[u.id] ?? u.defaultMax;
-                  return `
+                ${PVP_EXTRA_UNITS.filter((u) => u.group === 'ship')
+                  .map((u) => {
+                    const srvList = serverLimits.allowedUnitTypes ?? PVP_EXTRA_UNITS.map((x) => x.id);
+                    const srvAllowed =
+                      srvList.includes(u.id) || (u.id === 'amphibious_ship' && srvList.includes('landing_craft'));
+                    const srvMax = serverLimits.maxPerUnitType?.[u.id] ?? u.defaultMax;
+                    return `
                     <div class="pvp-cat-box ${srvAllowed ? '' : 'disabled'}">
                       <label><input type="checkbox" data-cr-unit="${u.id}" ${srvAllowed ? 'checked' : 'disabled'} /> ${u.name}</label>
                       <input type="number" data-cr-unit-max="${u.id}" min="0" max="${srvMax}" value="${srvMax}" ${srvAllowed ? '' : 'disabled'} style="width:52px" title="上限 (${u.unit})" />
                     </div>`;
-                }).join('')}
+                  })
+                  .join('')}
+              </div>
+              <div style="font-size:12px;color:#fde68a;margin:10px 0 6px">🏝 陆空与工事单位限制：</div>
+              <div class="pvp-cat-limits-row">
+                ${PVP_EXTRA_UNITS.filter((u) => u.group !== 'ship')
+                  .map((u) => {
+                    const srvList = serverLimits.allowedUnitTypes ?? PVP_EXTRA_UNITS.map((x) => x.id);
+                    const srvAllowed = srvList.includes(u.id);
+                    let srvMax = serverLimits.maxPerUnitType?.[u.id] ?? u.defaultMax;
+                    if (u.id === 'trench' && srvMax > 0 && srvMax <= 50) srvMax = u.defaultMax;
+                    const stepAttr = u.id === 'trench' ? 'step="50"' : '';
+                    const widthPx = u.id === 'trench' ? 66 : 52;
+                    return `
+                    <div class="pvp-cat-box ${srvAllowed ? '' : 'disabled'}">
+                      <label><input type="checkbox" data-cr-unit="${u.id}" ${srvAllowed ? 'checked' : 'disabled'} /> ${u.name}</label>
+                      <input type="number" data-cr-unit-max="${u.id}" min="0" max="${srvMax}" ${stepAttr} value="${srvMax}" ${srvAllowed ? '' : 'disabled'} style="width:${widthPx}px" title="上限 (${u.unit})" />
+                    </div>`;
+                  })
+                  .join('')}
               </div>
               <div style="margin-top:12px;display:flex;justify-content:flex-end">
                 <button class="primary-restart" id="cr-submit-btn">⚔ 创建并进入房间</button>
@@ -2137,6 +2154,7 @@ export class OnlinePanels {
       this.hostEl.querySelector('#pvp-refresh-btn')?.addEventListener('click', () => void refreshRooms());
       this.hostEl.querySelector('#pvp-open-create-btn')?.addEventListener('click', () => {
         pvpSubView = 'create';
+        syncCreateRoomMapConfig(crMapChoice);
         render();
       });
       this.hostEl.querySelector('#pvp-back-lobby-btn')?.addEventListener('click', () => {
@@ -2178,9 +2196,40 @@ export class OnlinePanels {
         });
       });
 
+      this.hostEl.querySelector('#cr-name')?.addEventListener('input', (e) => {
+        crName = (e.target as HTMLInputElement).value;
+      });
+      this.hostEl.querySelector('#cr-pass')?.addEventListener('input', (e) => {
+        crPass = (e.target as HTMLInputElement).value;
+      });
+      this.hostEl.querySelector('#cr-hidden')?.addEventListener('change', (e) => {
+        crHidden = (e.target as HTMLInputElement).checked;
+      });
+      this.hostEl.querySelector('#cr-max-ships')?.addEventListener('change', (e) => {
+        crMaxShips = Math.max(1, Number((e.target as HTMLInputElement).value) || 5);
+      });
+      this.hostEl.querySelector('#cr-max-tons')?.addEventListener('change', (e) => {
+        crMaxTons = Math.max(5000, Number((e.target as HTMLInputElement).value) || serverLimits.maxTotalTons);
+      });
+      this.hostEl.querySelector('#cr-eco-ba')?.addEventListener('change', (e) => {
+        crEcoBudgetA = Math.max(500, Number((e.target as HTMLInputElement).value) || 6000);
+      });
+      this.hostEl.querySelector('#cr-eco-bb')?.addEventListener('change', (e) => {
+        crEcoBudgetB = Math.max(500, Number((e.target as HTMLInputElement).value) || 6000);
+      });
+      this.hostEl.querySelector('#cr-eco-fa')?.addEventListener('change', (e) => {
+        crEcoFactionA = (e.target as HTMLSelectElement).value as FactionPool;
+      });
+      this.hostEl.querySelector('#cr-eco-fb')?.addEventListener('change', (e) => {
+        crEcoFactionB = (e.target as HTMLSelectElement).value as FactionPool;
+      });
+      this.hostEl.querySelector('#cr-eco-dt')?.addEventListener('change', (e) => {
+        crEcoDeploySec = Math.max(30, Math.min(600, Number((e.target as HTMLInputElement).value) || 120));
+      });
+
       this.hostEl.querySelector('#cr-map')?.addEventListener('change', (e) => {
         crMapChoice = (e.target as HTMLSelectElement).value;
-        maybeAutoSelectMapPreset(crMapChoice);
+        syncCreateRoomMapConfig(crMapChoice);
         render();
       });
 
@@ -2199,11 +2248,9 @@ export class OnlinePanels {
               map: payload.sandboxMap,
             };
             crMapChoice = 'export';
+            syncCreateRoomMapConfig('export');
             const bundled = getBundledPresetForMap('export');
             if (bundled) {
-              chosenPresetKey = 'map_bundled';
-              chosenPresetName = bundled.name;
-              chosenPresetCfg = JSON.parse(JSON.stringify(bundled.config));
               statusMsg = `已载入自定义地图「${importedPVPMap.name}」及附带预设「${bundled.name}」`;
             } else {
               statusMsg = `已载入自定义地图「${importedPVPMap.name}」`;
@@ -2257,8 +2304,11 @@ export class OnlinePanels {
         for (const u of PVP_EXTRA_UNITS) {
           const chk = this.hostEl.querySelector(`[data-cr-unit="${u.id}"]`) as HTMLInputElement | null;
           const inp = this.hostEl.querySelector(`[data-cr-unit-max="${u.id}"]`) as HTMLInputElement | null;
-          const srvMax = serverLimits.maxPerUnitType?.[u.id] ?? u.defaultMax;
-          if (chk?.checked && srvUnits.includes(u.id)) {
+          let srvMax = serverLimits.maxPerUnitType?.[u.id] ?? u.defaultMax;
+          if (u.id === 'trench' && srvMax > 0 && srvMax <= 50) srvMax = u.defaultMax;
+          const srvAllows =
+            srvUnits.includes(u.id) || (u.id === 'amphibious_ship' && srvUnits.includes('landing_craft'));
+          if (chk?.checked && srvAllows) {
             allowedUnitTypes.push(u.id);
           }
           maxPerUnitType[u.id] = Math.min(srvMax, Math.max(0, Number(inp?.value ?? srvMax)));
@@ -2320,14 +2370,14 @@ export class OnlinePanels {
   }
 
   // =========================================================================
-  // 4. ONLINE PVP ROOM LOBBY OVERLAY (Fleet Picking + Ready + Chat)
+  // 4. ONLINE PVP ROOM LOBBY OVERLAY (Ready + Chat; Units picked in Deployment)
   // =========================================================================
   public renderOnlineRoomLobby(
     state: PVPRoomState,
     myFleet: FleetSide,
     chatLines: Array<{ fleet: FleetSide; sender: string; text: string }>,
     handlers: {
-      onUpdateRoster: (roster: ShipClassId[]) => void;
+      onUpdateRoster?: (roster: ShipClassId[]) => void;
       onToggleReady: (ready: boolean) => void;
       onSendChat: (text: string) => void;
       onLeave: () => void;
@@ -2335,11 +2385,27 @@ export class OnlinePanels {
   ): void {
     const me = myFleet === 'teamA' ? state.teamA : state.teamB;
     const opp = myFleet === 'teamA' ? state.teamB : state.teamA;
-    const myRoster = me?.roster ?? [];
     const lim = state.limits;
-    const validationErr = validateRosterLimits(myRoster, lim);
-    const myTons = myRoster.reduce((acc, c) => acc + getShipTons(c), 0);
-    const allowedShips = SHIP_CATALOG.filter((s) => lim.allowedCategories.includes(s.category));
+    let ecoSummary = '';
+    if (lim.economyConfigJson) {
+      try {
+        const eco = JSON.parse(lim.economyConfigJson) as BattleEconomyConfig;
+        const fLbl = (f: FactionPool) => (f === 'allies' ? '同盟国' : f === 'axis' ? '轴心国' : '不限');
+        ecoSummary = `红方 $${eco.budgetA}（${fLbl(eco.allowedFactions.teamA)}） · 蓝方 $${eco.budgetB}（${fLbl(eco.allowedFactions.teamB)}） · 部署时限 ${eco.deployTimeSec}s`;
+      } catch {
+        // ignore
+      }
+    }
+    const formatUnitLimit = (u: (typeof PVP_EXTRA_UNITS)[number]) => {
+      const ok = !lim.allowedUnitTypes || lim.allowedUnitTypes.includes(u.id);
+      let cap = lim.maxPerUnitType?.[u.id] ?? u.defaultMax;
+      if (u.id === 'trench' && cap > 0 && cap <= 50) cap = u.defaultMax;
+      const label = u.name.replace(/^\S+\s+/, '').replace(/\(m\)$/, '');
+      const suffix = u.unit === 'm' ? 'm' : '';
+      return ok && cap > 0 ? `${label}≤${cap}${suffix}` : `${label}禁用`;
+    };
+    const shipExtraSummary = PVP_EXTRA_UNITS.filter((u) => u.group === 'ship').map(formatUnitLimit).join(' · ');
+    const landAirSummary = PVP_EXTRA_UNITS.filter((u) => u.group !== 'ship').map(formatUnitLimit).join(' · ');
 
     this.hostEl.innerHTML = `
       <div class="modal-backdrop">
@@ -2350,59 +2416,37 @@ export class OnlinePanels {
             ${state.hidden ? '<span class="cat-pill" style="background:rgba(168,85,247,0.3);color:#e9d5ff">隐藏房</span>' : ''}
           </div>
           <div class="modal-subtitle">
-            地图: ${state.hasCustomMap || state.mapId === 'sandbox' ? `🛠 ${state.customMapName || '自定义地图'}` : (MAP_CATALOG.find((m) => m.id === state.mapId)?.name ?? state.mapId)}${state.presetName ? ` · 预设: ${state.presetName}` : ''} · 舰队限制: ≤${lim.maxShipsPerFleet}艘 / ≤${Math.round(lim.maxTotalTons / 1000)}kt · 舰种: ${lim.allowedCategories.join('/')}
+            地图: ${state.hasCustomMap || state.mapId === 'sandbox' ? `🛠 ${state.customMapName || '自定义地图'}` : (MAP_CATALOG.find((m) => m.id === state.mapId)?.name ?? state.mapId)}${state.presetName ? ` · 预设: ${state.presetName}` : ''}
+            ${ecoSummary ? `<br /><span style="color:#86efac">${ecoSummary}</span>` : ''}
+            <br />
+            舰船限制: ≤${lim.maxShipsPerFleet}艘 / ≤${Math.round(lim.maxTotalTons / 1000)}kt · 舰种: ${lim.allowedCategories.join('/')} · ${shipExtraSummary}
             <br />
             <span style="color:#fde68a">
-              两栖/陆空限制: ${PVP_EXTRA_UNITS.map((u) => {
-                const ok = !lim.allowedUnitTypes || lim.allowedUnitTypes.includes(u.id);
-                const cap = lim.maxPerUnitType?.[u.id] ?? u.defaultMax;
-                const label = u.name.replace(/^\S+\s+/, '');
-                return ok && cap > 0 ? `${label}≤${cap}` : `${label}禁用`;
-              }).join(' · ')}
+              陆空/工事限制: ${landAirSummary}
             </span>
           </div>
 
-          ${validationErr ? `<div class="online-banner err">⚠ ${validationErr}</div>` : ''}
-
           <div class="pvp-ai-rosters" style="margin-top:8px">
             <div class="pvp-roster-col">
-              <div style="font-weight:700;color:${myFleet === 'teamA' ? '#ff8a70' : '#7dd3fc'};margin-bottom:6px">
-                你的舰队 (${myFleet === 'teamA' ? '红方·房主' : '蓝方·挑战者'} · ${myRoster.length}/${lim.maxShipsPerFleet}艘 · ${Math.round(myTons / 1000)}/${Math.round(lim.maxTotalTons / 1000)}kt)
+              <div style="font-weight:700;color:${myFleet === 'teamA' ? '#ff8a70' : '#7dd3fc'};margin-bottom:8px">
+                己方阵营：${myFleet === 'teamA' ? '🔴 红方（房主）' : '🔵 蓝方（挑战者）'} · ${me?.ready ? '✅ 已准备' : '⏳ 待准备'}
               </div>
-              <div style="display:flex;gap:6px;margin-bottom:8px">
-                <select id="rm-add-ship" class="online-input" style="flex:1">
-                  ${allowedShips.map((s) => `<option value="${s.classId}">[${s.category}] ${s.nameCn} (${Math.round(getShipTons(s.classId) / 1000)}kt)</option>`).join('')}
-                </select>
-                <button class="ctrl-btn" id="rm-add-btn" ${me?.ready ? 'disabled' : ''}>+添加</button>
-              </div>
-              <div class="pvp-chips">
-                ${myRoster
-                  .map(
-                    (cid, idx) =>
-                      `<span class="pvp-chip ${myFleet === 'teamA' ? 'red' : 'blue'}">[${getShipCategory(cid)}] ${SHIP_CATALOG.find((s) => s.classId === cid)?.nameCn ?? cid} ${me?.ready ? '' : `<button data-rm-ship="${idx}">×</button>`}</span>`
-                  )
-                  .join('')}
+              <div class="online-box" style="padding:12px;font-size:12.5px;color:#cbd5e1;line-height:1.6">
+                双方准备就绪后将进入<strong>自由部署阶段</strong>，届时可按经费与房间规则自由购买并摆放舰船、登陆舰艇、陆军与航空兵力。
               </div>
             </div>
 
             <div class="pvp-roster-col">
-              <div style="font-weight:700;color:${myFleet === 'teamA' ? '#7dd3fc' : '#ff8a70'};margin-bottom:6px">
-                对手状态：${opp ? `${opp.username} ${opp.ready ? '✅ 已准备' : '⏳ 选舰中'}` : '⏳ 等待对手通过房间列表或房间码加入...'}
+              <div style="font-weight:700;color:${myFleet === 'teamA' ? '#7dd3fc' : '#ff8a70'};margin-bottom:8px">
+                对手状态：${opp ? `${opp.username} ${opp.ready ? '✅ 已准备' : '⏳ 待准备'}` : '⏳ 等待对手通过房间列表或房间码加入...'}
               </div>
-              <div class="pvp-chips" style="margin-bottom:10px">
-                ${
-                  opp
-                    ? opp.roster
-                        .map(
-                          (cid) =>
-                            `<span class="pvp-chip ${myFleet === 'teamA' ? 'blue' : 'red'}">${SHIP_CATALOG.find((s) => s.classId === cid)?.nameCn ?? cid}</span>`
-                        )
-                        .join('')
-                    : '<div class="fleet-empty">将房间码 <strong>' + state.code + '</strong> 发给好友即可加入！</div>'
-                }
-              </div>
+              ${
+                opp
+                  ? ''
+                  : `<div class="fleet-empty" style="margin-bottom:10px">将房间码 <strong>${state.code}</strong> 发给好友即可加入！</div>`
+              }
               <div class="online-box" style="padding:8px">
-                <div style="max-height:95px;overflow-y:auto;font-size:12px;margin-bottom:6px" id="rm-chat-box">
+                <div style="max-height:110px;overflow-y:auto;font-size:12px;margin-bottom:6px" id="rm-chat-box">
                   ${chatLines.map((c) => `<div><strong style="color:${c.fleet === 'teamA' ? '#ff8a70' : '#7dd3fc'}">${c.sender}:</strong> ${c.text}</div>`).join('') || '<small style="color:#7c9bb8">房间聊天室</small>'}
                 </div>
                 <div style="display:flex;gap:6px">
@@ -2415,32 +2459,13 @@ export class OnlinePanels {
 
           <div class="modal-actions" style="margin-top:14px">
             <button class="secondary-btn" id="rm-leave-btn">退出房间</button>
-            <button class="primary-restart" id="rm-ready-btn" ${validationErr ? 'disabled' : ''}>
+            <button class="primary-restart" id="rm-ready-btn">
               ${me?.ready ? '❌ 取消准备' : '✅ 准备就绪（双方就绪后进入自由部署）'}
             </button>
           </div>
         </div>
       </div>
     `;
-
-    this.hostEl.querySelector('#rm-add-btn')?.addEventListener('click', () => {
-      const cid = (this.hostEl.querySelector('#rm-add-ship') as HTMLSelectElement).value as ShipClassId;
-      const next = [...myRoster, cid];
-      const err = validateRosterLimits(next, lim);
-      if (err) {
-        this.showToast(err, true);
-        return;
-      }
-      handlers.onUpdateRoster(next);
-    });
-
-    this.hostEl.querySelectorAll('[data-rm-ship]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const idx = Number((b as HTMLElement).dataset.rmShip);
-        const next = myRoster.filter((_, i) => i !== idx);
-        handlers.onUpdateRoster(next);
-      });
-    });
 
     this.hostEl.querySelector('#rm-ready-btn')?.addEventListener('click', () => {
       handlers.onToggleReady(!(me?.ready ?? false));
@@ -2544,6 +2569,7 @@ export class OnlinePanels {
   public showEconomyDeploymentPanel(opts: {
     myFleet: FleetSide;
     economy: BattleEconomyConfig;
+    limits?: PVPLimits | null;
     plan: SideDeploymentPlan;
     activeTab: 'sea' | 'land' | 'air' | 'amphib' | 'deployed';
     canBuyAmphib: boolean;
@@ -2577,19 +2603,50 @@ export class OnlinePanels {
     const timerTxt = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
     const factionPool = opts.economy.allowedFactions[opts.myFleet];
     const factionLabel = factionPool === 'allies' ? '同盟国' : factionPool === 'axis' ? '轴心国' : '不限';
+    const lim = opts.limits ?? null;
+
+    const getUnitCap = (ut: PVPExtraUnitType): number => {
+      if (!lim) return Infinity;
+      if (lim.allowedUnitTypes && !lim.allowedUnitTypes.includes(ut)) return 0;
+      const cap = lim.maxPerUnitType?.[ut];
+      if (ut === 'trench' && typeof cap === 'number' && cap > 0 && cap <= 50) return 600;
+      return typeof cap === 'number' ? Math.max(0, cap) : Infinity;
+    };
 
     let bodyHtml = '';
 
     if (opts.activeTab === 'sea') {
       const shipIds = getAllowedShipsForSide(opts.economy, opts.myFleet);
+      const curShips = opts.plan.ships;
+      const curTotalTons = curShips.reduce((sum, s) => sum + getShipTons(s.classId), 0);
+      const catCounts: Record<string, number> = {};
+      for (const s of curShips) {
+        const cat = getShipCategory(s.classId);
+        catCounts[cat] = (catCounts[cat] || 0) + 1;
+      }
       bodyHtml = shipIds
         .map((id) => {
           const meta = SHIP_CATALOG.find((s) => s.classId === id)!;
           const cost = getShipCost(id);
-          const canBuy = remaining >= cost;
+          let blockReason = '';
+          if (lim) {
+            if (!lim.allowedCategories.includes(meta.category)) {
+              blockReason = '禁用';
+            } else if (curShips.length >= lim.maxShipsPerFleet) {
+              blockReason = '舰数上限';
+            } else if (
+              lim.maxPerCategory[meta.category] !== undefined &&
+              (catCounts[meta.category] || 0) >= lim.maxPerCategory[meta.category]
+            ) {
+              blockReason = `${meta.category}上限`;
+            } else if (lim.maxTotalTons > 0 && curTotalTons + getShipTons(id) > lim.maxTotalTons) {
+              blockReason = '超吨位';
+            }
+          }
+          const canBuy = !blockReason && remaining >= cost;
           return `
             <button class="dep-item" data-buy-ship="${id}" ${canBuy ? '' : 'disabled'} style="opacity:${canBuy ? 1 : 0.45}">
-              <span><strong>${meta.nameCn}</strong> <small>${meta.categoryCn}</small></span>
+              <span><strong>${meta.nameCn}</strong> <small>${meta.categoryCn}${blockReason ? ` · ${blockReason}` : ''}</small></span>
               <span style="color:#fbbf24">$${cost}</span>
             </button>
           `;
@@ -2599,6 +2656,10 @@ export class OnlinePanels {
       if (!opts.economy.allowLandUnits) {
         bodyHtml = `<div class="dep-sub">当前地图仅限海上单位</div>`;
       } else {
+        const landCounts: Record<string, number> = {};
+        for (const l of opts.plan.landUnits) {
+          landCounts[l.kind] = (landCounts[l.kind] || 0) + (l.kind === 'trench' ? 30 : 1);
+        }
         const items: Array<{ key: string; label: string; tag: string; cost: number; kind: DeployableLandKind; modelId?: string; weapon?: string; caliberMm?: number }> = [];
         for (const tId of getAllowedTanksForSide(opts.economy, opts.myFleet)) {
           items.push({ key: `tank:${tId}`, label: TANK_CATALOG[tId].nameCn, tag: '坦克', cost: getTankCost(tId), kind: 'tank', modelId: tId });
@@ -2613,7 +2674,7 @@ export class OnlinePanels {
         items.push({ key: 'inf:mortar', label: '迫击炮班', tag: '步兵', cost: getInfantryCost('mortar'), kind: 'infantry', weapon: 'mortar' });
         items.push({ key: 'inf:flamethrower', label: '喷火工兵班', tag: '步兵', cost: getInfantryCost('flamethrower'), kind: 'infantry', weapon: 'flamethrower' });
         items.push({ key: 'inf:grenade', label: '手榴弹班', tag: '步兵', cost: getInfantryCost('grenade'), kind: 'infantry', weapon: 'grenade' });
-        items.push({ key: 'fort:trench', label: '防御战壕', tag: '工事', cost: getFortCost('trench'), kind: 'trench' });
+        items.push({ key: 'fort:trench', label: '防御战壕 (30m)', tag: '工事', cost: getFortCost('trench'), kind: 'trench' });
         items.push({ key: 'fort:pillbox', label: '机枪碉堡', tag: '工事', cost: getFortCost('pillbox'), kind: 'pillbox' });
         items.push({ key: 'fort:at_bunker', label: '反坦克碉堡', tag: '工事', cost: getFortCost('at_bunker'), kind: 'at_bunker' });
         for (const cbId of getAllowedCoastalBatteriesForSide(opts.economy, opts.myFleet)) {
@@ -2633,10 +2694,14 @@ export class OnlinePanels {
         }
         bodyHtml = items
           .map((it) => {
-            const canBuy = remaining >= it.cost;
+            const cap = getUnitCap(it.kind as PVPExtraUnitType);
+            const cur = landCounts[it.kind] || 0;
+            const addAmt = it.kind === 'trench' ? 30 : 1;
+            const blockReason = cap === 0 ? '禁用' : cur + addAmt > cap ? '已达上限' : '';
+            const canBuy = !blockReason && remaining >= it.cost;
             return `
               <button class="dep-item" data-buy-land="${it.key}" ${canBuy ? '' : 'disabled'} style="opacity:${canBuy ? 1 : 0.45}">
-                <span><strong>${it.label}</strong> <small>${it.tag}</small></span>
+                <span><strong>${it.label}</strong> <small>${it.tag}${blockReason ? ` · ${blockReason}` : ''}</small></span>
                 <span style="color:#fbbf24">$${it.cost}</span>
               </button>
             `;
@@ -2646,6 +2711,10 @@ export class OnlinePanels {
     } else if (opts.activeTab === 'air') {
       const carriers = opts.plan.ships.filter((s) => SHIP_CATALOG.find((m) => m.classId === s.classId)?.category === 'CV');
       const airfields = opts.plan.landUnits.filter((l) => l.kind === 'airfield');
+      const totalAirAcrossAll =
+        carriers.reduce((s, c) => s + getLoadoutTotalCount(c.aircraftLoadout ?? []), 0) +
+        airfields.reduce((s, a) => s + getLoadoutTotalCount(a.aircraftLoadout ?? []), 0);
+      const roomAirCap = getUnitCap('aircraft');
       const bases: Array<{
         id: string;
         label: string;
@@ -2677,7 +2746,8 @@ export class OnlinePanels {
         const curBase = bases.find((b) => b.id === opts.selectedUnitId) ?? bases[0];
         const curUsed = getLoadoutTotalCount(curBase.loadout);
         const curCap = curBase.capacity;
-        const capFull = curCap !== null && curUsed >= curCap;
+        const roomAirFull = totalAirAcrossAll >= roomAirCap;
+        const capFull = (curCap !== null && curUsed >= curCap) || roomAirFull;
         const curLoadoutCost = getLoadoutCost(curBase.loadout);
         const availWithRefund = remaining + curLoadoutCost;
         const pkgs = AIR_WING_PACKAGES.filter(
@@ -2696,7 +2766,9 @@ export class OnlinePanels {
           </div>
           ${
             curCap !== null
-              ? `<div style="font-size:11px;color:${capFull ? '#fbbf24' : '#93c5fd'};margin-bottom:6px">机库容量：${curUsed} / ${curCap} 架</div>`
+              ? `<div style="font-size:11px;color:${capFull ? '#fbbf24' : '#93c5fd'};margin-bottom:6px">机库容量：${curUsed} / ${curCap} 架${Number.isFinite(roomAirCap) ? ` · 总上限 ${totalAirAcrossAll}/${roomAirCap}` : ''}</div>`
+              : Number.isFinite(roomAirCap)
+              ? `<div style="font-size:11px;color:${roomAirFull ? '#fbbf24' : '#93c5fd'};margin-bottom:6px">总机库上限：${totalAirAcrossAll} / ${roomAirCap} 架</div>`
               : ''
           }
           <div style="font-size:11px;color:#93c5fd;margin:4px 0">历史编队套餐</div>
@@ -2705,7 +2777,7 @@ export class OnlinePanels {
               .map((p) => {
                 const c = getLoadoutCost(p.entries);
                 const pkgCount = getLoadoutTotalCount(p.entries);
-                const overCap = curCap !== null && pkgCount > curCap;
+                const overCap = (curCap !== null && pkgCount > curCap) || totalAirAcrossAll - curUsed + pkgCount > roomAirCap;
                 const isActive = curBase.activePackageId === p.id;
                 const canBuy = !isActive && !overCap && availWithRefund >= c;
                 return `<button class="dep-item ${isActive ? 'selected' : ''}" data-air-pkg="${p.id}" ${isActive || !canBuy ? 'disabled' : ''} style="opacity:${isActive || canBuy ? 1 : 0.45}"><span>${p.name}${isActive ? ' <small>已选</small>' : overCap ? ' <small style="color:#f87171">超容</small>' : ''}</span><span style="color:#fbbf24">$${c}</span></button>`;
@@ -2735,12 +2807,17 @@ export class OnlinePanels {
     } else if (opts.activeTab === 'amphib') {
       const aShips = opts.plan.amphibShips ?? [];
       const curShip = aShips.find((s) => s.id === opts.selectedUnitId) ?? aShips[0];
+      const amphibShipCap = getUnitCap('amphibious_ship');
+      const landingCraftCap = getUnitCap('landing_craft');
+      const totalCraftCount = aShips.reduce((sum, s) => sum + s.craftList.length, 0);
+      const amphibShipBlock = amphibShipCap === 0 ? '禁用' : aShips.length >= amphibShipCap ? '已达上限' : '';
+      const craftBlock = landingCraftCap === 0 ? '禁用' : totalCraftCount >= landingCraftCap ? '已达上限' : '';
       const shipShopHtml = Object.values(AMPHIBIOUS_SHIP_CATALOG)
         .map((sp) => {
-          const canBuy = remaining >= sp.cost;
+          const canBuy = !amphibShipBlock && remaining >= sp.cost;
           return `
             <button class="dep-item" data-buy-amphib="${sp.id}" ${canBuy ? '' : 'disabled'} style="opacity:${canBuy ? 1 : 0.45}">
-              <span><strong>${sp.nameCn}</strong> <small>${sp.shortTag} · ${sp.maxCraftSlots}艇</small></span>
+              <span><strong>${sp.nameCn}</strong> <small>${sp.shortTag} · ${sp.maxCraftSlots}艇${amphibShipBlock ? ` · ${amphibShipBlock}` : ''}</small></span>
               <span style="color:#fbbf24">$${sp.cost}</span>
             </button>
           `;
@@ -2758,11 +2835,11 @@ export class OnlinePanels {
               .map((s) => `<button class="ctrl-btn ${s.id === curShip.id ? 'active' : ''}" data-sel-aship="${s.id}" style="padding:3px 7px;font-size:11px">${AMPHIBIOUS_SHIP_CATALOG[s.classId].nameCn} (${s.craftList.length}/${AMPHIBIOUS_SHIP_CATALOG[s.classId].maxCraftSlots})</button>`)
               .join('')}
           </div>
-          <div style="font-size:11px;color:#93c5fd;margin:4px 0">打包登陆艇（剩余槽位 ${slotsLeft}）</div>
+          <div style="font-size:11px;color:#93c5fd;margin:4px 0">打包登陆艇（剩余槽位 ${slotsLeft}${Number.isFinite(landingCraftCap) ? ` · 总登陆艇 ${totalCraftCount}/${landingCraftCap}` : ''}）</div>
           ${bundles
             .map((b) => {
-              const ok = slotsLeft > 0 && remaining >= b.cost;
-              return `<button class="dep-item" data-add-bundle="${b.id}" ${ok ? '' : 'disabled'} style="opacity:${ok ? 1 : 0.45}"><span>${b.nameCn}</span><span style="color:#fbbf24">$${b.cost}</span></button>`;
+              const ok = !craftBlock && slotsLeft > 0 && remaining >= b.cost;
+              return `<button class="dep-item" data-add-bundle="${b.id}" ${ok ? '' : 'disabled'} style="opacity:${ok ? 1 : 0.45}"><span>${b.nameCn}${craftBlock ? ` <small>${craftBlock}</small>` : ''}</span><span style="color:#fbbf24">$${b.cost}</span></button>`;
             })
             .join('')}
           <div style="font-size:11px;color:#93c5fd;margin:6px 0 4px">空登陆艇（自定义装载）</div>
@@ -2770,7 +2847,7 @@ export class OnlinePanels {
             ${sp.allowedCraft
               .map((cid) => {
                 const cs = LANDING_CRAFT_CATALOG[cid];
-                const ok = slotsLeft > 0 && remaining >= cs.emptyCost;
+                const ok = !craftBlock && slotsLeft > 0 && remaining >= cs.emptyCost;
                 return `<button class="ctrl-btn" data-add-empty="${cid}" ${ok ? '' : 'disabled'} style="padding:3px 7px;font-size:11px">+${cs.nameCn.split(' ')[0]} ($${cs.emptyCost})</button>`;
               })
               .join('')}

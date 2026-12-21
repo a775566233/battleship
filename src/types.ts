@@ -791,6 +791,7 @@ export type PVPExtraUnitType =
   | 'tank'
   | 'artillery'
   | 'infantry'
+  | 'amphibious_ship'
   | 'landing_craft'
   | 'aircraft';
 
