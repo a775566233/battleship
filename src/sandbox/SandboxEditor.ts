@@ -341,6 +341,18 @@ export class SandboxEditor {
     return { ok: true, msg: `已更新${fleet === 'teamA' ? '红方' : '蓝方'}部署范围：${w} × ${d} m` };
   }
 
+  public syncEconomyFromMap(): void {
+    const eco = this.map.economy;
+    if (!eco) return;
+    this.brush.ecoBudgetA = eco.budgetA;
+    this.brush.ecoBudgetB = eco.budgetB;
+    this.brush.ecoDeploySec = eco.deployTimeSec;
+    this.brush.ecoFactionA = eco.allowedFactions.teamA;
+    this.brush.ecoFactionB = eco.allowedFactions.teamB;
+    this.brush.ecoAllowLand = eco.allowLandUnits;
+    this.brush.ecoAllowAirfields = eco.allowAirfields;
+  }
+
   public syncEconomyToMap(): void {
     this.map.economy = {
       budgetA: Math.max(500, Math.round(this.brush.ecoBudgetA || 6000)),

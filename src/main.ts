@@ -2393,6 +2393,7 @@ class NavalBattleSimulation {
     this.effects.clear();
     this.airWing.clear();
 
+    this.sandbox.syncEconomyFromMap();
     this.sandboxEntrySnapshotJson = JSON.stringify(this.sandbox.map);
     this.sandbox.setActive(true);
     this.refreshSandboxScene('左键放置 · 拖拽旋转视角');
@@ -3675,6 +3676,9 @@ class NavalBattleSimulation {
   // ===== Save & Export Code Payload Serialization =====
   private buildCurrentSavePayload(): SavedConfigPayload {
     const isSandbox = this.sandbox.active || this.currentMapId === 'sandbox';
+    if (this.sandbox.active) {
+      this.sandbox.syncEconomyToMap();
+    }
     const effectiveCfg =
       isSandbox && this.sandbox.map.defaultPreset && typeof this.sandbox.map.defaultPreset === 'object'
         ? this.sandbox.map.defaultPreset

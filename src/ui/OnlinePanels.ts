@@ -1575,6 +1575,10 @@ export class OnlinePanels {
         chosenPresetCfg = JSON.parse(JSON.stringify(bundled.config));
         statusMsg = `已自动选用地图附带预设「${bundled.name}」`;
         statusErr = false;
+      } else if (chosenPresetKey === 'map_bundled') {
+        chosenPresetKey = 'default';
+        chosenPresetName = '默认预设';
+        chosenPresetCfg = JSON.parse(JSON.stringify(this.callbacks.getDefaultBattleConfig()));
       }
     };
 
@@ -1907,13 +1911,13 @@ export class OnlinePanels {
                 <div class="online-form-row">
                   <label>从存档码载入自定义地图（可选）</label>
                   <div style="display:flex;gap:6px">
-                    <input id="cr-export-code" class="online-input" placeholder="输入存档码（如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" />
+                    <input id="cr-export-code" class="online-input" autocomplete="off" placeholder="输入存档码（如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" />
                     <button class="ctrl-btn" id="cr-load-export-btn">载入</button>
                   </div>
                 </div>
                 <div class="online-form-row">
                   <label>房间密码（可选）</label>
-                  <input id="cr-pass" type="password" class="online-input" placeholder="留空无密码" value="${crPass.replace(/"/g, '&quot;')}" />
+                  <input id="cr-pass" type="password" autocomplete="new-password" class="online-input" placeholder="留空无密码" value="${crPass.replace(/"/g, '&quot;')}" />
                 </div>
                 <div class="online-form-row" style="justify-content:flex-end">
                   <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:18px">
