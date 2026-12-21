@@ -2369,7 +2369,7 @@ export class BattleHUD {
                   )
                   .join('')}
               </select>
-              <input id="setup-preset-code" class="online-input" placeholder="输入导出码引用预设" style="width:155px;padding:4px 8px;font-size:12px;text-transform:uppercase" />
+              <input id="setup-preset-code" class="online-input" placeholder="输入存档码引用预设" style="width:155px;padding:4px 8px;font-size:12px;text-transform:uppercase" />
               <button class="ctrl-btn" id="setup-preset-code-btn">引用</button>
               <button class="ctrl-btn" id="setup-preset-edit-btn">✏ 自定义 / 新建预设</button>
               ${presetMsg ? `<span style="font-size:11.5px;color:${presetErr ? '#fca5a5' : '#86efac'}">${presetMsg}</span>` : ''}
@@ -2626,7 +2626,7 @@ export class BattleHUD {
           selectedPresetKey = 'current';
           startDistMin = activePresetCfg.simulation.startDistanceMin;
           startDistMax = activePresetCfg.simulation.startDistanceMax;
-          presetMsg = `已引用导出码预设「${fetched.name}」`;
+          presetMsg = `已引用存档码预设「${fetched.name}」`;
           presetErr = false;
         } catch (e: any) {
           presetMsg = e.message || '引用失败';
@@ -2726,13 +2726,13 @@ export class BattleHUD {
         <div class="modal-backdrop">
           <div class="modal-card config-modal-card">
             <div class="modal-title" style="color:#f8fafc">${opts.title ?? '⚙ 战场预设'}</div>
-            <div class="modal-subtitle">${opts.subtitle ?? '调整两栖节奏、物理毁伤、战区规模与火炮射程，可保存为预设或生成导出码分享'}</div>
+            <div class="modal-subtitle">${opts.subtitle ?? '调整两栖节奏、物理毁伤、战区规模与火炮射程，可保存为预设或生成存档码分享'}</div>
 
             ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}" style="margin-bottom:10px">${statusMsg}</div>` : ''}
             ${
               exportedCode
                 ? `<div class="online-banner ok" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center">
-                    <span>预设导出码：<strong style="font-size:15px;letter-spacing:1px;color:#fde68a">${exportedCode}</strong></span>
+                    <span>预设存档码：<strong style="font-size:15px;letter-spacing:1px;color:#fde68a">${exportedCode}</strong></span>
                     <button class="ctrl-btn" id="preset-copy-code-btn">📋 复制</button>
                   </div>`
                 : ''
@@ -2751,7 +2751,7 @@ export class BattleHUD {
                   .join('')}
               </select>
               <button class="ctrl-btn" id="preset-load-btn">载入</button>
-              <input id="preset-import-code" class="online-input" placeholder="输入导出码导入" style="width:145px;padding:4px 8px;font-size:12px;text-transform:uppercase" />
+              <input id="preset-import-code" class="online-input" placeholder="输入存档码导入" style="width:145px;padding:4px 8px;font-size:12px;text-transform:uppercase" />
               <button class="ctrl-btn" id="preset-import-btn">导入</button>
             </div>
 
@@ -2792,7 +2792,7 @@ export class BattleHUD {
               }
               ${
                 opts.isLoggedIn && opts.onCreateExportCode
-                  ? `<button class="ctrl-btn" style="padding:9px 13px;font-size:12.5px" id="preset-export-code-btn">📤 生成导出码</button>`
+                  ? `<button class="ctrl-btn" style="padding:9px 13px;font-size:12.5px" id="preset-export-code-btn">🔑 生成存档码</button>`
                   : ''
               }
               <button class="ctrl-btn" style="padding:9px 13px;font-size:12.5px" id="cfg-reset-btn">↺ 恢复默认</button>
@@ -2836,7 +2836,7 @@ export class BattleHUD {
           workingCfg = JSON.parse(JSON.stringify(res.config));
           presetName = res.name;
           exportedCode = '';
-          statusMsg = `已导入导出码预设「${res.name}」`;
+          statusMsg = `已导入存档码预设「${res.name}」`;
           statusErr = false;
         } catch (e: any) {
           statusMsg = e.message || '导入失败';
@@ -2848,7 +2848,7 @@ export class BattleHUD {
       this.modalEl.querySelector('#preset-copy-code-btn')?.addEventListener('click', () => {
         if (exportedCode) {
           void navigator.clipboard?.writeText(exportedCode);
-          statusMsg = `已复制导出码 ${exportedCode}`;
+          statusMsg = `已复制存档码 ${exportedCode}`;
           statusErr = false;
           render();
         }
@@ -2884,10 +2884,10 @@ export class BattleHUD {
         if (!opts.onCreateExportCode) return;
         try {
           exportedCode = await opts.onCreateExportCode(presetName, workingCfg);
-          statusMsg = `预设导出码已生成`;
+          statusMsg = `预设存档码已生成`;
           statusErr = false;
         } catch (e: any) {
-          statusMsg = e.message || '生成导出码失败';
+          statusMsg = e.message || '生成存档码失败';
           statusErr = true;
         }
         render();

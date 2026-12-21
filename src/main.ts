@@ -349,7 +349,7 @@ class NavalBattleSimulation {
         const mapPresetName = this.sandbox.map.defaultPresetName || this.currentPresetName || '默认预设';
         this.openPresetEditor({
           title: '⚙ 地图默认预设',
-          subtitle: '设置此自定义地图的默认战场预设；保存或生成导出码时将随地图一并附带',
+          subtitle: '设置此自定义地图的默认战场预设；保存或生成存档码时将随地图一并附带',
           initialName: mapPresetName,
           initialConfig: mapPreset,
           applyLabel: '✅ 绑定为地图默认预设',
@@ -1103,7 +1103,7 @@ class NavalBattleSimulation {
     const payload = JSON.parse(rec.payloadJson) as SavedConfigPayload;
     const cfg = extractPresetConfig(payload);
     if (!cfg) {
-      throw new Error('该导出码不包含战场预设');
+      throw new Error('该存档码不包含战场预设');
     }
     return { name: rec.title || payload.presetName || rec.code, config: cfg };
   };
@@ -3721,8 +3721,7 @@ class NavalBattleSimulation {
       this.sandbox.setActive(false);
       this.hud.hideSandboxPanel();
     }
-    if (payload.mode) this.setGameMode(payload.mode);
-    if (payload.mapId) this.currentMapId = payload.mapId;
+    this.setGameMode('sandbox');
     if (payload.roster) {
       this.currentRoster = {
         teamA: [...payload.roster.teamA],
@@ -3732,7 +3731,10 @@ class NavalBattleSimulation {
     this.currentShipOverrides = payload.shipOverrides ? { ...payload.shipOverrides } : {};
     this.currentAirfieldOverrides = payload.airfieldOverrides ? { ...payload.airfieldOverrides } : {};
     if (payload.sandboxMap) {
-      this.sandbox.setMap(payload.sandboxMap);
+      this.sandbox.setMap(payload.sandboxMap, false);
+    } else {
+      const baseId: MapId = payload.mapId && payload.mapId !== 'sandbox' ? payload.mapId : 'open_ocean';
+      this.sandbox.loadBaseMap(baseId);
     }
     const mapPreset = payload.sandboxMap?.defaultPreset as BattleConfig | undefined;
     const loadedCfg = (mapPreset && typeof mapPreset === 'object' ? mapPreset : payload.battleConfig) as
@@ -3746,27 +3748,20 @@ class NavalBattleSimulation {
     }
     this.customDeployments = payload.customDeployments ?? null;
 
-    // Sandbox save/export -> enter Sandbox Map Editor directly instead of launching straight into battle!
-    if (payload.mode === 'sandbox' || payload.mapId === 'sandbox') {
-      const eco = this.sandbox.map.economy;
-      if (eco) {
-        this.sandbox.brush.ecoBudgetA = eco.budgetA;
-        this.sandbox.brush.ecoBudgetB = eco.budgetB;
-        this.sandbox.brush.ecoDeploySec = eco.deployTimeSec;
-        this.sandbox.brush.ecoFactionA = eco.allowedFactions.teamA;
-        this.sandbox.brush.ecoFactionB = eco.allowedFactions.teamB;
-        this.sandbox.brush.ecoAllowLand = eco.allowLandUnits;
-        this.sandbox.brush.ecoAllowAirfields = eco.allowAirfields;
-      }
-      this.enterSandboxMode();
-      this.onlinePanels.showToast(`已加载沙盒地图「${sourceLabel}」`);
-      return;
+    // All loaded maps (from save code, cloud save, local save, or file) enter Sandbox Mode directly.
+    const eco = this.sandbox.map.economy;
+    if (eco) {
+      this.sandbox.brush.ecoBudgetA = eco.budgetA;
+      this.sandbox.brush.ecoBudgetB = eco.budgetB;
+      this.sandbox.brush.ecoDeploySec = eco.deployTimeSec;
+      this.sandbox.brush.ecoFactionA = eco.allowedFactions.teamA;
+      this.sandbox.brush.ecoFactionB = eco.allowedFactions.teamB;
+      this.sandbox.brush.ecoAllowLand = eco.allowLandUnits;
+      this.sandbox.brush.ecoAllowAirfields = eco.allowAirfields;
     }
-
     this.inSetupScreen = false;
-    this.startNewBattle(false).then(() => {
-      this.onlinePanels.showToast(`✅ 已成功加载 ${sourceLabel}！`);
-    });
+    this.enterSandboxMode();
+    this.onlinePanels.showToast(`已加载「${sourceLabel}」，已进入沙盒模式`);
   }
 
   private onResize(): void {

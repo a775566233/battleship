@@ -209,8 +209,8 @@ export class OnlinePanels {
             <button class="title-pill-btn ${user ? 'is-logged' : ''}" id="menu-account-btn" title="账号与设置">
               ${accountLabel}
             </button>
-            <button class="title-pill-btn" id="menu-saves-top-btn" title="存档与导出码">
-              💾 存档 / 导出码
+            <button class="title-pill-btn" id="menu-saves-top-btn" title="存档与存档码">
+              💾 存档 / 存档码
             </button>
           </div>
         </div>
@@ -255,7 +255,7 @@ export class OnlinePanels {
           </div>
 
           <div class="title-secondary-bar">
-            <button class="title-sec-btn" id="menu-saves-btn">💾 存档与导出码</button>
+            <button class="title-sec-btn" id="menu-saves-btn">💾 存档与存档码</button>
             <button class="title-sec-btn" id="menu-config-btn">⚙ 战场预设</button>
             <button class="title-sec-btn" id="menu-account-sec-btn">👤 账号与服务器</button>
           </div>
@@ -479,7 +479,7 @@ export class OnlinePanels {
               ${
                 user
                   ? `已登录 <strong>${user.username}</strong> · 云端存档 ${user.usedSlots}/${user.effectiveMaxSlots}`
-                  : '登录后可使用云端存档、导出码分享与联机对战'
+                  : '登录后可使用云端存档、存档码分享与联机对战'
               }
             </div>
 
@@ -510,7 +510,7 @@ export class OnlinePanels {
                       ? `<a class="ctrl-btn" href="${srvUrl}/admin" target="_blank" rel="noopener" style="text-decoration:none">🛠 管理后台</a>`
                       : ''
                   }
-                  <button class="ctrl-btn" id="acct-open-saves-btn">💾 存档与导出码</button>
+                  <button class="ctrl-btn" id="acct-open-saves-btn">💾 存档与存档码</button>
                   <button class="ctrl-btn" id="acct-logout-btn" style="border-color:rgba(239,68,68,0.6);color:#fca5a5">退出登录</button>
                 </div>
               </div>`
@@ -764,7 +764,7 @@ export class OnlinePanels {
             <div class="online-box-title">
               <span>💻 本地存档</span>
               <div style="display:flex;gap:6px">
-                <button class="ctrl-btn" id="loc-import-file-btn" style="padding:4px 10px;font-size:12px">⬆ 上传文件</button>
+                <button class="ctrl-btn" id="loc-import-file-btn" style="padding:4px 10px;font-size:12px">📥 导入文件</button>
                 <button class="ctrl-btn" id="loc-export-cur-btn" style="padding:4px 10px;font-size:12px">⬇ 导出当前</button>
                 <input id="loc-import-file-input" type="file" accept=".json,application/json" style="display:none" />
               </div>
@@ -788,9 +788,14 @@ export class OnlinePanels {
                       <span class="cat-pill">${modeBadge(s.mode)}</span>
                       <div style="font-size:11.5px;color:#8fb0cf">${s.description || '无备注'} · ${new Date(s.updatedAt).toLocaleString()}</div>
                     </div>
-                    <div style="display:flex;gap:6px">
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
                       <button class="ctrl-btn" data-loc-load="${s.id}">📂 加载</button>
-                      <button class="ctrl-btn" data-loc-export="${s.id}" title="导出为文件">⬇ 导出</button>
+                      ${
+                        isLoggedIn
+                          ? `<button class="ctrl-btn" data-loc-to-cloud="${s.id}" ${serverUsed >= serverMax ? 'disabled title="云端存档已满"' : 'title="转存到云端"'}>☁ 转存到云端</button>`
+                          : ''
+                      }
+                      <button class="ctrl-btn" data-loc-export="${s.id}" title="导出到本地文件">⬇ 导出</button>
                       <button class="ctrl-btn" data-loc-over="${s.id}">覆盖</button>
                       <button class="rm-btn" data-loc-del="${s.id}" title="删除">×</button>
                     </div>
@@ -812,17 +817,34 @@ export class OnlinePanels {
             <div class="online-box">
               <div class="online-box-title">
                 <span>☁ 云端存档</span>
-                <span class="cat-pill" style="background:${serverUsed >= serverMax ? 'rgba(239,68,68,0.28);color:#fca5a5' : 'rgba(56,189,248,0.25);color:#99e2ff'}">
-                  ${serverUsed} / ${serverMax}
-                </span>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <button class="ctrl-btn" id="srv-upload-file-btn" style="padding:4px 10px;font-size:12px" ${serverUsed >= serverMax ? 'disabled title="云端存档已满"' : ''}>⬆ 上传文件</button>
+                  <input id="srv-upload-file-input" type="file" accept=".json,application/json" style="display:none" />
+                  <span class="cat-pill" style="background:${serverUsed >= serverMax ? 'rgba(239,68,68,0.28);color:#fca5a5' : 'rgba(56,189,248,0.25);color:#99e2ff'}">
+                    ${serverUsed} / ${serverMax}
+                  </span>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid rgba(148,197,255,0.14)">
+                ${
+                  localList.length > 0
+                    ? `
+                  <select id="srv-from-local-select" class="online-input" style="flex:1;min-width:200px">
+                    ${localList
+                      .map((s) => `<option value="${s.id}">${s.name}（${modeBadge(s.mode)}）</option>`)
+                      .join('')}
+                  </select>
+                  <button class="primary-restart" id="srv-from-local-btn" style="padding:7px 14px;font-size:13px" ${serverUsed >= serverMax ? 'disabled' : ''}>☁ 转存到云端</button>`
+                    : `<span style="font-size:12px;color:#8fb0cf">暂无可转存的本地存档</span>`
+                }
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <input id="srv-save-name" class="online-input" placeholder="输入存档名称" style="flex:1;min-width:180px" />
                 <input id="srv-save-desc" class="online-input" placeholder="备注（可选）" style="flex:1;min-width:160px" />
-                <button class="primary-restart" id="srv-save-btn" style="padding:7px 14px;font-size:13px" ${serverUsed >= serverMax ? 'disabled' : ''}>☁ 保存到云端</button>
+                <button class="ctrl-btn" id="srv-save-btn" style="padding:7px 14px;font-size:13px" ${serverUsed >= serverMax ? 'disabled' : ''}>☁ 保存当前到云端</button>
               </div>
             </div>
-            <div class="online-list" style="margin-top:10px;max-height:300px;overflow-y:auto">
+            <div class="online-list" style="margin-top:10px;max-height:280px;overflow-y:auto">
               ${
                 serverSlots.length === 0
                   ? '<div class="fleet-empty">暂无云端存档</div>'
@@ -835,9 +857,10 @@ export class OnlinePanels {
                         <span class="cat-pill">${modeBadge(s.mode)}</span>
                         <div style="font-size:11.5px;color:#8fb0cf">${s.description || '无备注'} · ${new Date(s.updatedAt).toLocaleString()}</div>
                       </div>
-                      <div style="display:flex;gap:6px">
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
                         <button class="ctrl-btn" data-srv-load="${s.id}">📂 加载</button>
-                        <button class="ctrl-btn" data-srv-export="${s.id}" title="导出为文件">⬇ 导出</button>
+                        <button class="ctrl-btn" data-srv-to-local="${s.id}" title="转存到本地存档">💻 转存到本地</button>
+                        <button class="ctrl-btn" data-srv-export="${s.id}" title="下载到本地文件">⬇ 下载</button>
                         <button class="ctrl-btn" data-srv-over="${s.id}">覆盖</button>
                         <button class="rm-btn" data-srv-del="${s.id}" title="删除">×</button>
                       </div>
@@ -848,14 +871,14 @@ export class OnlinePanels {
             </div>`;
         }
       } else {
-        // Export & Import Tab (File Download/Upload + Share Codes)
+        // Save Code & File Import/Export Tab
         bodyHtml = `
           <div class="online-box">
-            <div class="online-box-title">📁 文件导出与上传</div>
+            <div class="online-box-title">📁 文件导入与导出</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
               <input id="file-exp-name" class="online-input" placeholder="文件名称（可选）" style="flex:1;min-width:160px" />
-              <button class="primary-restart" id="file-exp-btn" style="padding:7px 14px;font-size:13px">⬇ 下载存档文件</button>
-              <button class="ctrl-btn" id="file-imp-btn" style="padding:7px 14px;font-size:13px">⬆ 上传存档文件</button>
+              <button class="primary-restart" id="file-exp-btn" style="padding:7px 14px;font-size:13px">⬇ 导出存档文件</button>
+              <button class="ctrl-btn" id="file-imp-btn" style="padding:7px 14px;font-size:13px">📥 导入存档文件</button>
               <input id="file-imp-input" type="file" accept=".json,application/json" style="display:none" />
             </div>
             ${
@@ -868,9 +891,9 @@ export class OnlinePanels {
                   <div style="font-size:11.5px;color:#9cb8d4;margin-top:3px">${uploadedSave.description || '已读取存档文件'}</div>
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
-                  <button class="primary-restart" id="file-apply-now-btn" style="padding:6px 12px;font-size:12.5px">▶ 直接加载</button>
-                  <button class="ctrl-btn" id="file-save-local-btn">💻 保存到本地</button>
-                  <button class="ctrl-btn" id="file-save-server-btn" ${isLoggedIn ? '' : 'disabled title="请先登录"'}>☁ 保存到云端</button>
+                  <button class="primary-restart" id="file-apply-now-btn" style="padding:6px 12px;font-size:12.5px">▶ 加载到沙盒</button>
+                  <button class="ctrl-btn" id="file-save-local-btn">💻 导入到本地</button>
+                  <button class="ctrl-btn" id="file-save-server-btn" ${isLoggedIn ? '' : 'disabled title="请先登录"'}>⬆ 上传到云端</button>
                 </div>
               </div>`
                 : ''
@@ -878,31 +901,31 @@ export class OnlinePanels {
           </div>
 
           <div class="online-box" style="margin-top:12px">
-            <div class="online-box-title">📤 生成导出码</div>
+            <div class="online-box-title">🔑 生成存档码</div>
             ${
               isLoggedIn
                 ? `
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <input id="exp-title" class="online-input" placeholder="分享标题" style="flex:1;min-width:180px" />
                 <input id="exp-desc" class="online-input" placeholder="简介（可选）" style="flex:1;min-width:160px" />
-                <button class="primary-restart" id="exp-create-btn" style="padding:7px 14px;font-size:13px">📤 生成导出码</button>
+                <button class="primary-restart" id="exp-create-btn" style="padding:7px 14px;font-size:13px">🔑 生成存档码</button>
               </div>
               ${
                 generatedCode
                   ? `<div class="online-banner ok" style="margin-top:10px;display:flex;justify-content:space-between;align-items:center">
-                      <span>导出码：<strong style="font-size:16px;letter-spacing:1px;color:#fde68a">${generatedCode.code}</strong>（${generatedCode.title}）</span>
+                      <span>存档码：<strong style="font-size:16px;letter-spacing:1px;color:#fde68a">${generatedCode.code}</strong>（${generatedCode.title}）</span>
                       <button class="ctrl-btn" id="exp-copy-btn">📋 复制</button>
                     </div>`
                   : ''
               }`
-                : `<div style="font-size:12.5px;color:#fbbf24">🔒 登录后可生成分享导出码。</div>`
+                : `<div style="font-size:12.5px;color:#fbbf24">🔒 登录后可生成分享存档码。</div>`
             }
           </div>
 
           <div class="online-box" style="margin-top:12px">
-            <div class="online-box-title">📥 导入导出码</div>
+            <div class="online-box-title">📥 使用存档码</div>
             <div style="display:flex;gap:8px;align-items:center">
-              <input id="imp-code-input" class="online-input" placeholder="输入导出码（如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" value="${fetchedExport?.code ?? ''}" />
+              <input id="imp-code-input" class="online-input" placeholder="输入存档码（如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" value="${fetchedExport?.code ?? ''}" />
               <button class="ctrl-btn" id="imp-fetch-btn" style="padding:8px 14px">🔍 查询</button>
             </div>
             ${
@@ -912,13 +935,13 @@ export class OnlinePanels {
                 <div>
                   <strong style="color:#fde68a">${fetchedExport.code}</strong> · <strong>${fetchedExport.title}</strong>
                   <span class="cat-pill">${modeBadge(fetchedExport.mode)}</span>
-                  <div style="font-size:11.5px;color:#9cb8d4;margin-top:3px">作者：${fetchedExport.authorName} · 导入次数：${fetchedExport.downloads} · ${fetchedExport.description || '无简介'}</div>
+                  <div style="font-size:11.5px;color:#9cb8d4;margin-top:3px">作者：${fetchedExport.authorName} · 使用次数：${fetchedExport.downloads} · ${fetchedExport.description || '无简介'}</div>
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
-                  <button class="primary-restart" id="imp-apply-now-btn" style="padding:6px 12px;font-size:12.5px">▶ 直接加载</button>
-                  <button class="ctrl-btn" id="imp-save-local-btn">💻 保存到本地</button>
+                  <button class="primary-restart" id="imp-apply-now-btn" style="padding:6px 12px;font-size:12.5px">▶ 加载到沙盒</button>
+                  <button class="ctrl-btn" id="imp-save-local-btn">💻 转存到本地</button>
                   <button class="ctrl-btn" id="imp-save-server-btn" ${isLoggedIn ? '' : 'disabled title="请先登录"'}>
-                    ☁ 保存到云端
+                    ☁ 转存到云端
                   </button>
                 </div>
               </div>`
@@ -930,15 +953,15 @@ export class OnlinePanels {
       this.hostEl.innerHTML = `
         <div class="modal-backdrop">
           <div class="modal-card online-card" style="max-width:780px">
-            <div class="modal-title" style="color:#f8fafc">💾 存档与导出码</div>
-            <div class="modal-subtitle">管理本地存档、云端存档与分享导出码</div>
+            <div class="modal-title" style="color:#f8fafc">💾 存档与存档码</div>
+            <div class="modal-subtitle">管理本地存档、云端存档与分享存档码</div>
 
             ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}">${statusMsg}</div>` : ''}
 
             <div class="online-tabs">
               <button class="online-tab ${activeTab === 'local' ? 'active' : ''}" data-stab="local">💻 本地存档 (${localList.length})</button>
               <button class="online-tab ${activeTab === 'server' ? 'active' : ''}" data-stab="server">☁ 云端存档 ${isLoggedIn ? `(${serverUsed}/${serverMax})` : ''}</button>
-              <button class="online-tab ${activeTab === 'export' ? 'active' : ''}" data-stab="export">📤 导出 / 上传</button>
+              <button class="online-tab ${activeTab === 'export' ? 'active' : ''}" data-stab="export">🔑 存档码 / 文件</button>
             </div>
 
             ${bodyHtml}
@@ -1018,7 +1041,30 @@ export class OnlinePanels {
           const found = listLocalSaves().find((x) => x.id === id);
           if (found) {
             const fileName = downloadSaveFile(found.name, found.mode, found.description, found.payload);
-            this.showToast(`已下载 ${fileName}`);
+            this.showToast(`已导出 ${fileName}`);
+          }
+        });
+      });
+
+      this.hostEl.querySelectorAll('[data-loc-to-cloud]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const id = (b as HTMLElement).dataset.locToCloud!;
+          const found = listLocalSaves().find((x) => x.id === id);
+          if (!found || !isLoggedIn) return;
+          try {
+            const payloadCopy = JSON.parse(JSON.stringify(found.payload)) as SavedConfigPayload;
+            if (payloadCopy.sandboxMap) {
+              payloadCopy.sandboxMap.name = found.name;
+              if (found.description) payloadCopy.sandboxMap.subtitle = found.description;
+            }
+            await this.client.createServerSave(found.name, found.mode, found.description, payloadCopy);
+            statusMsg = `已将「${found.name}」转存到云端`;
+            statusErr = false;
+            await loadServerList();
+          } catch (e: any) {
+            statusMsg = e.message || '转存到云端失败';
+            statusErr = true;
+            render();
           }
         });
       });
@@ -1065,12 +1111,64 @@ export class OnlinePanels {
         this.openAccountModal(() => this.openSavesModal('server', onClose, closeLabel), '← 返回存档中心')
       );
 
+      const srvUploadInput = this.hostEl.querySelector('#srv-upload-file-input') as HTMLInputElement | null;
+      this.hostEl.querySelector('#srv-upload-file-btn')?.addEventListener('click', () => srvUploadInput?.click());
+      srvUploadInput?.addEventListener('change', async () => {
+        const file = srvUploadInput.files?.[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const parsed = parseSaveFileText(text, file.name);
+          if (parsed.payload.sandboxMap) {
+            parsed.payload.sandboxMap.name = parsed.name;
+            if (parsed.description) parsed.payload.sandboxMap.subtitle = parsed.description;
+          }
+          await this.client.createServerSave(parsed.name, parsed.mode, parsed.description, parsed.payload);
+          statusMsg = `已上传存档「${parsed.name}」到云端`;
+          statusErr = false;
+          await loadServerList();
+        } catch (e: any) {
+          statusMsg = e.message || '上传失败';
+          statusErr = true;
+          render();
+        }
+        srvUploadInput.value = '';
+      });
+
+      this.hostEl.querySelector('#srv-from-local-btn')?.addEventListener('click', async () => {
+        const sel = this.hostEl.querySelector('#srv-from-local-select') as HTMLSelectElement | null;
+        const id = sel?.value;
+        if (!id) return;
+        const found = listLocalSaves().find((x) => x.id === id);
+        if (!found) return;
+        try {
+          const payloadCopy = JSON.parse(JSON.stringify(found.payload)) as SavedConfigPayload;
+          if (payloadCopy.sandboxMap) {
+            payloadCopy.sandboxMap.name = found.name;
+            if (found.description) payloadCopy.sandboxMap.subtitle = found.description;
+          }
+          await this.client.createServerSave(found.name, found.mode, found.description, payloadCopy);
+          statusMsg = `已将本地存档「${found.name}」转存到云端`;
+          statusErr = false;
+          await loadServerList();
+        } catch (e: any) {
+          statusMsg = e.message || '转存到云端失败';
+          statusErr = true;
+          render();
+        }
+      });
+
       this.hostEl.querySelector('#srv-save-btn')?.addEventListener('click', async () => {
         const name = (this.hostEl.querySelector('#srv-save-name') as HTMLInputElement).value.trim() || `云端存档 ${new Date().toLocaleTimeString()}`;
         const desc = (this.hostEl.querySelector('#srv-save-desc') as HTMLInputElement).value.trim();
         try {
-          await this.client.createServerSave(name, this.callbacks.getCurrentMode(), desc, this.callbacks.getCurrentPayload());
-          statusMsg = `已保存到服务器云端栏位「${name}」`;
+          const payload = this.callbacks.getCurrentPayload();
+          if (payload.sandboxMap) {
+            payload.sandboxMap.name = name;
+            if (desc) payload.sandboxMap.subtitle = desc;
+          }
+          await this.client.createServerSave(name, this.callbacks.getCurrentMode(), desc, payload);
+          statusMsg = `已保存到云端存档「${name}」`;
           statusErr = false;
           await loadServerList();
         } catch (e: any) {
@@ -1087,13 +1185,40 @@ export class OnlinePanels {
           if (found) {
             try {
               const payload = JSON.parse(found.payloadJson) as SavedConfigPayload;
-              this.callbacks.applyLoadedPayload(payload, `服务器存档「${found.name}」`);
+              if (payload.sandboxMap) {
+                payload.sandboxMap.name = found.name;
+                if (found.description) payload.sandboxMap.subtitle = found.description;
+              }
+              this.callbacks.applyLoadedPayload(payload, `云端存档「${found.name}」`);
               this.closeModal();
             } catch {
-              statusMsg = '存档 JSON 解析失败';
+              statusMsg = '存档数据解析失败';
               statusErr = true;
               render();
             }
+          }
+        });
+      });
+
+      this.hostEl.querySelectorAll('[data-srv-to-local]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = Number((b as HTMLElement).dataset.srvToLocal);
+          const found = serverSlots.find((x) => x.id === id);
+          if (!found) return;
+          try {
+            const payload = JSON.parse(found.payloadJson) as SavedConfigPayload;
+            if (payload.sandboxMap) {
+              payload.sandboxMap.name = found.name;
+              if (found.description) payload.sandboxMap.subtitle = found.description;
+            }
+            createLocalSave(found.name, found.mode, found.description, payload);
+            statusMsg = `已将云端存档「${found.name}」转存到本地`;
+            statusErr = false;
+            render();
+          } catch {
+            statusMsg = '存档数据解析失败';
+            statusErr = true;
+            render();
           }
         });
       });
@@ -1122,8 +1247,13 @@ export class OnlinePanels {
           const found = serverSlots.find((x) => x.id === id);
           if (!found) return;
           try {
-            await this.client.updateServerSave(id, found.name, this.callbacks.getCurrentMode(), found.description, this.callbacks.getCurrentPayload());
-            statusMsg = `已覆盖服务器存档「${found.name}」`;
+            const payload = this.callbacks.getCurrentPayload();
+            if (payload.sandboxMap) {
+              payload.sandboxMap.name = found.name;
+              if (found.description) payload.sandboxMap.subtitle = found.description;
+            }
+            await this.client.updateServerSave(id, found.name, this.callbacks.getCurrentMode(), found.description, payload);
+            statusMsg = `已覆盖云端存档「${found.name}」`;
             statusErr = false;
             await loadServerList();
           } catch (e: any) {
@@ -1189,8 +1319,12 @@ export class OnlinePanels {
 
       this.hostEl.querySelector('#file-save-local-btn')?.addEventListener('click', () => {
         if (!uploadedSave) return;
+        if (uploadedSave.payload.sandboxMap) {
+          uploadedSave.payload.sandboxMap.name = uploadedSave.name;
+          if (uploadedSave.description) uploadedSave.payload.sandboxMap.subtitle = uploadedSave.description;
+        }
         createLocalSave(uploadedSave.name, uploadedSave.mode, uploadedSave.description, uploadedSave.payload);
-        statusMsg = `已将「${uploadedSave.name}」保存到本地存档`;
+        statusMsg = `已将「${uploadedSave.name}」导入到本地存档`;
         statusErr = false;
         render();
       });
@@ -1198,13 +1332,17 @@ export class OnlinePanels {
       this.hostEl.querySelector('#file-save-server-btn')?.addEventListener('click', async () => {
         if (!uploadedSave) return;
         try {
+          if (uploadedSave.payload.sandboxMap) {
+            uploadedSave.payload.sandboxMap.name = uploadedSave.name;
+            if (uploadedSave.description) uploadedSave.payload.sandboxMap.subtitle = uploadedSave.description;
+          }
           await this.client.createServerSave(
             uploadedSave.name,
             uploadedSave.mode,
             uploadedSave.description,
             uploadedSave.payload
           );
-          statusMsg = `已将「${uploadedSave.name}」保存到云端存档`;
+          statusMsg = `已将「${uploadedSave.name}」上传到云端存档`;
           statusErr = false;
           await loadServerList();
         } catch (e: any) {
@@ -1214,13 +1352,13 @@ export class OnlinePanels {
         }
       });
 
-      // Export & Import code handlers
+      // Save code handlers
       this.hostEl.querySelector('#exp-create-btn')?.addEventListener('click', async () => {
         const title = (this.hostEl.querySelector('#exp-title') as HTMLInputElement).value.trim() || '自定义海战配置';
         const desc = (this.hostEl.querySelector('#exp-desc') as HTMLInputElement).value.trim();
         try {
           generatedCode = await this.client.createExportCode(title, this.callbacks.getCurrentMode(), desc, this.callbacks.getCurrentPayload());
-          statusMsg = `导出码 ${generatedCode.code} 已生成！`;
+          statusMsg = `存档码 ${generatedCode.code} 已生成！`;
           statusErr = false;
           render();
         } catch (e: any) {
@@ -1233,7 +1371,7 @@ export class OnlinePanels {
       this.hostEl.querySelector('#exp-copy-btn')?.addEventListener('click', () => {
         if (generatedCode) {
           void navigator.clipboard?.writeText(generatedCode.code);
-          this.showToast(`已复制导出码 ${generatedCode.code}`);
+          this.showToast(`已复制存档码 ${generatedCode.code}`);
         }
       });
 
@@ -1242,7 +1380,7 @@ export class OnlinePanels {
         if (!code) return;
         try {
           fetchedExport = await this.client.fetchExportByCode(code);
-          statusMsg = `已获取导出码 ${fetchedExport.code}（${fetchedExport.title}）`;
+          statusMsg = `已获取存档码 ${fetchedExport.code}（${fetchedExport.title}）`;
           statusErr = false;
           render();
         } catch (e: any) {
@@ -1257,10 +1395,10 @@ export class OnlinePanels {
         if (!fetchedExport) return;
         try {
           const payload = JSON.parse(fetchedExport.payloadJson) as SavedConfigPayload;
-          this.callbacks.applyLoadedPayload(payload, `导出码 ${fetchedExport.code}`);
+          this.callbacks.applyLoadedPayload(payload, `存档码 ${fetchedExport.code}`);
           this.closeModal();
         } catch {
-          statusMsg = '导出码数据损坏';
+          statusMsg = '存档码数据损坏';
           statusErr = true;
           render();
         }
@@ -1270,17 +1408,21 @@ export class OnlinePanels {
         if (!fetchedExport) return;
         try {
           const payload = JSON.parse(fetchedExport.payloadJson) as SavedConfigPayload;
+          if (payload.sandboxMap) {
+            payload.sandboxMap.name = `${fetchedExport.title} [${fetchedExport.code}]`;
+            payload.sandboxMap.subtitle = fetchedExport.description || `来自 ${fetchedExport.authorName}`;
+          }
           createLocalSave(
             `${fetchedExport.title} [${fetchedExport.code}]`,
             fetchedExport.mode,
-            `导入自 ${fetchedExport.authorName}`,
+            fetchedExport.description || `来自 ${fetchedExport.authorName}`,
             payload
           );
-          statusMsg = `已将导出码 ${fetchedExport.code} 保存到本地无限栏位！`;
+          statusMsg = `已将存档码 ${fetchedExport.code} 转存到本地存档`;
           statusErr = false;
           render();
         } catch {
-          statusMsg = '解析导出码失败';
+          statusMsg = '解析存档码失败';
           statusErr = true;
           render();
         }
@@ -1290,13 +1432,17 @@ export class OnlinePanels {
         if (!fetchedExport || !isLoggedIn) return;
         try {
           const payload = JSON.parse(fetchedExport.payloadJson) as SavedConfigPayload;
+          if (payload.sandboxMap) {
+            payload.sandboxMap.name = `${fetchedExport.title} [${fetchedExport.code}]`;
+            payload.sandboxMap.subtitle = fetchedExport.description || `来自 ${fetchedExport.authorName}`;
+          }
           await this.client.createServerSave(
             `${fetchedExport.title} [${fetchedExport.code}]`,
             fetchedExport.mode,
-            `导入自 ${fetchedExport.authorName}`,
+            fetchedExport.description || `来自 ${fetchedExport.authorName}`,
             payload
           );
-          statusMsg = `已将导出码 ${fetchedExport.code} 导入到你的服务器存档栏位！`;
+          statusMsg = `已将存档码 ${fetchedExport.code} 转存到云端存档`;
           statusErr = false;
           await loadServerList();
         } catch (e: any) {
@@ -1312,10 +1458,9 @@ export class OnlinePanels {
       });
     };
 
-    if (activeTab === 'server' && this.client.isLoggedIn()) {
+    render();
+    if (this.client.isLoggedIn()) {
       void loadServerList();
-    } else {
-      render();
     }
   }
 
@@ -1472,7 +1617,7 @@ export class OnlinePanels {
                 )
                 .join('')}
             </select>
-            <input id="${prefix}-preset-code" class="online-input" placeholder="导出码引用预设" style="width:140px;padding:4px 8px;font-size:12px;text-transform:uppercase" />
+            <input id="${prefix}-preset-code" class="online-input" placeholder="存档码引用预设" style="width:140px;padding:4px 8px;font-size:12px;text-transform:uppercase" />
             <button class="ctrl-btn" id="${prefix}-preset-code-btn">引用</button>
             <button class="ctrl-btn" id="${prefix}-preset-edit-btn">✏ 自定义 / 新建</button>
           </div>
@@ -1513,13 +1658,13 @@ export class OnlinePanels {
           const payload = JSON.parse(rec.payloadJson) as SavedConfigPayload;
           const cfg = extractPresetConfig(payload);
           if (!cfg) {
-            statusMsg = '该导出码不包含战场预设';
+            statusMsg = '该存档码不包含战场预设';
             statusErr = true;
           } else {
             chosenPresetKey = 'custom';
             chosenPresetName = rec.title || payload.presetName || code.toUpperCase();
             chosenPresetCfg = cfg;
-            statusMsg = `已引用导出码预设「${chosenPresetName}」`;
+            statusMsg = `已引用存档码预设「${chosenPresetName}」`;
             statusErr = false;
           }
         } catch (e: any) {
@@ -1755,15 +1900,15 @@ export class OnlinePanels {
                       .join('')}
                     ${
                       importedPVPMap
-                        ? `<option value="export" ${crMapChoice === 'export' ? 'selected' : ''}>📤 导出码地图：${importedPVPMap.name}</option>`
+                        ? `<option value="export" ${crMapChoice === 'export' ? 'selected' : ''}>🔑 存档码地图：${importedPVPMap.name}</option>`
                         : ''
                     }
                   </select>
                 </div>
                 <div class="online-form-row">
-                  <label>从导出码载入自定义地图（可选）</label>
+                  <label>从存档码载入自定义地图（可选）</label>
                   <div style="display:flex;gap:6px">
-                    <input id="cr-export-code" class="online-input" placeholder="输入导出码（如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" />
+                    <input id="cr-export-code" class="online-input" placeholder="输入存档码（如 BS-7K9M2P）" style="flex:1;text-transform:uppercase" />
                     <button class="ctrl-btn" id="cr-load-export-btn">载入</button>
                   </div>
                 </div>
@@ -2046,7 +2191,7 @@ export class OnlinePanels {
           const rec = await this.client.fetchExportByCode(code);
           const payload = JSON.parse(rec.payloadJson) as SavedConfigPayload;
           if (!payload.sandboxMap) {
-            statusMsg = '该导出码不包含自定义沙盒地图';
+            statusMsg = '该存档码不包含自定义沙盒地图';
             statusErr = true;
           } else {
             importedPVPMap = {
