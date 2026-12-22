@@ -588,6 +588,8 @@ export interface IslandTerrainGenConfig {
   beachCount: 1 | 2 | 3;
   /** Angular half-width of each beach sector in degrees (18..48) */
   beachWidthDeg: number;
+  /** Target coastal beach coverage ratio (0..100%) */
+  beachRatio?: number;
   /** Non-beach cliff / steep rocky coast ratio (0..100%) */
   cliffRatio: number;
   /** Outer coral reef / shoal coverage ratio (0..100%) */

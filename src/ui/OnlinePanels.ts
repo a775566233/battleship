@@ -17,6 +17,7 @@ import {
 } from '../types';
 import { ServerClient } from '../services/ServerClient';
 import {
+  AIDifficulty,
   AIR_WING_PACKAGES,
   AIRFIELD_BASE_COST,
   BattleEconomyConfig,
@@ -85,6 +86,19 @@ export interface PresetSelection {
   config: BattleConfig;
 }
 
+export interface SandboxSaveSource {
+  kind: 'local' | 'cloud';
+  id: string | number;
+  name: string;
+  description: string;
+}
+
+export interface SandboxSaveModalActions {
+  getSourceLabel: () => string;
+  onSave: (done: (msg?: string) => void) => void;
+  onSaveAs: (done: (msg?: string) => void) => void;
+}
+
 export interface OnlinePanelsCallbacks {
   getCurrentPayload: () => SavedConfigPayload;
   getCurrentMode: () => GameMode;
@@ -97,17 +111,28 @@ export interface OnlinePanelsCallbacks {
     onDone: (name: string, cfg: BattleConfig) => void,
     onCancel: () => void
   ) => void;
-  applyLoadedPayload: (payload: SavedConfigPayload, sourceLabel: string) => void;
+  applyLoadedPayload: (
+    payload: SavedConfigPayload,
+    sourceLabel: string,
+    saveSource?: SandboxSaveSource | null
+  ) => void;
+  onSaveMetadataUpdated?: (source: SandboxSaveSource) => void;
   onAuthChanged: () => void;
   onSelectMode: (mode: GameMode) => void;
   onStartDemoSetup: (mapId?: MapId, customSandboxMap?: MapConfig) => void;
-  onOpenSandboxTerrain: (baseMapId: MapId, preset?: PresetSelection, customSandboxMap?: MapConfig) => void;
+  onOpenSandboxTerrain: (
+    baseMapId: MapId,
+    preset?: PresetSelection,
+    customSandboxMap?: MapConfig,
+    saveSource?: SandboxSaveSource | null
+  ) => void;
   onOpenSandboxUnitDeploy: (baseMapId: MapId, preset?: PresetSelection) => void;
   onStartVsAIDeploy: (
     mapId: MapId,
     roster: FleetRosterConfig,
     preset?: PresetSelection,
-    customSandboxMap?: MapConfig
+    customSandboxMap?: MapConfig,
+    aiDifficulty?: AIDifficulty
   ) => void;
   onJoinOnlineRoom: (room: PVPRoomSummary, myFleet: FleetSide) => void;
   onOpenConfigFromMenu: () => void;
@@ -721,7 +746,8 @@ export class OnlinePanels {
   public openSavesModal(
     initialTab: 'local' | 'server' | 'export' = 'local',
     onClose?: () => void,
-    closeLabel = '关闭'
+    closeLabel = '关闭',
+    sandboxActions?: SandboxSaveModalActions
   ): void {
     let activeTab = initialTab;
     let statusMsg = '';
@@ -733,6 +759,10 @@ export class OnlinePanels {
     let generatedCode: ExportCodeRecord | null = null;
     let fetchedExport: ExportCodeRecord | null = null;
     let uploadedSave: { name: string; mode: SaveKind; description: string; payload: SavedConfigPayload } | null = null;
+    let editingLocalId: string | null = null;
+    let editingServerId: number | null = null;
+
+    const escAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
     const loadServerList = async () => {
       if (!this.client.isLoggedIn()) return;
@@ -761,7 +791,7 @@ export class OnlinePanels {
       if (activeTab === 'local') {
         bodyHtml = `
           <div class="online-box">
-            <div class="online-box-title">
+            <div class="online-box-title" style="margin-bottom:0">
               <span>💻 本地存档</span>
               <div style="display:flex;gap:6px">
                 <button class="ctrl-btn" id="loc-import-file-btn" style="padding:4px 10px;font-size:12px">📥 导入文件</button>
@@ -769,36 +799,45 @@ export class OnlinePanels {
                 <input id="loc-import-file-input" type="file" accept=".json,application/json" style="display:none" />
               </div>
             </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <input id="loc-save-name" class="online-input" placeholder="输入存档名称" style="flex:1;min-width:180px" />
-              <input id="loc-save-desc" class="online-input" placeholder="备注（可选）" style="flex:1;min-width:160px" />
-              <button class="primary-restart" id="loc-save-btn" style="padding:7px 14px;font-size:13px">💾 新建存档</button>
-            </div>
           </div>
-          <div class="online-list" style="margin-top:10px;max-height:300px;overflow-y:auto">
+          <div class="online-list" style="margin-top:10px;max-height:320px;overflow-y:auto">
             ${
               localList.length === 0
                 ? '<div class="fleet-empty">暂无本地存档</div>'
                 : localList
                     .map(
                       (s) => `
-                  <div class="online-list-row">
-                    <div>
-                      <strong>${s.name}</strong>
-                      <span class="cat-pill">${modeBadge(s.mode)}</span>
-                      <div style="font-size:11.5px;color:#8fb0cf">${s.description || '无备注'} · ${new Date(s.updatedAt).toLocaleString()}</div>
+                  <div class="online-list-row" style="flex-direction:column;align-items:stretch;gap:8px">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                      <div>
+                        <strong>${escAttr(s.name)}</strong>
+                        <span class="cat-pill">${modeBadge(s.mode)}</span>
+                        <div style="font-size:11.5px;color:#8fb0cf">${escAttr(s.description || '无备注')} · ${new Date(s.updatedAt).toLocaleString()}</div>
+                      </div>
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+                        <button class="ctrl-btn" data-loc-load="${s.id}">📂 加载</button>
+                        <button class="ctrl-btn" data-loc-edit="${s.id}" title="编辑名称与备注">✏ 编辑</button>
+                        ${
+                          isLoggedIn
+                            ? `<button class="ctrl-btn" data-loc-to-cloud="${s.id}" ${serverUsed >= serverMax ? 'disabled title="云端存档已满"' : 'title="转存到云端"'}>☁ 转存到云端</button>`
+                            : ''
+                        }
+                        <button class="ctrl-btn" data-loc-export="${s.id}" title="导出到本地文件">⬇ 导出</button>
+                        <button class="ctrl-btn" data-loc-over="${s.id}">覆盖</button>
+                        <button class="rm-btn" data-loc-del="${s.id}" title="删除">×</button>
+                      </div>
                     </div>
-                    <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-                      <button class="ctrl-btn" data-loc-load="${s.id}">📂 加载</button>
-                      ${
-                        isLoggedIn
-                          ? `<button class="ctrl-btn" data-loc-to-cloud="${s.id}" ${serverUsed >= serverMax ? 'disabled title="云端存档已满"' : 'title="转存到云端"'}>☁ 转存到云端</button>`
-                          : ''
-                      }
-                      <button class="ctrl-btn" data-loc-export="${s.id}" title="导出到本地文件">⬇ 导出</button>
-                      <button class="ctrl-btn" data-loc-over="${s.id}">覆盖</button>
-                      <button class="rm-btn" data-loc-del="${s.id}" title="删除">×</button>
-                    </div>
+                    ${
+                      editingLocalId === s.id
+                        ? `
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;padding-top:8px;border-top:1px solid rgba(148,197,255,0.16)">
+                        <input id="loc-edit-name" class="online-input" placeholder="存档名称" value="${escAttr(s.name)}" style="flex:1;min-width:150px;padding:5px 8px;font-size:12.5px" />
+                        <input id="loc-edit-desc" class="online-input" placeholder="备注（可选）" value="${escAttr(s.description || '')}" style="flex:1.2;min-width:160px;padding:5px 8px;font-size:12.5px" />
+                        <button class="primary-restart" id="loc-edit-save-btn" data-edit-id="${s.id}" style="padding:5px 12px;font-size:12px">💾 保存</button>
+                        <button class="ctrl-btn" id="loc-edit-cancel-btn" style="padding:5px 10px;font-size:12px">取消</button>
+                      </div>`
+                        : ''
+                    }
                   </div>`
                     )
                     .join('')
@@ -846,19 +885,33 @@ export class OnlinePanels {
                   : serverSlots
                       .map(
                         (s) => `
-                    <div class="online-list-row">
-                      <div>
-                        <strong>#${s.id} ${s.name}</strong>
-                        <span class="cat-pill">${modeBadge(s.mode)}</span>
-                        <div style="font-size:11.5px;color:#8fb0cf">${s.description || '无备注'} · ${new Date(s.updatedAt).toLocaleString()}</div>
+                    <div class="online-list-row" style="flex-direction:column;align-items:stretch;gap:8px">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                        <div>
+                          <strong>#${s.id} ${escAttr(s.name)}</strong>
+                          <span class="cat-pill">${modeBadge(s.mode)}</span>
+                          <div style="font-size:11.5px;color:#8fb0cf">${escAttr(s.description || '无备注')} · ${new Date(s.updatedAt).toLocaleString()}</div>
+                        </div>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+                          <button class="ctrl-btn" data-srv-load="${s.id}">📂 加载</button>
+                          <button class="ctrl-btn" data-srv-edit="${s.id}" title="编辑名称与备注">✏ 编辑</button>
+                          <button class="ctrl-btn" data-srv-to-local="${s.id}" title="转存到本地存档">💻 转存到本地</button>
+                          <button class="ctrl-btn" data-srv-export="${s.id}" title="下载到本地文件">⬇ 下载</button>
+                          <button class="ctrl-btn" data-srv-over="${s.id}">覆盖</button>
+                          <button class="rm-btn" data-srv-del="${s.id}" title="删除">×</button>
+                        </div>
                       </div>
-                      <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-                        <button class="ctrl-btn" data-srv-load="${s.id}">📂 加载</button>
-                        <button class="ctrl-btn" data-srv-to-local="${s.id}" title="转存到本地存档">💻 转存到本地</button>
-                        <button class="ctrl-btn" data-srv-export="${s.id}" title="下载到本地文件">⬇ 下载</button>
-                        <button class="ctrl-btn" data-srv-over="${s.id}">覆盖</button>
-                        <button class="rm-btn" data-srv-del="${s.id}" title="删除">×</button>
-                      </div>
+                      ${
+                        editingServerId === s.id
+                          ? `
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;padding-top:8px;border-top:1px solid rgba(148,197,255,0.16)">
+                          <input id="srv-edit-name" class="online-input" placeholder="存档名称" value="${escAttr(s.name)}" style="flex:1;min-width:150px;padding:5px 8px;font-size:12.5px" />
+                          <input id="srv-edit-desc" class="online-input" placeholder="备注（可选）" value="${escAttr(s.description || '')}" style="flex:1.2;min-width:160px;padding:5px 8px;font-size:12.5px" />
+                          <button class="primary-restart" id="srv-edit-save-btn" data-edit-id="${s.id}" style="padding:5px 12px;font-size:12px">💾 保存</button>
+                          <button class="ctrl-btn" id="srv-edit-cancel-btn" style="padding:5px 10px;font-size:12px">取消</button>
+                        </div>`
+                          : ''
+                      }
                     </div>`
                       )
                       .join('')
@@ -953,6 +1006,21 @@ export class OnlinePanels {
 
             ${statusMsg ? `<div class="online-banner ${statusErr ? 'err' : 'ok'}">${statusMsg}</div>` : ''}
 
+            ${
+              sandboxActions
+                ? `
+              <div class="online-box" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px">
+                <div style="font-size:12.5px;color:#cbd5e1">
+                  当前地图：<strong style="color:#fde68a">${escAttr(sandboxActions.getSourceLabel())}</strong>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="primary-restart" id="sb-modal-save-btn" style="padding:6px 14px;font-size:12.5px">💾 保存</button>
+                  <button class="ctrl-btn" id="sb-modal-save-as-btn" style="padding:6px 12px;font-size:12.5px">📄 另保存</button>
+                </div>
+              </div>`
+                : ''
+            }
+
             <div class="online-tabs">
               <button class="online-tab ${activeTab === 'local' ? 'active' : ''}" data-stab="local">💻 本地存档 (${localList.length})</button>
               <button class="online-tab ${activeTab === 'server' ? 'active' : ''}" data-stab="server">☁ 云端存档 ${isLoggedIn ? `(${serverUsed}/${serverMax})` : ''}</button>
@@ -968,9 +1036,30 @@ export class OnlinePanels {
         </div>
       `;
 
+      this.hostEl.querySelector('#sb-modal-save-btn')?.addEventListener('click', () => {
+        sandboxActions?.onSave((msg) => {
+          if (msg) {
+            statusMsg = msg;
+            statusErr = false;
+          }
+          render();
+        });
+      });
+      this.hostEl.querySelector('#sb-modal-save-as-btn')?.addEventListener('click', () => {
+        sandboxActions?.onSaveAs((msg) => {
+          if (msg) {
+            statusMsg = msg;
+            statusErr = false;
+          }
+          render();
+        });
+      });
+
       this.hostEl.querySelectorAll('[data-stab]').forEach((b) => {
         b.addEventListener('click', () => {
           activeTab = (b as HTMLElement).dataset.stab as 'local' | 'server' | 'export';
+          editingLocalId = null;
+          editingServerId = null;
           statusMsg = '';
           if (activeTab === 'server' && isLoggedIn && !serverLoaded) {
             void loadServerList();
@@ -982,9 +1071,9 @@ export class OnlinePanels {
 
       // Local save handlers
       this.hostEl.querySelector('#loc-export-cur-btn')?.addEventListener('click', () => {
-        const name = (this.hostEl.querySelector('#loc-save-name') as HTMLInputElement | null)?.value.trim() || '战舰存档';
-        const desc = (this.hostEl.querySelector('#loc-save-desc') as HTMLInputElement | null)?.value.trim() || '';
-        const fileName = downloadSaveFile(name, this.callbacks.getCurrentMode(), desc, this.callbacks.getCurrentPayload());
+        const curMapName = this.callbacks.getSandboxMap()?.name?.trim();
+        const name = curMapName || '战舰存档';
+        const fileName = downloadSaveFile(name, this.callbacks.getCurrentMode(), '', this.callbacks.getCurrentPayload());
         statusMsg = `已导出存档文件「${fileName}」`;
         statusErr = false;
         render();
@@ -1013,19 +1102,44 @@ export class OnlinePanels {
         render();
       });
 
-      this.hostEl.querySelector('#loc-save-btn')?.addEventListener('click', () => {
-        const name = (this.hostEl.querySelector('#loc-save-name') as HTMLInputElement).value.trim() || `本地存档 ${new Date().toLocaleTimeString()}`;
-        const desc = (this.hostEl.querySelector('#loc-save-desc') as HTMLInputElement).value.trim();
-        const payload = this.callbacks.getCurrentPayload();
-        if (payload.sandboxMap) {
-          payload.sandboxMap.name = name;
-          if (desc) payload.sandboxMap.subtitle = desc;
-          const activeSb = this.callbacks.getSandboxMap();
-          activeSb.name = name;
-          if (desc) activeSb.subtitle = desc;
+      this.hostEl.querySelectorAll('[data-loc-edit]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = (b as HTMLElement).dataset.locEdit!;
+          editingLocalId = editingLocalId === id ? null : id;
+          render();
+          if (editingLocalId) {
+            (this.hostEl.querySelector('#loc-edit-name') as HTMLInputElement | null)?.focus();
+          }
+        });
+      });
+
+      this.hostEl.querySelector('#loc-edit-cancel-btn')?.addEventListener('click', () => {
+        editingLocalId = null;
+        render();
+      });
+
+      this.hostEl.querySelector('#loc-edit-save-btn')?.addEventListener('click', () => {
+        const id = (this.hostEl.querySelector('#loc-edit-save-btn') as HTMLElement | null)?.dataset.editId;
+        if (!id) return;
+        const found = listLocalSaves().find((x) => x.id === id);
+        if (!found) return;
+        const newName = ((this.hostEl.querySelector('#loc-edit-name') as HTMLInputElement | null)?.value ?? '').trim();
+        const newDesc = ((this.hostEl.querySelector('#loc-edit-desc') as HTMLInputElement | null)?.value ?? '').trim();
+        if (!newName) {
+          statusMsg = '请输入存档名称';
+          statusErr = true;
+          render();
+          return;
         }
-        createLocalSave(name, this.callbacks.getCurrentMode(), desc, payload);
-        statusMsg = `已保存到本地存档「${name}」`;
+        const nextPayload = JSON.parse(JSON.stringify(found.payload)) as SavedConfigPayload;
+        if (nextPayload.sandboxMap) {
+          nextPayload.sandboxMap.name = newName;
+          nextPayload.sandboxMap.subtitle = newDesc || nextPayload.sandboxMap.subtitle || '';
+        }
+        updateLocalSave(id, newName, found.mode, newDesc, nextPayload);
+        this.callbacks.onSaveMetadataUpdated?.({ kind: 'local', id, name: newName, description: newDesc });
+        editingLocalId = null;
+        statusMsg = `已更新存档「${newName}」的名称与备注`;
         statusErr = false;
         render();
       });
@@ -1069,7 +1183,12 @@ export class OnlinePanels {
           const id = (b as HTMLElement).dataset.locLoad!;
           const found = listLocalSaves().find((x) => x.id === id);
           if (found) {
-            this.callbacks.applyLoadedPayload(found.payload, `本地存档「${found.name}」`);
+            this.callbacks.applyLoadedPayload(found.payload, `本地存档「${found.name}」`, {
+              kind: 'local',
+              id: found.id,
+              name: found.name,
+              description: found.description || '',
+            });
             this.closeModal();
           }
         });
@@ -1164,7 +1283,12 @@ export class OnlinePanels {
                 payload.sandboxMap.name = found.name;
                 if (found.description) payload.sandboxMap.subtitle = found.description;
               }
-              this.callbacks.applyLoadedPayload(payload, `云端存档「${found.name}」`);
+              this.callbacks.applyLoadedPayload(payload, `云端存档「${found.name}」`, {
+                kind: 'cloud',
+                id: found.id,
+                name: found.name,
+                description: found.description || '',
+              });
               this.closeModal();
             } catch {
               statusMsg = '存档数据解析失败';
@@ -1173,6 +1297,53 @@ export class OnlinePanels {
             }
           }
         });
+      });
+
+      this.hostEl.querySelectorAll('[data-srv-edit]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = Number((b as HTMLElement).dataset.srvEdit);
+          editingServerId = editingServerId === id ? null : id;
+          render();
+          if (editingServerId !== null) {
+            (this.hostEl.querySelector('#srv-edit-name') as HTMLInputElement | null)?.focus();
+          }
+        });
+      });
+
+      this.hostEl.querySelector('#srv-edit-cancel-btn')?.addEventListener('click', () => {
+        editingServerId = null;
+        render();
+      });
+
+      this.hostEl.querySelector('#srv-edit-save-btn')?.addEventListener('click', async () => {
+        const id = Number((this.hostEl.querySelector('#srv-edit-save-btn') as HTMLElement | null)?.dataset.editId);
+        const found = serverSlots.find((x) => x.id === id);
+        if (!found) return;
+        const newName = ((this.hostEl.querySelector('#srv-edit-name') as HTMLInputElement | null)?.value ?? '').trim();
+        const newDesc = ((this.hostEl.querySelector('#srv-edit-desc') as HTMLInputElement | null)?.value ?? '').trim();
+        if (!newName) {
+          statusMsg = '请输入存档名称';
+          statusErr = true;
+          render();
+          return;
+        }
+        try {
+          const payload = JSON.parse(found.payloadJson) as SavedConfigPayload;
+          if (payload.sandboxMap) {
+            payload.sandboxMap.name = newName;
+            payload.sandboxMap.subtitle = newDesc || payload.sandboxMap.subtitle || '';
+          }
+          await this.client.updateServerSave(id, newName, found.mode, newDesc, payload);
+          this.callbacks.onSaveMetadataUpdated?.({ kind: 'cloud', id, name: newName, description: newDesc });
+          editingServerId = null;
+          statusMsg = `已更新云端存档「${newName}」的名称与备注`;
+          statusErr = false;
+          await loadServerList();
+        } catch (e: any) {
+          statusMsg = e.message || '更新失败';
+          statusErr = true;
+          render();
+        }
       });
 
       this.hostEl.querySelectorAll('[data-srv-to-local]').forEach((b) => {
@@ -1452,6 +1623,7 @@ export class OnlinePanels {
     let demoMapChoice: string = selectedMapId;
     let sandboxBaseMap: string = 'iwo_jima';
     let aiMapChoice: string = selectedMapId;
+    let aiDifficulty: AIDifficulty = 'normal';
     let pvpSub: 'vs_ai' | 'vs_player' = 'vs_ai';
     let pvpSubView: 'lobby' | 'create' = 'lobby';
     let statusMsg = '';
@@ -1811,7 +1983,16 @@ export class OnlinePanels {
                   </div>
                 `;
               })()}
-              <div style="margin-top:12px;display:flex;justify-content:flex-end">
+              <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                <div style="display:flex;align-items:center;gap:8px;font-size:12.5px">
+                  <span style="color:#9cb8d4">人机难度</span>
+                  <select id="ai-diff-sel" class="online-input" style="padding:5px 10px;font-size:12.5px">
+                    <option value="easy" ${aiDifficulty === 'easy' ? 'selected' : ''}>简单</option>
+                    <option value="normal" ${aiDifficulty === 'normal' ? 'selected' : ''}>普通</option>
+                    <option value="hard" ${aiDifficulty === 'hard' ? 'selected' : ''}>困难</option>
+                    <option value="ace" ${aiDifficulty === 'ace' ? 'selected' : ''}>专家</option>
+                  </select>
+                </div>
                 <button class="primary-restart" id="hub-start-vs-ai-btn">
                   进入部署
                 </button>
@@ -2076,11 +2257,28 @@ export class OnlinePanels {
       });
       this.hostEl.querySelector('#hub-sb-terrain-btn')?.addEventListener('click', () => {
         const custom = resolveCustomMapChoice(sandboxBaseMap);
+        let saveSource: SandboxSaveSource | null = null;
+        if (custom) {
+          if (sandboxBaseMap.startsWith('local:')) {
+            const sid = sandboxBaseMap.slice(6);
+            const loc = listLocalSaves().find((s) => s.id === sid);
+            if (loc) {
+              saveSource = { kind: 'local', id: loc.id, name: loc.name, description: loc.description || '' };
+            }
+          } else if (sandboxBaseMap.startsWith('cloud:')) {
+            const cid = Number(sandboxBaseMap.slice(6));
+            const cld = cloudSandboxSaves.find((c) => c.id === cid);
+            if (cld) {
+              saveSource = { kind: 'cloud', id: cld.id, name: cld.name, description: cld.description || '' };
+            }
+          }
+        }
         this.closeModal();
         this.callbacks.onOpenSandboxTerrain(
           custom ? 'sandbox' : (sandboxBaseMap as MapId),
           { name: chosenPresetName, config: chosenPresetCfg },
-          custom?.map
+          custom?.map,
+          saveSource
         );
       });
       this.hostEl.querySelector('#hub-sb-deploy-btn')?.addEventListener('click', () => {
@@ -2137,6 +2335,9 @@ export class OnlinePanels {
           render();
         });
       });
+      this.hostEl.querySelector('#ai-diff-sel')?.addEventListener('change', (e) => {
+        aiDifficulty = (e.target as HTMLSelectElement).value as AIDifficulty;
+      });
       this.hostEl.querySelector('#hub-start-vs-ai-btn')?.addEventListener('click', () => {
         const custom = resolveCustomMapChoice(aiMapChoice);
         const finalMapId: MapId = custom ? 'sandbox' : (aiMapChoice as MapId);
@@ -2148,7 +2349,8 @@ export class OnlinePanels {
             teamB: [...aiRoster.teamB],
           },
           { name: chosenPresetName, config: chosenPresetCfg },
-          custom?.map
+          custom?.map,
+          aiDifficulty
         );
       });
 
@@ -2592,9 +2794,14 @@ export class OnlinePanels {
     onSelectUnit: (id: string) => void;
     onRefundUnit: (id: string) => void;
     onRotate: (deltaRad: number) => void;
+    selectedHeadingDeg?: number | null;
+    selectedArcInfo?: string | null;
+    onSetHeadingDeg?: (deg: number) => void;
     onApplyPackage: (pkgId: string) => void;
     onAdjustAircraft: (modelId: string, delta: number) => void;
     onAutoDeploy: () => void;
+    canUndo?: boolean;
+    onUndo?: () => void;
     onConfirm: () => void;
     onCancel: () => void;
   }): void {
@@ -2941,9 +3148,21 @@ export class OnlinePanels {
         <button class="ctrl-btn ${opts.activeTab === 'deployed' ? 'active' : ''}" data-eco-tab="deployed">已部署(${opts.plan.ships.length + opts.plan.landUnits.length + (opts.plan.amphibShips?.length ?? 0)})</button>
       </div>
       <div class="dep-list">${bodyHtml}</div>
+      ${
+        opts.selectedHeadingDeg !== null && opts.selectedHeadingDeg !== undefined
+          ? `<div style="margin:4px 0 2px;padding:6px 8px;background:rgba(15,23,42,0.55);border:1px solid rgba(56,189,248,0.25);border-radius:6px">
+              <div style="display:flex;justify-content:space-between;font-size:11px;color:#93c5fd;margin-bottom:3px">
+                <span>朝向 <strong id="dep-hdg-val" style="color:#fde68a">${opts.selectedHeadingDeg}°</strong></span>
+                <span>${opts.selectedArcInfo || ''}</span>
+              </div>
+              <input id="dep-hdg-slider" type="range" min="0" max="360" step="1" value="${opts.selectedHeadingDeg}" style="width:100%" />
+            </div>`
+          : ''
+      }
       <div class="dep-tools">
-        <button class="ctrl-btn" id="dep-rot-l">↺ 左转</button>
-        <button class="ctrl-btn" id="dep-rot-r">↻ 右转</button>
+        <button class="ctrl-btn" id="dep-undo" title="撤销购买 (Ctrl+Z)" ${opts.canUndo && !opts.waitingOpponent ? '' : 'disabled'} style="opacity:${opts.canUndo && !opts.waitingOpponent ? 1 : 0.42}">↩ 撤销</button>
+        <button class="ctrl-btn" id="dep-rot-l" title="左转 (Q)">↺ 左转</button>
+        <button class="ctrl-btn" id="dep-rot-r" title="右转 (E)">↻ 右转</button>
         <button class="ctrl-btn" id="dep-auto">自动部署</button>
       </div>
       <div class="dep-actions">
@@ -3065,6 +3284,14 @@ export class OnlinePanels {
         opts.onRefundUnit((b as HTMLElement).dataset.delDep!);
       })
     );
+    const depHdgSlider = this.deployPanelEl.querySelector('#dep-hdg-slider') as HTMLInputElement | null;
+    const depHdgVal = this.deployPanelEl.querySelector('#dep-hdg-val') as HTMLElement | null;
+    depHdgSlider?.addEventListener('input', () => {
+      const deg = Math.round(Number(depHdgSlider.value) || 0);
+      if (depHdgVal) depHdgVal.textContent = `${deg}°`;
+      opts.onSetHeadingDeg?.(deg);
+    });
+    this.deployPanelEl.querySelector('#dep-undo')?.addEventListener('click', () => opts.onUndo?.());
     this.deployPanelEl.querySelector('#dep-rot-l')?.addEventListener('click', () => opts.onRotate(-Math.PI / 12));
     this.deployPanelEl.querySelector('#dep-rot-r')?.addEventListener('click', () => opts.onRotate(Math.PI / 12));
     this.deployPanelEl.querySelector('#dep-auto')?.addEventListener('click', () => opts.onAutoDeploy());
@@ -3105,11 +3332,11 @@ export class OnlinePanels {
       this.rtsBarEl.innerHTML = `
         <span class="rts-mode-pill" id="rts-mode-pill"></span>
         <span class="rts-sel-info" id="rts-sel-info"></span>
-        <span class="rts-hint">左键拖拽框选 · 右键移动/集火/空袭 · 拖动右键旋转视角</span>
+        <span class="rts-hint">WASD移动视角 · 左键框选 · 右键移动/集火/登陆岛屿</span>
         <div style="display:flex;gap:6px">
-          <button class="ctrl-btn" id="rts-deploy-btn" style="padding:3px 8px;font-size:11.5px;display:none;border-color:#fbbf24;color:#fde68a">投放登陆 (D)</button>
-          <button class="ctrl-btn" id="rts-all-btn" style="padding:3px 8px;font-size:11.5px">全选 (A)</button>
-          <button class="ctrl-btn" id="rts-ai-btn" style="padding:3px 8px;font-size:11.5px">恢复AI (S)</button>
+          <button class="ctrl-btn" id="rts-deploy-btn" style="padding:3px 8px;font-size:11.5px;display:none;border-color:#fbbf24;color:#fde68a">投放登陆 (F)</button>
+          <button class="ctrl-btn" id="rts-all-btn" style="padding:3px 8px;font-size:11.5px">全选 (Ctrl+A)</button>
+          <button class="ctrl-btn" id="rts-ai-btn" style="padding:3px 8px;font-size:11.5px">恢复AI (Z)</button>
           <button class="ctrl-btn" id="rts-clr-btn" style="padding:3px 8px;font-size:11.5px">取消 (Esc)</button>
         </div>
       `;

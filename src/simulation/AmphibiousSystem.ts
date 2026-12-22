@@ -257,6 +257,7 @@ interface LandingCraftRuntime {
   hullMat: THREE.MeshStandardMaterial;
   rtsMoveTarget?: THREE.Vector3 | null;
   cargoList?: LandingCraftCargoItem[];
+  targetIslandId?: string | null;
 }
 
 interface AmphibiousShipRuntime {
@@ -271,6 +272,8 @@ interface AmphibiousShipRuntime {
   alive: boolean;
   craftList: LoadedCraftEntry[];
   rtsMoveTarget?: THREE.Vector3 | null;
+  targetIslandId?: string | null;
+  targetIslandName?: string | null;
   wakeAccum: number;
   mesh: THREE.Group;
   hullMat: THREE.MeshStandardMaterial;
@@ -315,6 +318,7 @@ export interface AmphibiousShipHudInfo {
   craftRemaining: number;
   maxCraftSlots: number;
   nextCraftLabel: string | null;
+  targetIslandName?: string | null;
 }
 
 export interface AmphibiousSummary {
@@ -419,9 +423,27 @@ export class AmphibiousManager {
     }
   }
 
+  private static disposeObject(obj: THREE.Object3D): void {
+    obj.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (mesh.geometry) {
+        mesh.geometry.dispose();
+      }
+      if (mesh.material) {
+        if (Array.isArray(mesh.material)) {
+          for (const m of mesh.material) m.dispose();
+        } else {
+          mesh.material.dispose();
+        }
+      }
+    });
+  }
+
   public clear(): void {
     while (this.root.children.length > 0) {
-      this.root.remove(this.root.children.pop()!);
+      const child = this.root.children.pop()!;
+      this.root.remove(child);
+      AmphibiousManager.disposeObject(child);
     }
     this.batteries = [];
     this.airfields = [];
@@ -436,6 +458,50 @@ export class AmphibiousManager {
     this.wavesDispatched = 0;
     this.defenderReinforceTimer = 16.0;
     this.defenderReinforceCount = 0;
+  }
+
+  /**
+   * Rotates a sandbox-edited unit mesh in-place without rebuilding any 3D meshes or reallocating WebGL buffers.
+   */
+  public updateUnitHeadingInPlace(
+    kind: 'battery' | 'fort' | 'garrison' | 'airfield',
+    ref: { id?: string; x: number; z: number },
+    headingRad: number
+  ): boolean {
+    if (kind === 'battery') {
+      const cb =
+        (ref.id ? this.batteries.find((b) => b.id === ref.id) : undefined) ??
+        this.batteries.find((b) => Math.hypot(b.position.x - ref.x, b.position.z - ref.z) < 8);
+      if (!cb) return false;
+      cb.baseHeading = headingRad;
+      cb.mesh.rotation.y = headingRad;
+      return true;
+    }
+    if (kind === 'fort') {
+      const fort =
+        (ref.id ? this.fortifications.find((f) => f.id === ref.id) : undefined) ??
+        this.fortifications.find((f) => Math.hypot(f.position.x - ref.x, f.position.z - ref.z) < 8);
+      if (!fort) return false;
+      fort.heading = headingRad;
+      fort.mesh.rotation.y = headingRad;
+      return true;
+    }
+    if (kind === 'garrison') {
+      const gu = this.groundUnits.find((g) => Math.hypot(g.position.x - ref.x, g.position.z - ref.z) < 12);
+      if (!gu) return false;
+      gu.heading = headingRad;
+      gu.mesh.rotation.y = headingRad;
+      return true;
+    }
+    if (kind === 'airfield') {
+      const af =
+        (ref.id ? this.airfields.find((a) => a.id === ref.id) : undefined) ??
+        this.airfields.find((a) => Math.hypot(a.position.x - ref.x, a.position.z - ref.z) < 12);
+      if (!af) return false;
+      af.heading = headingRad;
+      return true;
+    }
+    return false;
   }
 
   private getUnitCap(ut: PVPExtraUnitType): number {
@@ -778,13 +844,251 @@ export class AmphibiousManager {
         craftRemaining: as.craftList.length,
         maxCraftSlots: as.spec.maxCraftSlots,
         nextCraftLabel,
+        targetIslandName: as.targetIslandName ?? null,
       };
     });
   }
 
   /**
+   * Computes enemy fire-density threat score at world (x, z) so landing craft pick safer beaches
+   * and curve around heavy coastal battery / bunker / artillery kill zones.
+   */
+  public computeFireThreatAt(x: number, z: number, friendlyFleet: FleetSide): number {
+    let threat = 0;
+    for (const cb of this.batteries) {
+      if (cb.destroyed || cb.fleet === friendlyFleet) continue;
+      const d = Math.hypot(x - cb.position.x, z - cb.position.z);
+      if (d < cb.range * 0.95) {
+        const wYaw = Math.atan2(x - cb.position.x, z - cb.position.z);
+        const inArc = cb.yawHalfArcRad >= Math.PI * 0.98 || Math.abs(normalizeAngle(wYaw - cb.baseHeading)) <= cb.yawHalfArcRad;
+        if (inArc) {
+          threat += (1 - d / (cb.range * 0.95)) * (cb.caliberMm >= 200 ? 4.5 : 3.0);
+        }
+      }
+    }
+    for (const f of this.fortifications) {
+      if (f.destroyed || f.fleet === friendlyFleet) continue;
+      if (f.type === 'aa_fort') continue;
+      const d = Math.hypot(x - f.position.x, z - f.position.z);
+      const effR = Math.max(420, f.range * 1.1);
+      if (d < effR) {
+        threat += (1 - d / effR) * (f.type === 'at_bunker' ? 3.8 : 2.6);
+      }
+    }
+    for (const gu of this.groundUnits) {
+      if (!gu.alive || gu.fleet === friendlyFleet) continue;
+      const d = Math.hypot(x - gu.position.x, z - gu.position.z);
+      const effR = Math.max(360, gu.range * 1.05);
+      if (d < effR) {
+        threat += (1 - d / effR) * (gu.type === 'tank' ? 3.2 : gu.type === 'artillery' ? 2.8 : 1.5);
+      }
+    }
+    return threat;
+  }
+
+  public pickOptimalBeachForIsland(
+    islandId: string,
+    fromX: number,
+    fromZ: number,
+    fleet: FleetSide
+  ): { x: number; z: number; inwardX: number; inwardZ: number } | null {
+    const isl = this.mapConfig?.islands.find((i) => i.id === islandId);
+    if (!isl) return null;
+    const best = this.terrain.findBestBeachLandingPoint(islandId, fromX, fromZ, (px, pz) => {
+      // Evaluate threat both at the beach and 220m offshore along the approach vector
+      const ang = Math.atan2(px - isl.x, pz - isl.z);
+      const approachX = px + Math.sin(ang) * 220;
+      const approachZ = pz + Math.cos(ang) * 220;
+      const tBeach = this.computeFireThreatAt(px, pz, fleet);
+      const tApp = this.computeFireThreatAt(approachX, approachZ, fleet);
+      return (tBeach * 1.2 + tApp * 0.9) * 320;
+    });
+    if (best) return best;
+    if (isl.beaches && isl.beaches.length > 0) return isl.beaches[0];
+    if (isl.capturePoints && isl.capturePoints.length > 0) {
+      const cp = isl.capturePoints[0];
+      return { x: cp.x, z: cp.z, inwardX: isl.x, inwardZ: isl.z };
+    }
+    return { x: isl.x, z: isl.z, inwardX: isl.x, inwardZ: isl.z };
+  }
+
+  public assignLandingCraftTargetIsland(
+    unitIds: string[],
+    islandId: string,
+    allowedFleet: FleetSide | 'both'
+  ): number {
+    const idSet = new Set(unitIds);
+    let count = 0;
+    for (const lc of this.landingCraft) {
+      if (!lc.alive || !idSet.has(`lc-${lc.id}`)) continue;
+      if (allowedFleet !== 'both' && lc.fleet !== allowedFleet) continue;
+      const beach = this.pickOptimalBeachForIsland(islandId, lc.position.x, lc.position.z, lc.fleet);
+      if (beach) {
+        lc.targetIslandId = islandId;
+        lc.targetBeach = beach;
+        lc.rtsMoveTarget = null;
+        count++;
+      }
+    }
+    return count;
+  }
+
+  public assignAmphibShipTargetIsland(
+    unitIds: string[],
+    islandId: string,
+    allowedFleet: FleetSide | 'both'
+  ): number {
+    const isl = this.mapConfig?.islands.find((i) => i.id === islandId);
+    if (!isl) return 0;
+    const idSet = new Set(unitIds);
+    let count = 0;
+    for (const as of this.amphibShips) {
+      if (!as.alive || !idSet.has(`as-${as.id}`)) continue;
+      if (allowedFleet !== 'both' && as.fleet !== allowedFleet) continue;
+      as.targetIslandId = isl.id;
+      as.targetIslandName = isl.name;
+      // Steer amphibious carrier to an optimal offshore launch staging point facing the safest beach
+      const beach = this.pickOptimalBeachForIsland(isl.id, as.position.x, as.position.z, as.fleet);
+      if (beach) {
+        const outX = beach.x - isl.x;
+        const outZ = beach.z - isl.z;
+        const len = Math.hypot(outX, outZ) || 1;
+        const standOff = 480;
+        const stageX = beach.x + (outX / len) * standOff;
+        const stageZ = beach.z + (outZ / len) * standOff;
+        if (Math.hypot(stageX - as.position.x, stageZ - as.position.z) > 220 && this.terrain.getTerrainHeight(stageX, stageZ) < -0.5) {
+          as.rtsMoveTarget = new THREE.Vector3(stageX, 0.5, stageZ);
+        }
+      }
+      count++;
+    }
+    return count;
+  }
+
+  /**
+   * AI amphibious commander: steers AI amphibious carrier ships toward enemy islands
+   * and dispatches landing craft waves to optimal low-fire beaches.
+   */
+  public stepAIAmphibiousCommander(
+    aiFleet: FleetSide,
+    difficulty: 'easy' | 'normal' | 'hard' | 'ace',
+    battleTime: number,
+    onLog: (entry: BattleLogEntry) => void
+  ): void {
+    const enemyIslands = (this.mapConfig?.islands ?? []).filter((isl) =>
+      this.capturePoints.some(
+        (cp) =>
+          cp.owner !== aiFleet &&
+          Math.hypot(cp.position.x - isl.x, cp.position.z - isl.z) <= isl.avoidRadius * 1.4
+      )
+    );
+    if (enemyIslands.length === 0) return;
+
+    const launchDist = difficulty === 'easy' ? 1150 : difficulty === 'normal' ? 1050 : 950;
+    const waveBatch = difficulty === 'ace' ? 2 : 1;
+
+    for (const as of this.amphibShips) {
+      if (!as.alive || as.fleet !== aiFleet || as.craftList.length === 0) continue;
+
+      // Pick best enemy island if not assigned or already captured
+      let tgtIsl = enemyIslands.find((i) => i.id === as.targetIslandId) ?? null;
+      if (!tgtIsl) {
+        let bestSc = Infinity;
+        for (const isl of enemyIslands) {
+          const d = Math.hypot(isl.x - as.position.x, isl.z - as.position.z);
+          const threat =
+            difficulty === 'hard' || difficulty === 'ace'
+              ? this.computeFireThreatAt(isl.x, isl.z, aiFleet) * 180
+              : 0;
+          if (d + threat < bestSc) {
+            bestSc = d + threat;
+            tgtIsl = isl;
+          }
+        }
+        if (tgtIsl) {
+          this.assignAmphibShipTargetIsland([`as-${as.id}`], tgtIsl.id, aiFleet);
+        }
+      }
+      if (!tgtIsl) continue;
+
+      const beach = this.pickOptimalBeachForIsland(tgtIsl.id, as.position.x, as.position.z, aiFleet);
+      if (!beach) continue;
+      const distToBeach = Math.hypot(beach.x - as.position.x, beach.z - as.position.z);
+      if (distToBeach <= launchDist) {
+        as.rtsMoveTarget = null;
+        for (let b = 0; b < waveBatch && as.craftList.length > 0; b++) {
+          this.deployNextCraftFromShip(`as-${as.id}`, aiFleet, battleTime, onLog);
+        }
+      } else if (!as.rtsMoveTarget) {
+        this.assignAmphibShipTargetIsland([`as-${as.id}`], tgtIsl.id, aiFleet);
+      }
+    }
+  }
+
+  public getActiveOrderLines(): Array<{
+    id: string;
+    fleet: FleetSide;
+    kind: 'move' | 'assault';
+    from: THREE.Vector3;
+    to: THREE.Vector3;
+  }> {
+    const out: Array<{
+      id: string;
+      fleet: FleetSide;
+      kind: 'move' | 'assault';
+      from: THREE.Vector3;
+      to: THREE.Vector3;
+    }> = [];
+    for (const as of this.amphibShips) {
+      if (!as.alive) continue;
+      if (as.rtsMoveTarget) {
+        out.push({
+          id: `as-${as.id}`,
+          fleet: as.fleet,
+          kind: as.targetIslandId ? 'assault' : 'move',
+          from: as.position.clone(),
+          to: as.rtsMoveTarget.clone(),
+        });
+      } else if (as.targetIslandId && as.craftList.length > 0) {
+        const isl = this.mapConfig?.islands.find((i) => i.id === as.targetIslandId);
+        if (isl) {
+          out.push({
+            id: `as-${as.id}`,
+            fleet: as.fleet,
+            kind: 'assault',
+            from: as.position.clone(),
+            to: new THREE.Vector3(isl.x, 2, isl.z),
+          });
+        }
+      }
+    }
+    for (const lc of this.landingCraft) {
+      if (!lc.alive) continue;
+      const goal = lc.rtsMoveTarget ?? new THREE.Vector3(lc.targetBeach.x, 1.5, lc.targetBeach.z);
+      out.push({
+        id: `lc-${lc.id}`,
+        fleet: lc.fleet,
+        kind: lc.rtsMoveTarget ? 'move' : 'assault',
+        from: lc.position.clone(),
+        to: goal.clone(),
+      });
+    }
+    for (const gu of this.groundUnits) {
+      if (!gu.alive || !gu.rtsMoveTarget) continue;
+      out.push({
+        id: `gu-${gu.id}`,
+        fleet: gu.fleet,
+        kind: 'move',
+        from: gu.position.clone(),
+        to: gu.rtsMoveTarget.clone(),
+      });
+    }
+    return out;
+  }
+
+  /**
    * Manually deploys one embarked landing craft / amphibious tank from an alive amphibious carrier ship!
-   * Returns null if ship is destroyed or empty.
+   * Honors `ship.targetIslandId` if assigned, picking the safest low-fire beach on that island.
    */
   public deployNextCraftFromShip(
     unitId: string,
@@ -798,32 +1102,28 @@ export class AmphibiousManager {
     if (ship.craftList.length === 0) return false;
 
     const entry = ship.craftList.shift()!;
-    // Find nearest passable green beach on enemy island (falls back to legacy beaches / capture points)
     let targetBeach: { x: number; z: number; inwardX: number; inwardZ: number } | null = null;
-    let bestD = Infinity;
-    for (const isl of this.mapConfig?.islands ?? []) {
-      const greenBeach = this.terrain.findBestBeachLandingPoint(isl.id, ship.position.x, ship.position.z);
-      if (greenBeach) {
-        const d = Math.hypot(greenBeach.x - ship.position.x, greenBeach.z - ship.position.z);
-        if (d < bestD) {
-          bestD = d;
-          targetBeach = greenBeach;
-        }
-        continue;
-      }
-      for (const b of isl.beaches ?? []) {
-        const d = Math.hypot(b.x - ship.position.x, b.z - ship.position.z);
-        if (d < bestD) {
-          bestD = d;
-          targetBeach = b;
-        }
-      }
-      if (!targetBeach) {
-        for (const cp of isl.capturePoints ?? []) {
-          const d = Math.hypot(cp.x - ship.position.x, cp.z - ship.position.z);
-          if (d < bestD) {
-            bestD = d;
-            targetBeach = { x: cp.x, z: cp.z, inwardX: isl.x, inwardZ: isl.z };
+    let chosenIslandId: string | null = ship.targetIslandId ?? null;
+
+    if (chosenIslandId) {
+      targetBeach = this.pickOptimalBeachForIsland(chosenIslandId, ship.position.x, ship.position.z, ship.fleet);
+    }
+
+    if (!targetBeach) {
+      let bestScore = Infinity;
+      const enemyIslands = (this.mapConfig?.islands ?? []).filter((isl) =>
+        (isl.capturePoints ?? []).some((cp) => cp.initialOwner !== ship.fleet) || isl.owner !== ship.fleet
+      );
+      const searchIslands = enemyIslands.length > 0 ? enemyIslands : this.mapConfig?.islands ?? [];
+      for (const isl of searchIslands) {
+        const candidate = this.pickOptimalBeachForIsland(isl.id, ship.position.x, ship.position.z, ship.fleet);
+        if (candidate) {
+          const d = Math.hypot(candidate.x - ship.position.x, candidate.z - ship.position.z);
+          const sc = d + this.computeFireThreatAt(candidate.x, candidate.z, ship.fleet) * 240;
+          if (sc < bestScore) {
+            bestScore = sc;
+            targetBeach = candidate;
+            chosenIslandId = isl.id;
           }
         }
       }
@@ -845,13 +1145,16 @@ export class AmphibiousManager {
       firstCargo?.weapon
     );
     const spawned = this.landingCraft[this.landingCraft.length - 1];
-    if (spawned) spawned.cargoList = entry.cargo;
+    if (spawned) {
+      spawned.cargoList = entry.cargo;
+      spawned.targetIslandId = chosenIslandId;
+    }
 
     onLog({
       time: battleTime,
       fleet: ship.fleet,
       severity: 'info',
-      text: `🚤 ${ship.spec.nameCn} 已投放 ${entry.label}（剩余 ${ship.craftList.length} 艘）`,
+      text: `🚤 ${ship.spec.nameCn} 已投放 ${entry.label}${ship.targetIslandName ? ` → ${ship.targetIslandName}` : ''}（剩余 ${ship.craftList.length} 艘）`,
     });
     return true;
   }
@@ -2021,9 +2324,30 @@ export class AmphibiousManager {
       }
 
       const lcGoal = lc.rtsMoveTarget ?? lc.targetBeach;
-      const dx = lcGoal.x - lc.position.x;
-      const dz = lcGoal.z - lc.position.z;
+      let dx = lcGoal.x - lc.position.x;
+      let dz = lcGoal.z - lc.position.z;
       const dist = Math.hypot(dx, dz);
+
+      // En-route fire-density avoidance: gently curve around dense coastal battery / bunker fire zones
+      if (dist > 140) {
+        const baseX = dx / (dist || 1);
+        const baseZ = dz / (dist || 1);
+        const perpX = -baseZ;
+        const perpZ = baseX;
+        const lookAhead = Math.min(260, dist * 0.55);
+        const ax = lc.position.x + baseX * lookAhead;
+        const az = lc.position.z + baseZ * lookAhead;
+        const threatFwd = this.computeFireThreatAt(ax, az, lc.fleet);
+        if (threatFwd > 0.6) {
+          const threatL = this.computeFireThreatAt(ax + perpX * 160, az + perpZ * 160, lc.fleet);
+          const threatR = this.computeFireThreatAt(ax - perpX * 160, az - perpZ * 160, lc.fleet);
+          const steerSign = threatL <= threatR ? 1 : -1;
+          const steerAmt = Math.min(0.75, threatFwd * 0.22);
+          dx = (baseX + perpX * steerSign * steerAmt) * dist;
+          dz = (baseZ + perpZ * steerSign * steerAmt) * dist;
+        }
+      }
+
       const heading = Math.atan2(dx, dz);
       const curZone = this.terrain.getCoastalZone(lc.position.x, lc.position.z);
       const reefSlow =

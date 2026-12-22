@@ -5,16 +5,19 @@ import { getMapConfig } from './config/maps';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG, loadBattleConfig } from './config/battleConfig';
 import { OceanEnvironment } from './scene/OceanEnvironment';
 import { IslandTerrainManager } from './scene/IslandTerrain';
+import { RangeArcOverlay, getLandUnitRangeAndArc, getShipDisplayRange } from './scene/RangeArcOverlay';
 import { Battleship } from './simulation/Battleship';
 import { FleetCommander } from './simulation/FleetCommander';
 import { AirWingManager } from './simulation/AirWing';
 import { planCarrierIslandWave } from './simulation/CarrierTaskAllocator';
 import { getAircraftModel } from './config/aircraft';
 import {
+  AIDifficulty,
   AIR_WING_PACKAGES,
   BattleEconomyConfig,
   DEFAULT_AIRFIELD_CAPACITY,
   DeployableLandKind,
+  DeployedShipEntry,
   SideDeploymentPlan,
   generateAIDeployment,
   getAircraftCost,
@@ -36,7 +39,7 @@ import {
   enemyHasCapturePoints,
 } from './config/amphibiousUnits';
 import { AmphibiousManager } from './simulation/AmphibiousSystem';
-import { SandboxEditor } from './sandbox/SandboxEditor';
+import { SandboxEditor, SandboxTool } from './sandbox/SandboxEditor';
 import { RTSController } from './simulation/RTSController';
 import { ServerClient, RoomWSConnection } from './services/ServerClient';
 import {
@@ -52,7 +55,7 @@ import {
 import { Projectile, setBallisticGravity, stepProjectile } from './simulation/Ballistics';
 import { EffectsManager } from './effects/EffectsManager';
 import { BattleHUD } from './ui/BattleHUD';
-import { OnlinePanels } from './ui/OnlinePanels';
+import { OnlinePanels, SandboxSaveSource } from './ui/OnlinePanels';
 import {
   AirfieldOverrideMap,
   BattleLogEntry,
@@ -85,6 +88,7 @@ class NavalBattleSimulation {
   private amphibious: AmphibiousManager;
   private sandbox: SandboxEditor;
   private rts: RTSController;
+  private deployRangeArc: RangeArcOverlay;
   private serverClient: ServerClient;
   private onlinePanels: OnlinePanels;
   private hud: BattleHUD;
@@ -92,6 +96,9 @@ class NavalBattleSimulation {
   // Game Mode, RTS, Deployment & Online PVP state
   private currentGameMode: GameMode = 'demo';
   private pvpSubMode: PVPSubMode = 'vs_ai';
+  private pveAIDifficulty: AIDifficulty = 'normal';
+  private pveAIAmphibAccum = 0;
+  private pveAIFleetAccum = 0;
   private pvpMyFleet: FleetSide = 'teamA';
   private customDeployments: { teamA: ShipDeploymentPose[]; teamB: ShipDeploymentPose[] } | null = null;
   private activeOnlineRoomId: string | null = null;
@@ -149,10 +156,12 @@ class NavalBattleSimulation {
   private ecoTimerAccum = 0;
   private ecoNextSeq = 1;
   private ecoSubmittedOnline = false;
+  private ecoUndoStack: Array<{ planJson: string; selectedId: string | null; label: string }> = [];
   private lastOnlineCustomMapJson: string | null = null;
   private activeBattlePlans: { teamA: SideDeploymentPlan; teamB: SideDeploymentPlan } | null = null;
   private battleInitialFlags: { teamA: number; teamB: number } | null = null;
   private sandboxEntrySnapshotJson: string | null = null;
+  private sandboxSaveSource: SandboxSaveSource | null = null;
   private sandboxFreehandActive = false;
   private sandboxFreehandDragged = false;
   private sandboxErasingActive = false;
@@ -161,6 +170,7 @@ class NavalBattleSimulation {
   private sandboxBoxErasing = false;
   private sandboxBoxEraseMoved = false;
   private sandboxBoxEraseStart = { x: 0, y: 0 };
+  private cameraKeysDown = new Set<string>();
   private commanderA = new FleetCommander('teamA');
   private commanderB = new FleetCommander('teamB');
   private tacticTextA = '战列线机动';
@@ -238,6 +248,7 @@ class NavalBattleSimulation {
     this.amphibious = new AmphibiousManager(this.scene, this.terrain, this.effects);
     this.sandbox = new SandboxEditor(this.scene, this.terrain);
     this.rts = new RTSController(this.scene);
+    this.deployRangeArc = new RangeArcOverlay(this.scene);
     this.serverClient = new ServerClient();
 
     this.hud = new BattleHUD(hudRoot, {
@@ -332,6 +343,14 @@ class NavalBattleSimulation {
           this.refreshSandboxScene();
         }
       },
+      onSandboxUnitRotate: (deg, commit) => {
+        this.applySandboxUnitRotation(deg, commit);
+      },
+      onSandboxUndo: () => this.performSandboxUndo(),
+      onSandboxRedo: () => this.performSandboxRedo(),
+      onSandboxCopy: () => this.performSandboxCopy(),
+      onSandboxPaste: () => this.performSandboxPaste(),
+      onSandboxDeleteSelected: () => this.performSandboxDeleteSelected(),
       onSandboxSpawnZoneResize: (fleet, width, depth) => {
         const res = this.sandbox.updateSpawnDeploySize(fleet, width, depth);
         if (!res.ok) {
@@ -368,10 +387,27 @@ class NavalBattleSimulation {
         });
       },
       onSandboxSaveOrExport: () => {
+        this.sandbox.syncEconomyToMap();
         this.sandbox.saveMap();
         this.currentMapId = 'sandbox';
         this.currentGameMode = 'sandbox';
-        this.onlinePanels.openSavesModal('export', () => {}, '返回编辑器');
+        this.onlinePanels.openSavesModal(
+          'local',
+          () => {},
+          '返回编辑器',
+          {
+            getSourceLabel: () =>
+              this.sandboxSaveSource
+                ? `${this.sandboxSaveSource.name}（${this.sandboxSaveSource.kind === 'cloud' ? '云端存档' : '本地存档'}）`
+                : `${this.sandbox.map.name || '新建地图'}（未保存）`,
+            onSave: (done) => {
+              this.saveActiveSandboxMap('save', (msg) => done(msg));
+            },
+            onSaveAs: (done) => {
+              this.saveActiveSandboxMap('save_as', (msg) => done(msg));
+            },
+          }
+        );
       },
       onSandboxCancel: () => {
         this.promptSandboxExit();
@@ -471,7 +507,19 @@ class NavalBattleSimulation {
           onCancel,
         });
       },
-      applyLoadedPayload: (payload, sourceLabel) => this.applySavedPayload(payload, sourceLabel),
+      applyLoadedPayload: (payload, sourceLabel, saveSource) =>
+        this.applySavedPayload(payload, sourceLabel, saveSource ?? null),
+      onSaveMetadataUpdated: (src) => {
+        if (
+          this.sandboxSaveSource &&
+          this.sandboxSaveSource.kind === src.kind &&
+          this.sandboxSaveSource.id === src.id
+        ) {
+          this.sandboxSaveSource = { ...src };
+          this.sandbox.map.name = src.name;
+          if (src.description) this.sandbox.map.subtitle = src.description;
+        }
+      },
       onAuthChanged: () => this.syncAccountBadge(),
       onSelectMode: (mode) => this.setGameMode(mode),
       onStartDemoSetup: (mapId, customSandboxMap) => {
@@ -480,17 +528,32 @@ class NavalBattleSimulation {
         if (customSandboxMap) {
           this.sandbox.setMap(customSandboxMap, false);
           this.currentMapId = 'sandbox';
+          const pAll = customSandboxMap.presetShips ?? [];
+          if (pAll.length > 0) {
+            const pA = pAll.filter((p) => p.fleet === 'teamA');
+            const pB = pAll.filter((p) => p.fleet === 'teamB');
+            this.currentRoster = {
+              teamA: pA.map((p) => p.classId),
+              teamB: pB.map((p) => p.classId),
+            };
+            this.customDeployments = {
+              teamA: pA.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
+              teamB: pB.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
+            };
+          }
         } else if (mapId) {
           this.currentMapId = mapId;
         }
         this.openFleetSetupModal();
       },
-      onOpenSandboxTerrain: (baseMapId, preset, customSandboxMap) => {
+      onOpenSandboxTerrain: (baseMapId, preset, customSandboxMap, saveSource) => {
         this.setGameMode('sandbox');
         if (customSandboxMap) {
           this.sandbox.setMap(customSandboxMap, false);
+          this.sandboxSaveSource = saveSource ?? null;
         } else {
           this.sandbox.loadBaseMap(baseMapId);
+          this.sandboxSaveSource = null;
         }
         if (preset) {
           this.currentPresetName = preset.name;
@@ -522,9 +585,10 @@ class NavalBattleSimulation {
         }
         this.enterDeploymentPhase(false, 'teamA', this.currentRoster);
       },
-      onStartVsAIDeploy: (mapId, roster, preset, customSandboxMap) => {
+      onStartVsAIDeploy: (mapId, roster, preset, customSandboxMap, aiDifficulty) => {
         this.setGameMode('pvp');
         this.pvpSubMode = 'vs_ai';
+        this.pveAIDifficulty = aiDifficulty ?? 'normal';
         this.pvpMyFleet = 'teamA';
         if (customSandboxMap) {
           this.sandbox.setMap(customSandboxMap, false);
@@ -632,7 +696,8 @@ class NavalBattleSimulation {
             this.sandbox.brush,
             this.sandbox.getStatsSummary(),
             res.msg,
-            this.sandbox.map.defaultPresetName
+            this.sandbox.map.defaultPresetName,
+            this.sandbox.getEditState()
           );
           return;
         }
@@ -649,7 +714,8 @@ class NavalBattleSimulation {
             this.sandbox.brush,
             this.sandbox.getStatsSummary(),
             erasedMeters > 0 ? `已擦除战壕 ${erasedMeters}m` : '已擦除战壕片段',
-            this.sandbox.map.defaultPresetName
+            this.sandbox.map.defaultPresetName,
+            this.sandbox.getEditState()
           );
           return;
         }
@@ -754,7 +820,8 @@ class NavalBattleSimulation {
             this.sandbox.brush,
             this.sandbox.getStatsSummary(),
             res.msg,
-            this.sandbox.map.defaultPresetName
+            this.sandbox.map.defaultPresetName,
+            this.sandbox.getEditState()
           );
           return;
         }
@@ -762,12 +829,13 @@ class NavalBattleSimulation {
           const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
           if (hit) {
             const msg = this.sandbox.applyClick(hit, e.shiftKey);
-            if (this.sandbox.isFreehandTrenchMode()) {
+            if (!this.sandbox.lastClickMutated || this.sandbox.isFreehandTrenchMode()) {
               this.hud.showSandboxPanel(
                 this.sandbox.brush,
                 this.sandbox.getStatsSummary(),
                 msg,
-                this.sandbox.map.defaultPresetName
+                this.sandbox.map.defaultPresetName,
+                this.sandbox.getEditState()
               );
             } else {
               this.refreshSandboxScene(msg);
@@ -946,12 +1014,29 @@ class NavalBattleSimulation {
       },
       { passive: false, capture: true }
     );
+    window.addEventListener('keyup', (e) => {
+      this.cameraKeysDown.delete(e.code);
+    });
+    window.addEventListener('blur', () => {
+      this.cameraKeysDown.clear();
+    });
     window.addEventListener('keydown', (e) => {
       if (
         document.activeElement &&
         ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
       ) {
         return;
+      }
+      if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight'].includes(e.code)) {
+        if (!e.ctrlKey && !e.metaKey) {
+          this.cameraKeysDown.add(e.code);
+          if (['KeyW', 'KeyA', 'KeyS', 'KeyD'].includes(e.code) && !this.inMainMenu) {
+            if (this.cameraMode !== 'free') {
+              this.cameraMode = 'free';
+              this.hud.setActiveCamera('free');
+            }
+          }
+        }
       }
       if (this.sandbox.isFreehandTrenchMode() && this.sandbox.hasActiveFreehandDraft()) {
         if (e.key === 'Enter') {
@@ -963,7 +1048,8 @@ class NavalBattleSimulation {
             this.sandbox.brush,
             this.sandbox.getStatsSummary(),
             res.msg,
-            this.sandbox.map.defaultPresetName
+            this.sandbox.map.defaultPresetName,
+            this.sandbox.getEditState()
           );
           return;
         }
@@ -1012,30 +1098,144 @@ class NavalBattleSimulation {
           return;
         }
       }
-      if (this.rts.deploymentActive) {
-        if (e.key === 'Escape' && this.ecoDeployActive && this.ecoPendingBuy) {
-          this.ecoPendingBuy = null;
-          this.refreshDeploymentPanel();
+      if (this.sandbox.active) {
+        const mod = e.ctrlKey || e.metaKey;
+        const k = e.key.toLowerCase();
+        if (mod && k === 'z') {
+          e.preventDefault();
+          if (e.shiftKey) this.performSandboxRedo();
+          else this.performSandboxUndo();
           return;
+        }
+        if (mod && k === 'y') {
+          e.preventDefault();
+          this.performSandboxRedo();
+          return;
+        }
+        if (mod && k === 'c') {
+          e.preventDefault();
+          this.performSandboxCopy();
+          return;
+        }
+        if (mod && k === 'v') {
+          e.preventDefault();
+          this.performSandboxPaste();
+          return;
+        }
+        if (mod && k === 'd') {
+          e.preventDefault();
+          this.performSandboxDuplicate();
+          return;
+        }
+        if (mod && k === 's') {
+          e.preventDefault();
+          this.saveActiveSandboxMap(e.shiftKey ? 'save_as' : 'save', (msg) => {
+            this.refreshSandboxScene(msg);
+          });
+          return;
+        }
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          if (this.sandbox.selectedUnit) {
+            e.preventDefault();
+            this.performSandboxDeleteSelected();
+            return;
+          }
+        }
+        if (e.key === 'Escape') {
+          if (this.sandbox.selectedUnit) {
+            this.sandbox.clearSelectedUnit();
+            this.hud.showSandboxPanel(
+              this.sandbox.brush,
+              this.sandbox.getStatsSummary(),
+              '已取消选中',
+              this.sandbox.map.defaultPresetName,
+              this.sandbox.getEditState()
+            );
+            return;
+          }
+        }
+        if (!mod && !e.altKey && e.key >= '0' && e.key <= '9') {
+          const toolKeys: Record<string, SandboxTool> = {
+            '1': 'island',
+            '2': 'battery',
+            '3': 'airfield',
+            '4': 'capture_point',
+            '5': 'fortification',
+            '6': 'garrison',
+            '7': 'spawn_red',
+            '8': 'spawn_blue',
+            '9': 'preset_ship',
+            '0': 'erase',
+          };
+          const nextTool = toolKeys[e.key];
+          if (nextTool && this.sandbox.brush.tool !== nextTool) {
+            const prevTool = this.sandbox.brush.tool;
+            this.sandbox.brush.tool = nextTool;
+            if (nextTool === 'erase') this.sandbox.syncEraseTargetFromPreviousTool(prevTool);
+            this.sandbox.syncCoastlineOverlay();
+            this.sandbox.invalidateContourPreview();
+            this.hud.showSandboxPanel(
+              this.sandbox.brush,
+              this.sandbox.getStatsSummary(),
+              undefined,
+              this.sandbox.map.defaultPresetName,
+              this.sandbox.getEditState()
+            );
+            return;
+          }
+        }
+        if (e.key === 'q' || e.key === 'Q' || e.key === 'e' || e.key === 'E') {
+          const step = e.shiftKey ? 2 : 10;
+          const delta = e.key === 'q' || e.key === 'Q' ? -step : step;
+          const base = this.sandbox.selectedUnit
+            ? THREE.MathUtils.radToDeg(this.sandbox.selectedUnit.heading)
+            : this.sandbox.brush.placementHeadingDeg;
+          this.applySandboxUnitRotation(base + delta, false);
+          const hdgSlider = document.getElementById('sb-hdg-slider') as HTMLInputElement | null;
+          const hdgVal = document.getElementById('sb-hdg-val');
+          const deg = Math.round(this.sandbox.brush.placementHeadingDeg);
+          if (hdgSlider) hdgSlider.value = String(deg);
+          if (hdgVal) hdgVal.textContent = String(deg);
+          return;
+        }
+      }
+      if (this.rts.deploymentActive) {
+        const mod = e.ctrlKey || e.metaKey;
+        if (this.ecoDeployActive && mod && e.key.toLowerCase() === 'z') {
+          e.preventDefault();
+          this.undoEconomyAction();
+          return;
+        }
+        if (this.ecoDeployActive && (e.key === 'Delete' || e.key === 'Backspace') && this.ecoSelectedId) {
+          e.preventDefault();
+          this.refundEcoUnitById(this.ecoSelectedId);
+          return;
+        }
+        if (e.key === 'Escape' && this.ecoDeployActive) {
+          if (this.ecoPendingBuy) {
+            this.ecoPendingBuy = null;
+            this.refreshDeploymentPanel();
+            return;
+          }
+          if (this.ecoSelectedId) {
+            this.ecoSelectedId = null;
+            this.rebuildEcoMarkers();
+            this.refreshDeploymentPanel();
+            return;
+          }
         }
         if (e.key === 'q' || e.key === 'Q') {
           if (this.ecoDeployActive) {
-            const sh = this.ecoPlan.ships.find((s) => s.id === this.ecoSelectedId);
-            if (sh) sh.heading -= Math.PI / 12;
-            const lu = this.ecoPlan.landUnits.find((l) => l.id === this.ecoSelectedId);
-            if (lu) lu.heading -= Math.PI / 12;
-            this.rebuildEcoMarkers();
+            const step = e.shiftKey ? Math.PI / 60 : Math.PI / 18;
+            this.rotateSelectedEcoUnit(-step);
           } else {
             this.rts.rotateSelectedShip(-Math.PI / 12, !this.rts.restrictToFaction);
             this.refreshDeploymentPanel();
           }
         } else if (e.key === 'e' || e.key === 'E') {
           if (this.ecoDeployActive) {
-            const sh = this.ecoPlan.ships.find((s) => s.id === this.ecoSelectedId);
-            if (sh) sh.heading += Math.PI / 12;
-            const lu = this.ecoPlan.landUnits.find((l) => l.id === this.ecoSelectedId);
-            if (lu) lu.heading += Math.PI / 12;
-            this.rebuildEcoMarkers();
+            const step = e.shiftKey ? Math.PI / 60 : Math.PI / 18;
+            this.rotateSelectedEcoUnit(step);
           } else {
             this.rts.rotateSelectedShip(Math.PI / 12, !this.rts.restrictToFaction);
             this.refreshDeploymentPanel();
@@ -1050,17 +1250,18 @@ class NavalBattleSimulation {
         this.toggleXRay();
       } else if (e.key === 'h' || e.key === 'H') {
         this.hud.toggleUIHidden();
-      } else if ((e.key === 'a' || e.key === 'A') && this.isRTSEnabled()) {
+      } else if ((e.key === 'a' || e.key === 'A') && e.ctrlKey && this.isRTSEnabled()) {
+        e.preventDefault();
         this.rts.selectAllUnits(this.getAllSelectableUnits(), this.getRTSAllowedFleet());
         this.rtsBarDirty = false;
         this.refreshRTSBar();
-      } else if ((e.key === 's' || e.key === 'S') && this.isRTSEnabled()) {
+      } else if ((e.key === 'z' || e.key === 'Z') && this.isRTSEnabled()) {
         this.issueRTSOrder({ kind: 'stop' });
       } else if (e.key === 'Escape' && this.isRTSEnabled()) {
         this.rts.clearSelection();
         this.rtsBarDirty = false;
         this.refreshRTSBar();
-      } else if ((e.key === 'd' || e.key === 'D') && this.isRTSEnabled()) {
+      } else if ((e.key === 'f' || e.key === 'F') && this.isRTSEnabled()) {
         this.deployFromSelectedAmphibShips();
       } else if (e.key === ' ') {
         e.preventDefault();
@@ -1078,6 +1279,7 @@ class NavalBattleSimulation {
   private enterMainMenu(): void {
     this.leaveOnlineRoom();
     if (this.rts.deploymentActive) {
+      this.deployRangeArc.hide();
       this.rts.exitDeployment();
       this.onlinePanels.hideDeploymentPanel();
     }
@@ -1600,6 +1802,90 @@ class NavalBattleSimulation {
     }
   }
 
+  private stepPvEAITacticalCommander(dt: number): void {
+    const aiFleet: FleetSide = this.pvpMyFleet === 'teamA' ? 'teamB' : 'teamA';
+    const aiShips = (aiFleet === 'teamA' ? this.teamA : this.teamB).filter((s) => !s.isSinking());
+    const playerShips = (aiFleet === 'teamA' ? this.teamB : this.teamA).filter((s) => !s.isSinking());
+
+    // 1. Amphibious landing commander (active at all difficulties when AI owns amphibious ships)
+    this.pveAIAmphibAccum += dt;
+    if (this.pveAIAmphibAccum >= 2.5) {
+      this.pveAIAmphibAccum = 0;
+      this.amphibious.stepAIAmphibiousCommander(aiFleet, this.pveAIDifficulty, this.battleTime, (e) => this.addLog(e));
+    }
+
+    // 2. Active fleet micro-command on Hard & Ace difficulties
+    if (this.pveAIDifficulty !== 'hard' && this.pveAIDifficulty !== 'ace') return;
+    this.pveAIFleetAccum += dt;
+    if (this.pveAIFleetAccum < 3.2) return;
+    this.pveAIFleetAccum = 0;
+
+    if (playerShips.length === 0 || aiShips.length === 0) return;
+
+    // Pick highest-value priority target for coordinated focus fire
+    const scoreTarget = (s: Battleship): number => {
+      let base =
+        s.config.category === 'CV'
+          ? 1200
+          : s.config.category === 'BB' || s.config.category === 'BC'
+          ? 900
+          : s.config.category === 'CA'
+          ? 620
+          : 420;
+      const hpRatio = s.damage.stability.reserveBuoyancyRatio;
+      // Finish off wounded high-value ships first on Ace
+      if (this.pveAIDifficulty === 'ace' && hpRatio < 0.65) base += (1 - hpRatio) * 520;
+      if (s.statusState === 'mission_kill') base -= 450;
+      return base;
+    };
+    const sortedTargets = [...playerShips].sort((a, b) => scoreTarget(b) - scoreTarget(a));
+    const primaryTarget = sortedTargets[0];
+    const secondaryTarget = sortedTargets[1] ?? primaryTarget;
+
+    // Focus-fire coordination for capital ships & heavy cruisers
+    for (const sh of aiShips) {
+      if (sh.statusState === 'mission_kill') continue;
+      if (sh.config.category === 'BB' || sh.config.category === 'BC' || sh.config.category === 'CA') {
+        const distPrimary = sh.position.distanceTo(primaryTarget.position);
+        const cap = sh.getMainGunCapability();
+        const tgt = distPrimary <= cap.maxRange * 1.15 ? primaryTarget : secondaryTarget;
+        sh.rtsAttackTargetId = tgt.config.id;
+      } else if (sh.config.category === 'CV') {
+        sh.rtsAttackTargetId = primaryTarget.config.id;
+        // Carrier standoff kiting: stay at safe distance from closest enemy surface combatant
+        let nearestEnemy: Battleship | null = null;
+        let nearestDist = Infinity;
+        for (const pe of playerShips) {
+          if (pe.config.category === 'CV') continue;
+          const d = sh.position.distanceTo(pe.position);
+          if (d < nearestDist) {
+            nearestDist = d;
+            nearestEnemy = pe;
+          }
+        }
+        const safeDist = this.pveAIDifficulty === 'ace' ? 2350 : 1950;
+        if (nearestEnemy && nearestDist < safeDist) {
+          const awayX = sh.position.x - nearestEnemy.position.x;
+          const awayZ = sh.position.z - nearestEnemy.position.z;
+          const len = Math.hypot(awayX, awayZ) || 1;
+          const tx = THREE.MathUtils.clamp(sh.position.x + (awayX / len) * 650, -3400, 3400);
+          const tz = THREE.MathUtils.clamp(sh.position.z + (awayZ / len) * 650, -2400, 2400);
+          if (this.terrain.getTerrainHeight(tx, tz) < -1) {
+            sh.rtsMoveTarget = new THREE.Vector3(tx, 0, tz);
+          }
+        } else if (nearestDist > safeDist + 500) {
+          sh.rtsMoveTarget = null;
+        }
+      } else if (this.pveAIDifficulty === 'ace' && (sh.config.category === 'DD' || sh.config.category === 'CL')) {
+        // Ace destroyers/light cruisers focus nearest threat or flank toward enemy CV
+        const enemyCV = playerShips.find((p) => p.config.category === 'CV');
+        if (enemyCV) {
+          sh.rtsAttackTargetId = enemyCV.config.id;
+        }
+      }
+    }
+  }
+
   private pickTargetFor(ship: Battleship): Battleship | null {
     const enemies = ship.config.fleet === 'teamA' ? this.teamB : this.teamA;
     // Honor player's manual RTS focus-fire / carrier strike target first if still afloat!
@@ -1637,6 +1923,9 @@ class NavalBattleSimulation {
     const getWave = (x: number, z: number, t: number) => this.ocean.getWaveHeight(x, z, t);
 
     // 1. Fleet Admirals compute Line-of-Battle & Crossing-the-T orders!
+    if (this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_ai' && !this.inSetupScreen) {
+      this.stepPvEAITacticalCommander(dt);
+    }
     const onTCross = (fleetName: string) => {
       this.addLog({
         time: this.battleTime,
@@ -2130,6 +2419,45 @@ class NavalBattleSimulation {
     const { mid, span } = this.computeFleetBounds();
     this.ocean.update(this.battleTime, mid);
 
+    // Distance-adaptive pan & zoom speeds so panning at max zoom-out stays fast and responsive
+    const camDist = this.camera.position.distanceTo(this.controls.target);
+    this.controls.panSpeed = THREE.MathUtils.clamp(camDist / 1050, 1.0, 5.2);
+    this.controls.zoomSpeed = THREE.MathUtils.clamp(0.95 + camDist / 3600, 1.0, 2.6);
+
+    // Smooth WASD / Arrow-key horizontal camera panning
+    if (!this.inMainMenu && this.cameraKeysDown.size > 0) {
+      let moveF = 0;
+      let moveR = 0;
+      if (this.cameraKeysDown.has('KeyW') || this.cameraKeysDown.has('ArrowUp')) moveF += 1;
+      if (this.cameraKeysDown.has('KeyS') || this.cameraKeysDown.has('ArrowDown')) moveF -= 1;
+      if (this.cameraKeysDown.has('KeyD') || this.cameraKeysDown.has('ArrowRight')) moveR += 1;
+      if (this.cameraKeysDown.has('KeyA') || this.cameraKeysDown.has('ArrowLeft')) moveR -= 1;
+      if (moveF !== 0 || moveR !== 0) {
+        if (this.cameraMode !== 'free') {
+          this.cameraMode = 'free';
+          this.hud.setActiveCamera('free');
+        }
+        const fwd = new THREE.Vector3().subVectors(this.controls.target, this.camera.position);
+        fwd.y = 0;
+        if (fwd.lengthSq() < 1e-4) fwd.set(0, 0, -1);
+        fwd.normalize();
+        const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+        const dir = new THREE.Vector3().addScaledVector(fwd, moveF).addScaledVector(right, moveR);
+        if (dir.lengthSq() > 1e-4) dir.normalize();
+        const boost = this.cameraKeysDown.has('ShiftLeft') || this.cameraKeysDown.has('ShiftRight') ? 1.75 : 1.0;
+        const speed = Math.max(550, camDist * 0.95) * boost;
+        const step = dir.multiplyScalar(speed * realDt);
+        const nextTx = THREE.MathUtils.clamp(this.controls.target.x + step.x, -7500, 7500);
+        const nextTz = THREE.MathUtils.clamp(this.controls.target.z + step.z, -7500, 7500);
+        const dx = nextTx - this.controls.target.x;
+        const dz = nextTz - this.controls.target.z;
+        this.controls.target.x += dx;
+        this.controls.target.z += dz;
+        this.camera.position.x += dx;
+        this.camera.position.z += dz;
+      }
+    }
+
     if (this.cameraMode === 'free') {
       this.controls.update();
       return;
@@ -2261,7 +2589,8 @@ class NavalBattleSimulation {
       this.allShips,
       this.battleTime,
       this.isRTSEnabled() && !this.inSetupScreen,
-      this.isRTSEnabled() && !this.inSetupScreen ? this.getAllSelectableUnits() : []
+      this.isRTSEnabled() && !this.inSetupScreen ? this.getAllSelectableUnits() : [],
+      this.isRTSEnabled() && !this.inSetupScreen ? this.amphibious.getActiveOrderLines() : []
     );
 
     // Online PVP Host periodically sends lightweight position/heading sync snapshot to Guest
@@ -2396,15 +2725,83 @@ class NavalBattleSimulation {
     this.airWing.clear();
 
     this.sandbox.syncEconomyFromMap();
+    this.sandbox.clearHistory();
     this.sandboxEntrySnapshotJson = JSON.stringify(this.sandbox.map);
     this.sandbox.setActive(true);
-    this.refreshSandboxScene('左键放置 · 拖拽旋转视角');
+    this.refreshSandboxScene();
 
     this.cameraMode = 'free';
     this.hud.setActiveCamera('free');
     this.controls.target.set(450, 0, 0);
     this.camera.position.set(-1400, 2200, 2600);
     this.controls.update();
+  }
+
+  private applySandboxUnitRotation(deg: number, commit: boolean): void {
+    if (!this.sandbox.setSelectedUnitHeadingDeg(deg, commit)) return;
+    const u = this.sandbox.selectedUnit;
+    if (!u || u.kind === 'preset_ship' || u.kind === 'capture_point') return;
+    this.amphibious.updateUnitHeadingInPlace(u.kind, { id: u.id, x: u.x, z: u.z }, u.heading);
+    if (u.kind === 'airfield' && u.id) {
+      this.terrain.updateAirfieldHeading(u.id, u.heading);
+    }
+  }
+
+  private performSandboxUndo(): void {
+    const res = this.sandbox.undo();
+    if (res.ok) {
+      this.refreshSandboxScene(res.msg);
+    } else {
+      this.onlinePanels.showToast(res.msg, true);
+    }
+  }
+
+  private performSandboxRedo(): void {
+    const res = this.sandbox.redo();
+    if (res.ok) {
+      this.refreshSandboxScene(res.msg);
+    } else {
+      this.onlinePanels.showToast(res.msg, true);
+    }
+  }
+
+  private performSandboxCopy(): void {
+    const res = this.sandbox.copySelectedUnit();
+    this.hud.showSandboxPanel(
+      this.sandbox.brush,
+      this.sandbox.getStatsSummary(),
+      res.msg,
+      this.sandbox.map.defaultPresetName,
+      this.sandbox.getEditState()
+    );
+    if (!res.ok) this.onlinePanels.showToast(res.msg, true);
+  }
+
+  private performSandboxPaste(): void {
+    const res = this.sandbox.pasteClipboard();
+    if (res.ok) {
+      this.refreshSandboxScene(res.msg);
+    } else {
+      this.onlinePanels.showToast(res.msg, true);
+    }
+  }
+
+  private performSandboxDuplicate(): void {
+    const res = this.sandbox.duplicateSelectedUnit();
+    if (res.ok) {
+      this.refreshSandboxScene(res.msg);
+    } else {
+      this.onlinePanels.showToast(res.msg, true);
+    }
+  }
+
+  private performSandboxDeleteSelected(): void {
+    const res = this.sandbox.deleteSelectedUnit();
+    if (res.ok) {
+      this.refreshSandboxScene(res.msg);
+    } else {
+      this.onlinePanels.showToast(res.msg, true);
+    }
   }
 
   private refreshSandboxScene(statusMsg?: string): void {
@@ -2417,12 +2814,16 @@ class NavalBattleSimulation {
       this.sandbox.brush,
       this.sandbox.getStatsSummary(),
       statusMsg,
-      this.sandbox.map.defaultPresetName
+      this.sandbox.map.defaultPresetName,
+      this.sandbox.getEditState()
     );
   }
 
-  private saveSandboxToLocalSaves(): void {
+  private buildSandboxSavePayload(mapName: string, mapDesc: string): SavedConfigPayload {
+    this.sandbox.syncEconomyToMap();
     const mapCopy = JSON.parse(JSON.stringify(this.sandbox.map)) as MapConfig;
+    mapCopy.name = mapName;
+    mapCopy.subtitle = mapDesc || this.sandbox.getStatsSummary();
     const prevMapId = this.currentMapId;
     const prevMode = this.currentGameMode;
     this.currentMapId = 'sandbox';
@@ -2433,18 +2834,139 @@ class NavalBattleSimulation {
     payload.mode = 'sandbox';
     payload.mapId = 'sandbox';
     payload.sandboxMap = mapCopy;
+    return payload;
+  }
 
-    const saveName = (mapCopy.name || '自定义沙盒地图').trim();
-    const statsSummary = this.sandbox.getStatsSummary();
-    const existing = listLocalSaves().find((s) => s.mode === 'sandbox' && s.name === saveName);
-    if (existing) {
-      const keepCustomDesc =
-        existing.description && !existing.description.startsWith('岛屿 ') ? existing.description : statsSummary;
-      updateLocalSave(existing.id, saveName, 'sandbox', keepCustomDesc, payload);
-    } else {
-      createLocalSave(saveName, 'sandbox', statsSummary, payload);
+  private promptSandboxSaveNameDialog(opts: {
+    title: string;
+    defaultName: string;
+    defaultDesc: string;
+    confirmLabel: string;
+    onConfirm: (name: string, desc: string) => void;
+  }): void {
+    const existing = document.getElementById('sb-save-name-dialog');
+    if (existing) existing.remove();
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const overlay = document.createElement('div');
+    overlay.id = 'sb-save-name-dialog';
+    overlay.style.cssText =
+      'position:fixed;inset:0;z-index:1200;background:rgba(5,12,24,0.72);display:flex;align-items:center;justify-content:center;';
+    overlay.innerHTML = `
+      <div class="hud-panel" style="padding:20px 24px;width:360px;max-width:92vw;display:flex;flex-direction:column;gap:12px">
+        <div style="font-size:15px;font-weight:700;color:#fde68a">${esc(opts.title)}</div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <label style="font-size:12px;color:#9cb8d4">地图名称</label>
+          <input id="sb-dlg-name" class="online-input" placeholder="输入地图名称" value="${esc(opts.defaultName)}" />
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <label style="font-size:12px;color:#9cb8d4">备注（可选）</label>
+          <input id="sb-dlg-desc" class="online-input" placeholder="输入地图备注或简介" value="${esc(opts.defaultDesc)}" />
+        </div>
+        <div id="sb-dlg-err" style="display:none;font-size:12px;color:#fca5a5"></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px">
+          <button class="ctrl-btn" id="sb-dlg-cancel" style="padding:6px 14px;font-size:12.5px">取消</button>
+          <button class="primary-restart" id="sb-dlg-ok" style="padding:6px 16px;font-size:12.5px">${esc(opts.confirmLabel)}</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    const nameInp = overlay.querySelector('#sb-dlg-name') as HTMLInputElement;
+    const descInp = overlay.querySelector('#sb-dlg-desc') as HTMLInputElement;
+    const errEl = overlay.querySelector('#sb-dlg-err') as HTMLElement;
+    const cleanup = () => {
+      window.removeEventListener('keydown', onKey);
+      overlay.remove();
+    };
+    const submit = () => {
+      const name = nameInp.value.trim();
+      const desc = descInp.value.trim();
+      if (!name) {
+        errEl.textContent = '请输入地图名称';
+        errEl.style.display = 'block';
+        nameInp.focus();
+        return;
+      }
+      cleanup();
+      opts.onConfirm(name, desc);
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') cleanup();
+      else if (ev.key === 'Enter') submit();
+    };
+    window.addEventListener('keydown', onKey);
+    overlay.querySelector('#sb-dlg-cancel')?.addEventListener('click', cleanup);
+    overlay.querySelector('#sb-dlg-ok')?.addEventListener('click', submit);
+    nameInp.focus();
+    nameInp.select();
+  }
+
+  private saveActiveSandboxMap(mode: 'save' | 'save_as', onSaved?: (msg: string) => void): void {
+    this.sandbox.syncEconomyToMap();
+    this.sandbox.saveMap();
+
+    // Case 1: Save loaded map -> directly overwrite original save without prompting
+    if (mode === 'save' && this.sandboxSaveSource) {
+      const src = this.sandboxSaveSource;
+      if (src.kind === 'local') {
+        const existing = listLocalSaves().find((s) => s.id === src.id);
+        if (existing) {
+          const payload = this.buildSandboxSavePayload(existing.name, existing.description || '');
+          this.sandbox.map.name = existing.name;
+          if (existing.description) this.sandbox.map.subtitle = existing.description;
+          this.sandbox.saveMap();
+          updateLocalSave(existing.id, existing.name, 'sandbox', existing.description || '', payload);
+          const msg = `已覆盖保存「${existing.name}」`;
+          this.onlinePanels.showToast(msg);
+          onSaved?.(msg);
+          return;
+        }
+      } else if (src.kind === 'cloud' && this.serverClient.isLoggedIn()) {
+        const payload = this.buildSandboxSavePayload(src.name, src.description || '');
+        this.sandbox.map.name = src.name;
+        if (src.description) this.sandbox.map.subtitle = src.description;
+        this.sandbox.saveMap();
+        void this.serverClient
+          .updateServerSave(Number(src.id), src.name, 'sandbox', src.description || '', payload)
+          .then(() => {
+            const msg = `已覆盖云端存档「${src.name}」`;
+            this.onlinePanels.showToast(msg);
+            onSaved?.(msg);
+          })
+          .catch((e: any) => {
+            this.onlinePanels.showToast(e?.message || '云端覆盖失败', true);
+          });
+        return;
+      }
     }
-    this.onlinePanels.showToast('已保存至本地存档');
+
+    // Case 2: Newly created map OR explicit "Save As" -> open name & description dialog, create new local save
+    const isSaveAs = mode === 'save_as';
+    const rawName = (this.sandboxSaveSource?.name || this.sandbox.map.name || '').replace(/^沙盒·/, '').trim();
+    const defaultName = isSaveAs ? (rawName ? `${rawName} 副本` : '新沙盒地图') : rawName || '新沙盒地图';
+    const defaultDesc = isSaveAs ? this.sandboxSaveSource?.description || '' : '';
+
+    this.promptSandboxSaveNameDialog({
+      title: isSaveAs ? '另保存地图' : '保存新建地图',
+      defaultName,
+      defaultDesc,
+      confirmLabel: isSaveAs ? '确认另保存' : '确认保存',
+      onConfirm: (name, desc) => {
+        const payload = this.buildSandboxSavePayload(name, desc);
+        this.sandbox.map.name = name;
+        this.sandbox.map.subtitle = desc || this.sandbox.getStatsSummary();
+        this.sandbox.saveMap();
+        const created = createLocalSave(name, 'sandbox', desc, payload);
+        this.sandboxSaveSource = {
+          kind: 'local',
+          id: created.id,
+          name: created.name,
+          description: created.description || '',
+        };
+        const msg = isSaveAs ? `已另保存为「${name}」` : `已保存至本地存档「${name}」`;
+        this.onlinePanels.showToast(msg);
+        onSaved?.(msg);
+      },
+    });
   }
 
   private promptSandboxExit(): void {
@@ -2469,13 +2991,12 @@ class NavalBattleSimulation {
 
     overlay.querySelector('#sb-ex-save')?.addEventListener('click', () => {
       cleanup();
-      this.sandbox.syncEconomyToMap();
-      this.sandbox.saveMap();
-      this.saveSandboxToLocalSaves();
-      this.sandboxEntrySnapshotJson = null;
-      this.sandbox.setActive(false);
-      this.hud.hideSandboxPanel();
-      this.enterMainMenu();
+      this.saveActiveSandboxMap('save', () => {
+        this.sandboxEntrySnapshotJson = null;
+        this.sandbox.setActive(false);
+        this.hud.hideSandboxPanel();
+        this.enterMainMenu();
+      });
     });
     overlay.querySelector('#sb-ex-discard')?.addEventListener('click', () => {
       cleanup();
@@ -2488,6 +3009,7 @@ class NavalBattleSimulation {
         }
       }
       this.sandboxEntrySnapshotJson = null;
+      this.sandboxSaveSource = null;
       this.sandbox.setActive(false);
       this.hud.hideSandboxPanel();
       this.enterMainMenu();
@@ -2498,21 +3020,33 @@ class NavalBattleSimulation {
   }
 
   private exitSandboxMode(openFleetSetup: boolean): void {
-    this.sandbox.syncEconomyToMap();
-    this.sandbox.saveMap();
-    this.saveSandboxToLocalSaves();
-    this.sandboxEntrySnapshotJson = null;
-    this.sandbox.setActive(false);
-    this.hud.hideSandboxPanel();
-    this.currentMapId = 'sandbox';
-    this.customDeployments = null;
-    if (this.sandbox.map.defaultPreset && typeof this.sandbox.map.defaultPreset === 'object') {
-      this.userConfigOverride = JSON.parse(JSON.stringify(this.sandbox.map.defaultPreset)) as BattleConfig;
-      this.battleConfig = this.userConfigOverride;
-      this.currentPresetName = this.sandbox.map.defaultPresetName || '地图默认预设';
-    }
-    this.inSetupScreen = openFleetSetup;
-    this.startNewBattle(openFleetSetup);
+    this.saveActiveSandboxMap('save', () => {
+      this.sandboxEntrySnapshotJson = null;
+      this.sandbox.setActive(false);
+      this.hud.hideSandboxPanel();
+      this.currentMapId = 'sandbox';
+      this.customDeployments = null;
+      const pAll = this.sandbox.map.presetShips ?? [];
+      if (pAll.length > 0) {
+        const pA = pAll.filter((p) => p.fleet === 'teamA');
+        const pB = pAll.filter((p) => p.fleet === 'teamB');
+        this.currentRoster = {
+          teamA: pA.map((p) => p.classId),
+          teamB: pB.map((p) => p.classId),
+        };
+        this.customDeployments = {
+          teamA: pA.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
+          teamB: pB.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
+        };
+      }
+      if (this.sandbox.map.defaultPreset && typeof this.sandbox.map.defaultPreset === 'object') {
+        this.userConfigOverride = JSON.parse(JSON.stringify(this.sandbox.map.defaultPreset)) as BattleConfig;
+        this.battleConfig = this.userConfigOverride;
+        this.currentPresetName = this.sandbox.map.defaultPresetName || '地图默认预设';
+      }
+      this.inSetupScreen = openFleetSetup;
+      this.startNewBattle(openFleetSetup);
+    });
   }
 
   /**
@@ -2713,15 +3247,37 @@ class NavalBattleSimulation {
       this.issueRTSOrder({ kind: 'move', targetPos: { x: Math.round(hit.x), z: Math.round(hit.z) } });
     }
 
-    const hasLandingCraft = selGroundIds.some((id) => id.startsWith('lc-'));
-    if (hasLandingCraft) {
-      const beachVal = this.terrain.validateBeachPlacement(hit.x, hit.z);
-      if (!beachVal.ok) {
-        this.onlinePanels.showToast(beachVal.msg, true);
-      }
-    }
+    const selCraftIds = selGroundIds.filter((id) => id.startsWith('lc-'));
+    const selAmphibIds = selGroundIds.filter((id) => id.startsWith('as-'));
+    const selPureGroundIds = selGroundIds.filter((id) => id.startsWith('gu-'));
 
-    const groundMoved = this.amphibious.applyRTSMoveToUnits(selGroundIds, hit, allowed);
+    const clickedIsland = this.terrain.findIslandAtPoint(hit.x, hit.z, 120);
+    let craftAssigned = 0;
+    let amphibAssigned = 0;
+    let groundMoved = 0;
+
+    if (clickedIsland && (selCraftIds.length > 0 || selAmphibIds.length > 0)) {
+      if (selCraftIds.length > 0) {
+        craftAssigned = this.amphibious.assignLandingCraftTargetIsland(selCraftIds, clickedIsland.id, allowed);
+      }
+      if (selAmphibIds.length > 0) {
+        amphibAssigned = this.amphibious.assignAmphibShipTargetIsland(selAmphibIds, clickedIsland.id, allowed);
+      }
+      if (selPureGroundIds.length > 0) {
+        groundMoved = this.amphibious.applyRTSMoveToUnits(selPureGroundIds, hit, allowed);
+      }
+      if (craftAssigned > 0 || amphibAssigned > 0) {
+        this.onlinePanels.showToast(`登陆目标：${clickedIsland.name}（自动规划避火滩头）`);
+      }
+    } else {
+      if (selCraftIds.length > 0) {
+        const beachVal = this.terrain.validateBeachPlacement(hit.x, hit.z);
+        if (!beachVal.ok) {
+          this.onlinePanels.showToast(beachVal.msg, true);
+        }
+      }
+      groundMoved = this.amphibious.applyRTSMoveToUnits(selGroundIds, hit, allowed);
+    }
 
     let airOrdered = 0;
     if (selAirIds.length > 0) {
@@ -2743,6 +3299,8 @@ class NavalBattleSimulation {
 
     const parts: string[] = [];
     if (shipCount > 0) parts.push(`${shipCount} 艘战舰`);
+    if (amphibAssigned > 0 && clickedIsland) parts.push(`${amphibAssigned} 艘登陆舰→${clickedIsland.name}`);
+    if (craftAssigned > 0 && clickedIsland) parts.push(`${craftAssigned} 艘登陆艇抢滩${clickedIsland.name}`);
     if (groundMoved > 0) parts.push(`${groundMoved} 支地面/登陆单位`);
     if (airOrdered > 0) parts.push(`${airOrdered} 架战机`);
     if (parts.length > 0) {
@@ -2889,10 +3447,24 @@ class NavalBattleSimulation {
         }
       }
       this.ecoConfig = eco;
-      this.ecoPlan = { ships: [], landUnits: [] };
+      // Pre-populate sandbox preset ships belonging to this faction at their exact sandbox coordinates (movable during deployment!)
+      const presetForSide: DeployedShipEntry[] = (mapCfg.presetShips ?? [])
+        .filter((p) => p.fleet === myFleet)
+        .map((p) => ({
+          id: `preset-s-${this.ecoNextSeq++}`,
+          classId: p.classId,
+          x: p.x,
+          z: p.z,
+          heading: p.heading,
+          cost: 0,
+          aircraftLoadout: [],
+          isPreset: true,
+        }));
+      this.ecoPlan = { ships: presetForSide, landUnits: [] };
+      this.ecoUndoStack = [];
       this.ecoTab = 'sea';
       this.ecoPendingBuy = null;
-      this.ecoSelectedId = null;
+      this.ecoSelectedId = presetForSide[0]?.id ?? null;
       this.ecoTimeLeftSec = eco.deployTimeSec;
       this.ecoTimerAccum = 0;
       this.ecoSubmittedOnline = false;
@@ -2910,8 +3482,82 @@ class NavalBattleSimulation {
     this.refreshDeploymentPanel();
   }
 
+  private getSelectedEcoRangeArc(): {
+    x: number;
+    y: number;
+    z: number;
+    heading: number;
+    range: number;
+    yawHalfArcDeg: number;
+  } | null {
+    if (!this.ecoDeployActive || !this.ecoSelectedId) return null;
+    const sh = this.ecoPlan.ships.find((s) => s.id === this.ecoSelectedId);
+    if (sh) {
+      return {
+        x: sh.x,
+        y: 1.0,
+        z: sh.z,
+        heading: sh.heading,
+        range: getShipDisplayRange(sh.classId),
+        yawHalfArcDeg: 180,
+      };
+    }
+    const ash = (this.ecoPlan.amphibShips ?? []).find((a) => a.id === this.ecoSelectedId);
+    if (ash) {
+      return {
+        x: ash.x,
+        y: 1.0,
+        z: ash.z,
+        heading: ash.heading,
+        range: 900,
+        yawHalfArcDeg: 180,
+      };
+    }
+    const lu = this.ecoPlan.landUnits.find((l) => l.id === this.ecoSelectedId);
+    if (lu) {
+      const arc = getLandUnitRangeAndArc(lu.kind, {
+        modelId: lu.modelId,
+        weapon: lu.weapon,
+        caliberMm: lu.caliberMm,
+      });
+      return {
+        x: lu.x,
+        y: Math.max(0.5, this.terrain.getTerrainHeight(lu.x, lu.z)),
+        z: lu.z,
+        heading: lu.heading,
+        range: arc.range,
+        yawHalfArcDeg: arc.yawHalfArcDeg,
+      };
+    }
+    return null;
+  }
+
+  private setSelectedEcoHeadingRad(rad: number): void {
+    const sh = this.ecoPlan.ships.find((s) => s.id === this.ecoSelectedId);
+    if (sh) sh.heading = rad;
+    const ash = (this.ecoPlan.amphibShips ?? []).find((a) => a.id === this.ecoSelectedId);
+    if (ash) ash.heading = rad;
+    const lu = this.ecoPlan.landUnits.find((l) => l.id === this.ecoSelectedId);
+    if (lu) lu.heading = rad;
+    this.rebuildEcoMarkers();
+    const deg = Math.round(((THREE.MathUtils.radToDeg(rad) % 360) + 360) % 360);
+    const slider = document.getElementById('dep-hdg-slider') as HTMLInputElement | null;
+    const valEl = document.getElementById('dep-hdg-val');
+    if (slider) slider.value = String(deg);
+    if (valEl) valEl.textContent = `${deg}°`;
+  }
+
+  private rotateSelectedEcoUnit(deltaRad: number): void {
+    const cur = this.getSelectedEcoRangeArc();
+    if (!cur) return;
+    this.setSelectedEcoHeadingRad(cur.heading + deltaRad);
+  }
+
   private rebuildEcoMarkers(): void {
-    if (!this.ecoDeployActive) return;
+    if (!this.ecoDeployActive) {
+      this.deployRangeArc.hide();
+      return;
+    }
     this.rts.rebuildEconomyDeployMarkers(
       [
         ...this.ecoPlan.ships.map((s) => ({ id: s.id, classId: s.classId, x: s.x, z: s.z, heading: s.heading })),
@@ -2928,6 +3574,15 @@ class NavalBattleSimulation {
       this.rts.deployFleet,
       this.ecoSelectedId
     );
+    const selArc = this.getSelectedEcoRangeArc();
+    if (selArc) {
+      this.deployRangeArc.show({
+        ...selArc,
+        colorHex: selArc.yawHalfArcDeg < 180 ? 0xfbbf24 : 0x38bdf8,
+      });
+    } else {
+      this.deployRangeArc.hide();
+    }
   }
 
   private pickEcoDeployUnitAtScreen(clientX: number, clientY: number): string | null {
@@ -3007,6 +3662,7 @@ class NavalBattleSimulation {
           this.onlinePanels.showToast('两栖舰艇需部署在海域', true);
           return;
         }
+        this.pushEcoUndoState(`购买 ${this.ecoPendingBuy.label}`);
         if (!this.ecoPlan.amphibShips) this.ecoPlan.amphibShips = [];
         const id = `dep-as-${this.ecoNextSeq++}`;
         this.ecoPlan.amphibShips.push({
@@ -3027,6 +3683,7 @@ class NavalBattleSimulation {
           this.onlinePanels.showToast('海上单位需部署在海域', true);
           return;
         }
+        this.pushEcoUndoState(`购买 ${this.ecoPendingBuy.label}`);
         const id = `dep-s-${this.ecoNextSeq++}`;
         const placedClassId = this.ecoPendingBuy.classId;
         this.ecoPlan.ships.push({
@@ -3050,6 +3707,7 @@ class NavalBattleSimulation {
           this.onlinePanels.showToast('陆地单位需部署在陆地', true);
           return;
         }
+        this.pushEcoUndoState(`购买 ${this.ecoPendingBuy.label}`);
         const id = `dep-l-${this.ecoNextSeq++}`;
         this.ecoPlan.landUnits.push({
           id,
@@ -3132,6 +3790,74 @@ class NavalBattleSimulation {
     }
   }
 
+  private pushEcoUndoState(label: string): void {
+    this.ecoUndoStack.push({
+      planJson: JSON.stringify(this.ecoPlan),
+      selectedId: this.ecoSelectedId,
+      label,
+    });
+    if (this.ecoUndoStack.length > 40) {
+      this.ecoUndoStack.shift();
+    }
+  }
+
+  private isEcoWaitingOpponent(): boolean {
+    const isOnlinePVP = this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_player' && !!this.onlineWS;
+    const myOnlinePlayer =
+      this.pvpMyFleet === 'teamA' ? this.onlineRoomState?.teamA : this.onlineRoomState?.teamB;
+    return isOnlinePVP && (!!myOnlinePlayer?.deployReady || this.ecoSubmittedOnline);
+  }
+
+  private undoEconomyAction(): boolean {
+    if (!this.ecoDeployActive || this.isEcoWaitingOpponent()) return false;
+    if (this.ecoUndoStack.length === 0) {
+      this.onlinePanels.showToast('无可撤销的购买记录', true);
+      return false;
+    }
+    const prevSpent = getSidePlanCost(this.ecoPlan);
+    const snap = this.ecoUndoStack.pop()!;
+    this.ecoPlan = JSON.parse(snap.planJson) as SideDeploymentPlan;
+    this.ecoSelectedId = snap.selectedId;
+    this.ecoPendingBuy = null;
+    const nextSpent = getSidePlanCost(this.ecoPlan);
+    const refund = prevSpent - nextSpent;
+    this.rebuildEcoMarkers();
+    this.refreshDeploymentPanel();
+    if (refund > 0) {
+      this.onlinePanels.showToast(`已撤销${snap.label}，退回 $${refund}`);
+    } else if (refund < 0) {
+      this.onlinePanels.showToast(`已撤销${snap.label}，扣除 $${-refund}`);
+    } else {
+      this.onlinePanels.showToast(`已撤销${snap.label}`);
+    }
+    return true;
+  }
+
+  private refundEcoUnitById(id: string): void {
+    if (!this.ecoDeployActive || this.isEcoWaitingOpponent()) return;
+    const targetShip = this.ecoPlan.ships.find((s) => s.id === id);
+    if (targetShip?.isPreset) {
+      this.onlinePanels.showToast('地图预设舰船不可退还', true);
+      return;
+    }
+    const targetLand = this.ecoPlan.landUnits.find((l) => l.id === id);
+    const targetAmphib = (this.ecoPlan.amphibShips ?? []).find((a) => a.id === id);
+    if (!targetShip && !targetLand && !targetAmphib) return;
+    const label =
+      targetLand?.label ??
+      (targetShip ? SHIP_CATALOG.find((m) => m.classId === targetShip.classId)?.nameCn ?? targetShip.classId : '') ??
+      (targetAmphib ? AMPHIBIOUS_SHIP_CATALOG[targetAmphib.classId].nameCn : '单位');
+    this.pushEcoUndoState(`退还 ${label}`);
+    this.ecoPlan.ships = this.ecoPlan.ships.filter((s) => s.id !== id);
+    this.ecoPlan.landUnits = this.ecoPlan.landUnits.filter((l) => l.id !== id);
+    if (this.ecoPlan.amphibShips) {
+      this.ecoPlan.amphibShips = this.ecoPlan.amphibShips.filter((a) => a.id !== id);
+    }
+    if (this.ecoSelectedId === id) this.ecoSelectedId = null;
+    this.rebuildEcoMarkers();
+    this.refreshDeploymentPanel();
+  }
+
   private confirmEconomyDeployment(): void {
     if (!this.ecoConfig) return;
     const isOnlinePVP = this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_player' && !!this.onlineWS;
@@ -3161,8 +3887,12 @@ class NavalBattleSimulation {
       mapCfg,
       this.ecoConfig,
       (x, z) => this.terrain.getTerrainHeight(x, z),
-      this.rts.activeDeployZones[enemyFleet]
+      this.rts.activeDeployZones[enemyFleet],
+      this.pveAIDifficulty,
+      enemyHasCapturePoints(mapCfg, enemyFleet)
     );
+    this.pveAIAmphibAccum = 0;
+    this.pveAIFleetAccum = 0;
     const planA = myFleet === 'teamA' ? this.ecoPlan : aiPlan;
     const planB = myFleet === 'teamB' ? this.ecoPlan : aiPlan;
 
@@ -3177,6 +3907,7 @@ class NavalBattleSimulation {
     this.activeBattlePlans = { teamA: planA, teamB: planB };
 
     this.ecoDeployActive = false;
+    this.deployRangeArc.hide();
     this.rts.exitDeployment();
     this.onlinePanels.hideDeploymentPanel();
     this.inSetupScreen = false;
@@ -3243,6 +3974,7 @@ class NavalBattleSimulation {
             this.onlinePanels.showToast('经费不足', true);
             return;
           }
+          this.pushEcoUndoState(`装载 ${bundle.nameCn}`);
           ship.craftList.push({
             id: `lc-e-${this.ecoNextSeq++}`,
             craftId: bundle.craftId,
@@ -3262,6 +3994,7 @@ class NavalBattleSimulation {
             this.onlinePanels.showToast('经费不足', true);
             return;
           }
+          this.pushEcoUndoState(`购买 ${cs.nameCn.split(' ')[0]}`);
           ship.craftList.push({
             id: `lc-e-${this.ecoNextSeq++}`,
             craftId,
@@ -3301,12 +4034,16 @@ class NavalBattleSimulation {
             this.onlinePanels.showToast('重装备需独占一艘空艇', true);
             return;
           }
+          this.pushEcoUndoState(`装载 ${item.label}`);
           craft.cargo.push({ ...item });
           this.refreshDeploymentPanel();
         },
         onRemoveCraft: (shipId, craftEntryId) => {
           const ship = (this.ecoPlan.amphibShips ?? []).find((a) => a.id === shipId);
           if (!ship) return;
+          const craft = ship.craftList.find((c) => c.id === craftEntryId);
+          if (!craft) return;
+          this.pushEcoUndoState(`移除 ${craft.label}`);
           ship.craftList = ship.craftList.filter((c) => c.id !== craftEntryId);
           this.refreshDeploymentPanel();
         },
@@ -3330,21 +4067,22 @@ class NavalBattleSimulation {
           this.refreshDeploymentPanel();
         },
         onRefundUnit: (id) => {
-          this.ecoPlan.ships = this.ecoPlan.ships.filter((s) => s.id !== id);
-          this.ecoPlan.landUnits = this.ecoPlan.landUnits.filter((l) => l.id !== id);
-          if (this.ecoPlan.amphibShips) {
-            this.ecoPlan.amphibShips = this.ecoPlan.amphibShips.filter((a) => a.id !== id);
-          }
-          if (this.ecoSelectedId === id) this.ecoSelectedId = null;
-          this.rebuildEcoMarkers();
-          this.refreshDeploymentPanel();
+          this.refundEcoUnitById(id);
         },
         onRotate: (delta) => {
-          const sh = this.ecoPlan.ships.find((s) => s.id === this.ecoSelectedId);
-          if (sh) sh.heading += delta;
-          const lu = this.ecoPlan.landUnits.find((l) => l.id === this.ecoSelectedId);
-          if (lu) lu.heading += delta;
-          this.rebuildEcoMarkers();
+          this.rotateSelectedEcoUnit(delta);
+        },
+        selectedHeadingDeg: (() => {
+          const arc = this.getSelectedEcoRangeArc();
+          return arc ? Math.round(((THREE.MathUtils.radToDeg(arc.heading) % 360) + 360) % 360) : null;
+        })(),
+        selectedArcInfo: (() => {
+          const arc = this.getSelectedEcoRangeArc();
+          if (!arc) return null;
+          return arc.yawHalfArcDeg < 180 ? `射程 ${arc.range}m · ±${arc.yawHalfArcDeg}°` : `射程 ${arc.range}m · 360°`;
+        })(),
+        onSetHeadingDeg: (deg) => {
+          this.setSelectedEcoHeadingRad(THREE.MathUtils.degToRad(deg));
         },
         onApplyPackage: (pkgId) => {
           const pkg = AIR_WING_PACKAGES.find((p) => p.id === pkgId);
@@ -3373,6 +4111,7 @@ class NavalBattleSimulation {
             return;
           }
           // Replace entire loadout (refund old loadout cost, apply new package once)
+          this.pushEcoUndoState(`购买套餐 ${pkg.name}`);
           base.aircraftLoadout = pkg.entries.map((e) => ({ ...e }));
           base.activePackageId = pkgId;
           this.ecoSelectedId = base.id;
@@ -3402,6 +4141,9 @@ class NavalBattleSimulation {
             return;
           }
           const exist = base.aircraftLoadout.find((x) => x.modelId === modelId);
+          if (!exist && delta <= 0) return;
+          const acName = getAircraftModel(modelId as any)?.nameCn ?? modelId;
+          this.pushEcoUndoState(delta > 0 ? `购买 ${acName}` : `减少 ${acName}`);
           if (exist) {
             exist.count = Math.max(0, exist.count + delta);
             if (exist.count === 0) {
@@ -3415,21 +4157,27 @@ class NavalBattleSimulation {
           this.refreshDeploymentPanel();
         },
         onAutoDeploy: () => {
+          this.pushEcoUndoState('自动部署');
           const mapCfg = this.currentMapId === 'sandbox' ? this.sandbox.map : getMapConfig(this.currentMapId);
           this.ecoPlan = generateAIDeployment(
             myFleet,
             mapCfg,
             eco,
             (x, z) => this.terrain.getTerrainHeight(x, z),
-            this.rts.activeDeployZones[myFleet]
+            this.rts.activeDeployZones[myFleet],
+            'hard',
+            enemyHasCapturePoints(mapCfg, myFleet)
           );
           this.ecoSelectedId = this.ecoPlan.ships[0]?.id ?? this.ecoPlan.landUnits[0]?.id ?? null;
           this.rebuildEcoMarkers();
           this.refreshDeploymentPanel();
         },
+        canUndo: this.ecoUndoStack.length > 0,
+        onUndo: () => this.undoEconomyAction(),
         onConfirm: () => this.confirmEconomyDeployment(),
         onCancel: () => {
           this.ecoDeployActive = false;
+          this.deployRangeArc.hide();
           this.rts.exitDeployment();
           this.onlinePanels.hideDeploymentPanel();
           if (isOnlinePVP) this.leaveOnlineRoom();
@@ -3649,6 +4397,7 @@ class NavalBattleSimulation {
         }
         this.ecoDeployActive = false;
         this.ecoSubmittedOnline = false;
+        this.deployRangeArc.hide();
         this.rts.exitDeployment();
         this.onlinePanels.hideDeploymentPanel();
         this.onlinePanels.closeModal();
@@ -3757,7 +4506,11 @@ class NavalBattleSimulation {
     };
   }
 
-  private applySavedPayload(payload: SavedConfigPayload, sourceLabel: string): void {
+  private applySavedPayload(
+    payload: SavedConfigPayload,
+    sourceLabel: string,
+    saveSource: SandboxSaveSource | null = null
+  ): void {
     // Dedicated Battle Preset save/export: apply as active preset without abruptly launching a battle!
     if (payload.mode === 'preset') {
       const cfg = extractPresetConfig(payload);
@@ -3815,6 +4568,7 @@ class NavalBattleSimulation {
       this.sandbox.brush.ecoAllowLand = eco.allowLandUnits;
       this.sandbox.brush.ecoAllowAirfields = eco.allowAirfields;
     }
+    this.sandboxSaveSource = saveSource;
     this.inSetupScreen = false;
     this.enterSandboxMode();
     this.onlinePanels.showToast(`已加载「${sourceLabel}」，已进入沙盒模式`);

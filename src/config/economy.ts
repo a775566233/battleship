@@ -26,9 +26,11 @@ import {
   AmphibiousShipClassId,
   LANDING_CRAFT_CATALOG,
   LoadedCraftEntry,
+  PACKED_CRAFT_BUNDLES,
 } from './amphibiousUnits';
 
 export type FactionPool = 'allies' | 'axis' | 'both';
+export type AIDifficulty = 'easy' | 'normal' | 'hard' | 'ace';
 
 export interface BattleEconomyConfig {
   budgetA: number;
@@ -59,6 +61,7 @@ export interface DeployedShipEntry {
   cost: number;
   aircraftLoadout: AircraftLoadoutEntry[];
   activePackageId?: string;
+  isPreset?: boolean;
 }
 
 export type DeployableLandKind =
@@ -550,12 +553,26 @@ export function generateAIDeployment(
   mapCfg: MapConfig,
   eco: BattleEconomyConfig,
   getTerrainHeight: (x: number, z: number) => number,
-  zoneBox: { minX: number; maxX: number; minZ: number; maxZ: number } | null
+  zoneBox: { minX: number; maxX: number; minZ: number; maxZ: number } | null,
+  difficulty: AIDifficulty = 'normal',
+  enemyHasFlags = false
 ): SideDeploymentPlan {
-  let budget = fleet === 'teamA' ? eco.budgetA : eco.budgetB;
+  const rawBudget = fleet === 'teamA' ? eco.budgetA : eco.budgetB;
+  const spendRatio =
+    difficulty === 'easy' ? 0.62 : difficulty === 'normal' ? 0.85 : difficulty === 'hard' ? 0.96 : 1.0;
+  let budget = Math.round(rawBudget * spendRatio);
   const ships: DeployedShipEntry[] = [];
   const landUnits: DeployedLandEntry[] = [];
+  const amphibShips: DeployedAmphibShipEntry[] = [];
   let seq = 1;
+
+  const isSmart = difficulty === 'hard' || difficulty === 'ace';
+  const isAce = difficulty === 'ace';
+  const enemyFleet: FleetSide = fleet === 'teamA' ? 'teamB' : 'teamA';
+  const enemyAnchorX =
+    enemyFleet === 'teamA' ? mapCfg.fleetSpawns?.teamA?.x ?? -1600 : mapCfg.fleetSpawns?.teamB?.x ?? 1600;
+  const enemyAnchorZ =
+    enemyFleet === 'teamA' ? mapCfg.fleetSpawns?.teamA?.z ?? 0 : mapCfg.fleetSpawns?.teamB?.z ?? 0;
 
   const insideZone = (x: number, z: number, margin = 40): boolean => {
     if (!zoneBox) return true;
@@ -567,18 +584,69 @@ export function generateAIDeployment(
     );
   };
 
-  const findSeaSpot = (prefX: number, prefZ: number): { x: number; z: number } => {
+  // Pre-include sandbox preset ships belonging to this side (free, exact positions!)
+  const pool = eco.allowedFactions[fleet];
+  for (const ps of mapCfg.presetShips ?? []) {
+    if (ps.fleet !== fleet) continue;
+    const meta = SHIP_CATALOG.find((s) => s.classId === ps.classId);
+    let pkgEntries: AircraftLoadoutEntry[] = [];
+    if (meta?.category === 'CV' && budget >= 600) {
+      const pkg = AIR_WING_PACKAGES.find(
+        (p) => p.target === 'carrier' && (pool === 'both' || p.faction === pool) && getLoadoutCost(p.entries) <= budget
+      );
+      if (pkg) {
+        pkgEntries = pkg.entries.map((e) => ({ ...e }));
+        budget -= getLoadoutCost(pkg.entries);
+      }
+    }
+    ships.push({
+      id: `ai-preset-${seq++}`,
+      classId: ps.classId,
+      x: ps.x,
+      z: ps.z,
+      heading: ps.heading,
+      cost: 0,
+      aircraftLoadout: pkgEntries,
+      isPreset: true,
+    });
+  }
+
+  // Smart sea placement: rear = deep back for CVs, front = forward battle line for BBs/CAs, flank = amphib staging
+  const findSeaSpot = (
+    prefX: number,
+    prefZ: number,
+    role: 'front' | 'rear' | 'flank' | 'any' = 'any'
+  ): { x: number; z: number } => {
     const cx = zoneBox ? (zoneBox.minX + zoneBox.maxX) * 0.5 : prefX;
     const cz = zoneBox ? (zoneBox.minZ + zoneBox.maxZ) * 0.5 : prefZ;
-    const spanX = zoneBox ? Math.max(200, zoneBox.maxX - zoneBox.minX - 240) : 900;
-    const spanZ = zoneBox ? Math.max(200, zoneBox.maxZ - zoneBox.minZ - 240) : 1400;
-    for (let attempt = 0; attempt < 60; attempt++) {
-      const rx = cx + (Math.random() - 0.5) * spanX;
-      const rz = cz + (Math.random() - 0.5) * spanZ;
+    const w = zoneBox ? Math.max(240, zoneBox.maxX - zoneBox.minX - 240) : 900;
+    const d = zoneBox ? Math.max(240, zoneBox.maxZ - zoneBox.minZ - 240) : 1400;
+    const enemySign = Math.sign(enemyAnchorX - cx) || (fleet === 'teamA' ? 1 : -1);
+
+    let targetX = cx;
+    let spanX = w;
+    if (isSmart && role === 'front') {
+      targetX = cx + enemySign * w * 0.28;
+      spanX = w * 0.35;
+    } else if (isSmart && role === 'rear') {
+      targetX = cx - enemySign * w * 0.32;
+      spanX = w * 0.3;
+    } else if (isSmart && role === 'flank') {
+      targetX = cx + enemySign * w * 0.22;
+      spanX = w * 0.38;
+    }
+
+    const occupied = [
+      ...ships.map((s) => ({ x: s.x, z: s.z })),
+      ...amphibShips.map((a) => ({ x: a.x, z: a.z })),
+    ];
+    for (let attempt = 0; attempt < 70; attempt++) {
+      const rx = targetX + (Math.random() - 0.5) * spanX;
+      const rz = cz + (Math.random() - 0.5) * d * (role === 'flank' ? 0.85 : 0.72);
       const x = zoneBox ? Math.max(zoneBox.minX + 100, Math.min(zoneBox.maxX - 100, rx)) : rx;
       const z = zoneBox ? Math.max(zoneBox.minZ + 100, Math.min(zoneBox.maxZ - 100, rz)) : rz;
-      if (getTerrainHeight(x, z) < 0.2) {
-        const tooClose = ships.some((s) => Math.hypot(s.x - x, s.z - z) < 240);
+      if (getTerrainHeight(x, z) < -0.5) {
+        const tooClose = occupied.some((s) => Math.hypot(s.x - x, s.z - z) < 230);
         if (!tooClose) return { x: Math.round(x), z: Math.round(z) };
       }
     }
@@ -587,26 +655,47 @@ export function generateAIDeployment(
     return { x: Math.round(fx), z: Math.round(fz) };
   };
 
-  const findLandSpot = (island: MapConfig['islands'][number]): { x: number; z: number } | null => {
-    for (let attempt = 0; attempt < 60; attempt++) {
+  // Smart land placement: high ground facing enemy for batteries, near capture points for bunkers/tanks/AA
+  const findLandSpot = (
+    island: MapConfig['islands'][number],
+    prefer: 'high_seaward' | 'near_flag' | 'any' = 'any'
+  ): { x: number; z: number } | null => {
+    let best: { x: number; z: number; score: number } | null = null;
+    const cps = island.capturePoints ?? [];
+    for (let attempt = 0; attempt < 65; attempt++) {
       const a = Math.random() * Math.PI * 2;
-      const r = 40 + Math.random() * Math.min(520, island.avoidRadius * 0.6);
+      const r = 40 + Math.random() * Math.min(580, island.avoidRadius * 0.68);
       const x = island.x + Math.cos(a) * r;
       const z = island.z + Math.sin(a) * r;
       if (!insideZone(x, z, 30)) continue;
-      if (getTerrainHeight(x, z) >= 2.0) {
-        const tooClose = landUnits.some((u) => Math.hypot(u.x - x, u.z - z) < 75);
-        if (!tooClose) return { x: Math.round(x), z: Math.round(z) };
+      const h = getTerrainHeight(x, z);
+      if (h < 2.0) continue;
+      const tooClose = landUnits.some((u) => Math.hypot(u.x - x, u.z - z) < 68);
+      if (tooClose) continue;
+      if (!isSmart || prefer === 'any') return { x: Math.round(x), z: Math.round(z) };
+
+      let score = 0;
+      if (prefer === 'high_seaward') {
+        const distEnemy = Math.hypot(x - enemyAnchorX, z - enemyAnchorZ);
+        score = h * 4 - distEnemy * 0.08;
+      } else if (prefer === 'near_flag' && cps.length > 0) {
+        const minCpDist = Math.min(...cps.map((cp) => Math.hypot(x - cp.x, z - cp.z)));
+        score = -minCpDist;
       }
+      if (!best || score > best.score) best = { x: Math.round(x), z: Math.round(z), score };
     }
-    return null;
+    return best ? { x: best.x, z: best.z } : null;
   };
 
   const allowedShips = getAllowedShipsForSide(eco, fleet);
   const shipMeta = (id: ShipClassId) => SHIP_CATALOG.find((s) => s.classId === id)!;
-  const pickShip = (cats: ShipCategory[]): ShipClassId | null => {
+  const pickShip = (cats: ShipCategory[], preferExpensive = false): ShipClassId | null => {
     const cands = allowedShips.filter((id) => cats.includes(shipMeta(id)?.category) && getShipCost(id) <= budget);
     if (cands.length === 0) return null;
+    if (preferExpensive) {
+      cands.sort((a, b) => getShipCost(b) - getShipCost(a));
+      return cands[Math.floor(Math.random() * Math.min(2, cands.length))];
+    }
     return cands[Math.floor(Math.random() * cands.length)];
   };
 
@@ -614,49 +703,107 @@ export function generateAIDeployment(
   const baseAnchorZ = fleet === 'teamA' ? mapCfg.fleetSpawns?.teamA?.z ?? 0 : mapCfg.fleetSpawns?.teamB?.z ?? 0;
   const defaultHeading = fleet === 'teamA' ? Math.PI * 0.5 : -Math.PI * 0.5;
 
-  // 1. Deploy land defenses if map supports land units & side owns an island
-  const ownIslands = mapCfg.islands.filter((isl) => isl.owner === fleet);
-  if (eco.allowLandUnits && ownIslands.length > 0) {
-    const isl = ownIslands[0];
-    const landBudgetCap = budget * 0.42;
-    let spentLand = 0;
+  // 1. Deploy amphibious assault force when enemy owns islands / capture points!
+  if (enemyHasFlags && budget >= 900) {
+    const amphibBudgetCap = budget * (difficulty === 'easy' ? 0.16 : difficulty === 'normal' ? 0.24 : difficulty === 'hard' ? 0.29 : 0.32);
+    let spentAmphib = 0;
+    const maxAmphibShips = difficulty === 'easy' ? 1 : difficulty === 'normal' ? 2 : difficulty === 'hard' ? 2 : 3;
+    const shipOrder: AmphibiousShipClassId[] = isSmart
+      ? ['lsd_dock', 'lst_tank', 'apa_transport']
+      : ['apa_transport', 'lst_tank'];
 
-    // Optional airfield + package
-    if (eco.allowAirfields && spentLand + AIRFIELD_BASE_COST + 480 <= landBudgetCap) {
-      const pt = findLandSpot(isl);
-      if (pt) {
-        const pkg = AIR_WING_PACKAGES.find(
-          (p) => p.target === 'airfield' && isNationAllowed(p.faction === 'axis' ? '日本' : '美国', eco.allowedFactions[fleet])
-        );
-        const cappedEntries = pkg ? clampLoadoutToCapacity(pkg.entries, DEFAULT_AIRFIELD_CAPACITY) : [];
-        const airCost = getLoadoutCost(cappedEntries);
-        landUnits.push({
-          id: `ai-l-${seq++}`,
-          kind: 'airfield',
-          label: '野战机场',
+    for (let k = 0; k < maxAmphibShips; k++) {
+      const cid = shipOrder[k % shipOrder.length];
+      const sp = AMPHIBIOUS_SHIP_CATALOG[cid];
+      if (spentAmphib + sp.cost + 260 > amphibBudgetCap || sp.cost + 260 > budget) break;
+      const pt = findSeaSpot(baseAnchorX, baseAnchorZ, 'flank');
+      const craftList: LoadedCraftEntry[] = [];
+      budget -= sp.cost;
+      spentAmphib += sp.cost;
+
+      // Pack landing craft (mix of heavy tank craft on LSD/LST + infantry assault craft)
+      const tankBundles = PACKED_CRAFT_BUNDLES.filter((b) => b.requiresTankCarrier && sp.canCarryTanks);
+      const infBundles = PACKED_CRAFT_BUNDLES.filter((b) => !b.requiresTankCarrier);
+      const targetCraft = Math.min(sp.maxCraftSlots, difficulty === 'easy' ? 2 : difficulty === 'normal' ? 3 : isAce ? 5 : 4);
+      for (let c = 0; c < targetCraft; c++) {
+        const useTank = sp.canCarryTanks && tankBundles.length > 0 && (c % 2 === 0);
+        const poolB = useTank ? tankBundles : infBundles;
+        const b = poolB[c % poolB.length];
+        if (!b || spentAmphib + b.cost > amphibBudgetCap || b.cost > budget) break;
+        craftList.push({
+          id: `ai-lc-${seq++}`,
+          craftId: b.craftId,
+          label: b.nameCn,
+          cargo: b.cargo.map((x) => ({ ...x })),
+        });
+        budget -= b.cost;
+        spentAmphib += b.cost;
+      }
+
+      if (craftList.length > 0) {
+        amphibShips.push({
+          id: `ai-as-${seq++}`,
+          classId: cid,
           x: pt.x,
           z: pt.z,
-          heading: 0,
-          cost: AIRFIELD_BASE_COST,
-          hangarCapacity: DEFAULT_AIRFIELD_CAPACITY,
-          aircraftLoadout: cappedEntries,
+          heading: Math.atan2(enemyAnchorX - pt.x, enemyAnchorZ - pt.z),
+          cost: sp.cost,
+          craftList,
         });
-        budget -= AIRFIELD_BASE_COST + airCost;
-        spentLand += AIRFIELD_BASE_COST + airCost;
       }
     }
+  }
 
-    // Coastal battery (faction-authentic historical model)
-    const allowedCBs = getAllowedCoastalBatteriesForSide(eco, fleet);
-    const chosenCbId: CoastalBatteryModelId =
-      allowedCBs.find((id) => COASTAL_BATTERY_CATALOG[id].cost <= Math.min(620, landBudgetCap - spentLand)) ??
-      allowedCBs[0] ??
-      'jp_type3_140';
-    const cbSpec = COASTAL_BATTERY_CATALOG[chosenCbId];
-    const batCost = cbSpec.cost;
-    if (spentLand + batCost <= landBudgetCap) {
-      const pt = findLandSpot(isl);
-      if (pt) {
+  // 2. Deploy land defenses if map supports land units & side owns an island inside deploy zone
+  const ownIslands = mapCfg.islands.filter((isl) => isl.owner === fleet || (isl.capturePoints ?? []).some((cp) => cp.initialOwner === fleet));
+  if (eco.allowLandUnits && ownIslands.length > 0) {
+    const landBudgetCap = budget * (isAce ? 0.44 : isSmart ? 0.40 : 0.36);
+    let spentLand = 0;
+
+    for (const isl of ownIslands.slice(0, isSmart ? 2 : 1)) {
+      if (spentLand >= landBudgetCap) break;
+
+      // Airfield + aircraft package
+      if (eco.allowAirfields && spentLand + AIRFIELD_BASE_COST + 480 <= landBudgetCap) {
+        const pt = findLandSpot(isl, 'near_flag');
+        if (pt) {
+          const pkgs = AIR_WING_PACKAGES.filter(
+            (p) => (p.target === 'airfield' || p.target === 'both') && isNationAllowed(p.faction === 'axis' ? '日本' : '美国', pool)
+          );
+          const pkg = isSmart ? pkgs[0] : pkgs[pkgs.length - 1];
+          const cappedEntries = pkg ? clampLoadoutToCapacity(pkg.entries, DEFAULT_AIRFIELD_CAPACITY) : [];
+          const airCost = getLoadoutCost(cappedEntries);
+          if (spentLand + AIRFIELD_BASE_COST + airCost <= landBudgetCap && AIRFIELD_BASE_COST + airCost <= budget) {
+            landUnits.push({
+              id: `ai-l-${seq++}`,
+              kind: 'airfield',
+              label: '野战机场',
+              x: pt.x,
+              z: pt.z,
+              heading: 0,
+              cost: AIRFIELD_BASE_COST,
+              hangarCapacity: DEFAULT_AIRFIELD_CAPACITY,
+              aircraftLoadout: cappedEntries,
+            });
+            budget -= AIRFIELD_BASE_COST + airCost;
+            spentLand += AIRFIELD_BASE_COST + airCost;
+          }
+        }
+      }
+
+      // Coastal batteries (oriented directly toward enemy approach!)
+      const allowedCBs = getAllowedCoastalBatteriesForSide(eco, fleet);
+      const cbCount = difficulty === 'easy' ? 1 : difficulty === 'normal' ? 1 : difficulty === 'hard' ? 2 : 3;
+      const sortedCBs = [...allowedCBs].sort((a, b) =>
+        isSmart ? COASTAL_BATTERY_CATALOG[b].cost - COASTAL_BATTERY_CATALOG[a].cost : COASTAL_BATTERY_CATALOG[a].cost - COASTAL_BATTERY_CATALOG[b].cost
+      );
+      for (let i = 0; i < cbCount && sortedCBs.length > 0; i++) {
+        const chosenCbId =
+          sortedCBs.find((id) => COASTAL_BATTERY_CATALOG[id].cost <= Math.min(landBudgetCap - spentLand, budget)) ?? null;
+        if (!chosenCbId) break;
+        const cbSpec = COASTAL_BATTERY_CATALOG[chosenCbId];
+        const pt = findLandSpot(isl, 'high_seaward');
+        if (!pt) break;
         landUnits.push({
           id: `ai-l-${seq++}`,
           kind: 'coastal_battery',
@@ -665,108 +812,131 @@ export function generateAIDeployment(
           label: cbSpec.nameCn,
           x: pt.x,
           z: pt.z,
-          heading: defaultHeading,
-          cost: batCost,
+          heading: Math.atan2(enemyAnchorX - pt.x, enemyAnchorZ - pt.z),
+          cost: cbSpec.cost,
         });
-        budget -= batCost;
-        spentLand += batCost;
+        budget -= cbSpec.cost;
+        spentLand += cbSpec.cost;
       }
-    }
 
-    // AA guns (up to 2)
-    const allowedAA = getAllowedAAGunsForSide(eco, fleet);
-    for (let i = 0; i < 2 && allowedAA.length > 0; i++) {
-      const aaId = allowedAA[i % allowedAA.length];
-      const cost = getAAGunCost(aaId);
-      if (spentLand + cost > landBudgetCap) break;
-      const pt = findLandSpot(isl);
-      if (!pt) break;
-      landUnits.push({
-        id: `ai-l-${seq++}`,
-        kind: 'aa_fort',
-        modelId: aaId,
-        label: AA_GUN_CATALOG[aaId].nameCn,
-        x: pt.x,
-        z: pt.z,
-        heading: 0,
-        cost,
-      });
-      budget -= cost;
-      spentLand += cost;
-    }
+      // AA guns
+      const allowedAA = getAllowedAAGunsForSide(eco, fleet);
+      const aaCount = isAce ? 3 : isSmart ? 2 : 1;
+      for (let i = 0; i < aaCount && allowedAA.length > 0; i++) {
+        const aaId = allowedAA[i % allowedAA.length];
+        const cost = getAAGunCost(aaId);
+        if (spentLand + cost > landBudgetCap || cost > budget) break;
+        const pt = findLandSpot(isl, 'near_flag');
+        if (!pt) break;
+        landUnits.push({
+          id: `ai-l-${seq++}`,
+          kind: 'aa_fort',
+          modelId: aaId,
+          label: AA_GUN_CATALOG[aaId].nameCn,
+          x: pt.x,
+          z: pt.z,
+          heading: 0,
+          cost,
+        });
+        budget -= cost;
+        spentLand += cost;
+      }
 
-    // Tanks & Artillery
-    const allowedTanks = getAllowedTanksForSide(eco, fleet);
-    for (let i = 0; i < 2 && allowedTanks.length > 0; i++) {
-      const tId = allowedTanks[i % allowedTanks.length];
-      const cost = getTankCost(tId);
-      if (spentLand + cost > landBudgetCap) break;
-      const pt = findLandSpot(isl);
-      if (!pt) break;
-      landUnits.push({
-        id: `ai-l-${seq++}`,
-        kind: 'tank',
-        modelId: tId,
-        label: TANK_CATALOG[tId].nameCn,
-        x: pt.x,
-        z: pt.z,
-        heading: defaultHeading,
-        cost,
-      });
-      budget -= cost;
-      spentLand += cost;
-    }
-
-    const allowedArt = getAllowedArtilleryForSide(eco, fleet);
-    if (allowedArt.length > 0) {
-      const aId = allowedArt[0];
-      const cost = getArtilleryCost(aId);
-      if (spentLand + cost <= landBudgetCap) {
-        const pt = findLandSpot(isl);
-        if (pt) {
+      // Fortifications (pillbox / AT bunker facing enemy) on Hard & Ace
+      if (isSmart) {
+        const fortKinds: Array<'at_bunker' | 'pillbox'> = isAce ? ['at_bunker', 'pillbox', 'pillbox'] : ['at_bunker', 'pillbox'];
+        for (const fk of fortKinds) {
+          const cost = getFortCost(fk);
+          if (spentLand + cost > landBudgetCap || cost > budget) break;
+          const pt = findLandSpot(isl, 'near_flag');
+          if (!pt) break;
           landUnits.push({
             id: `ai-l-${seq++}`,
-            kind: 'artillery',
-            modelId: aId,
-            label: ARTILLERY_CATALOG[aId].nameCn,
+            kind: fk,
+            label: fk === 'at_bunker' ? '反坦克碉堡' : '机枪碉堡',
             x: pt.x,
             z: pt.z,
-            heading: defaultHeading,
+            heading: Math.atan2(enemyAnchorX - pt.x, enemyAnchorZ - pt.z),
             cost,
           });
           budget -= cost;
           spentLand += cost;
         }
       }
+
+      // Tanks & Artillery
+      const allowedTanks = getAllowedTanksForSide(eco, fleet);
+      const tankCount = isAce ? 4 : isSmart ? 3 : 2;
+      for (let i = 0; i < tankCount && allowedTanks.length > 0; i++) {
+        const tId = allowedTanks[i % allowedTanks.length];
+        const cost = getTankCost(tId);
+        if (spentLand + cost > landBudgetCap || cost > budget) break;
+        const pt = findLandSpot(isl, 'near_flag');
+        if (!pt) break;
+        landUnits.push({
+          id: `ai-l-${seq++}`,
+          kind: 'tank',
+          modelId: tId,
+          label: TANK_CATALOG[tId].nameCn,
+          x: pt.x,
+          z: pt.z,
+          heading: defaultHeading,
+          cost,
+        });
+        budget -= cost;
+        spentLand += cost;
+      }
+
+      const allowedArt = getAllowedArtilleryForSide(eco, fleet);
+      const artCount = isAce ? 2 : 1;
+      for (let i = 0; i < artCount && allowedArt.length > 0; i++) {
+        const aId = allowedArt[i % allowedArt.length];
+        const cost = getArtilleryCost(aId);
+        if (spentLand + cost > landBudgetCap || cost > budget) break;
+        const pt = findLandSpot(isl, 'high_seaward');
+        if (!pt) break;
+        landUnits.push({
+          id: `ai-l-${seq++}`,
+          kind: 'artillery',
+          modelId: aId,
+          label: ARTILLERY_CATALOG[aId].nameCn,
+          x: pt.x,
+          z: pt.z,
+          heading: defaultHeading,
+          cost,
+        });
+        budget -= cost;
+        spentLand += cost;
+      }
     }
   }
 
-  // 2. Spend remaining budget on Naval Fleet (1 CV w/ package if affordable + BB/BC + CA/CL + DD)
+  // 3. Spend remaining budget on Naval Fleet (scaled by difficulty so Hard/Ace spend nearly 100%!)
+  const maxTotalShips = difficulty === 'easy' ? 4 : difficulty === 'normal' ? 6 : difficulty === 'hard' ? 8 : 10;
   const addShip = (id: ShipClassId, withPkg = false): boolean => {
+    const meta = shipMeta(id);
     const hullCost = getShipCost(id);
     let pkgEntries: AircraftLoadoutEntry[] = [];
     let airCost = 0;
     if (withPkg) {
-      const pool = eco.allowedFactions[fleet];
-      const pkg = AIR_WING_PACKAGES.find(
+      const pkgs = AIR_WING_PACKAGES.filter(
         (p) => p.target === 'carrier' && (pool === 'both' || p.faction === pool)
-      );
+      ).sort((a, b) => (isSmart ? getLoadoutCost(b.entries) - getLoadoutCost(a.entries) : getLoadoutCost(a.entries) - getLoadoutCost(b.entries)));
+      const pkg = pkgs.find((p) => hullCost + getLoadoutCost(p.entries) <= budget);
       if (pkg) {
-        const c = getLoadoutCost(pkg.entries);
-        if (hullCost + c <= budget) {
-          pkgEntries = pkg.entries.map((e) => ({ ...e }));
-          airCost = c;
-        }
+        pkgEntries = pkg.entries.map((e) => ({ ...e }));
+        airCost = getLoadoutCost(pkg.entries);
       }
     }
     if (hullCost + airCost > budget) return false;
-    const pt = findSeaSpot(baseAnchorX, baseAnchorZ);
+    const role = meta?.category === 'CV' ? 'rear' : meta?.category === 'BB' || meta?.category === 'BC' ? 'front' : 'any';
+    const pt = findSeaSpot(baseAnchorX, baseAnchorZ, role);
     ships.push({
       id: `ai-s-${seq++}`,
       classId: id,
       x: pt.x,
       z: pt.z,
-      heading: defaultHeading,
+      heading: Math.atan2(enemyAnchorX - pt.x, enemyAnchorZ - pt.z),
       cost: hullCost,
       aircraftLoadout: pkgEntries,
     });
@@ -774,23 +944,49 @@ export function generateAIDeployment(
     return true;
   };
 
-  if (budget >= 1800) {
-    const cv = pickShip(['CV']);
+  if (budget >= 1800 && ships.length < maxTotalShips) {
+    const cv = pickShip(['CV'], isSmart);
     if (cv) addShip(cv, true);
   }
-  const bb = pickShip(['BB', 'BC']);
-  if (bb) addShip(bb);
-  for (let k = 0; k < 4 && ships.length < 7; k++) {
-    const next = pickShip(k < 2 ? ['CA', 'CL'] : ['DD', 'TB']);
-    if (!next) break;
-    if (!addShip(next)) break;
+  if (isAce && budget >= 3600 && ships.length < maxTotalShips) {
+    const cv2 = pickShip(['CV'], true);
+    if (cv2) addShip(cv2, true);
   }
-  // Fill remaining budget with any affordable ship
-  for (let k = 0; k < 4 && ships.length < 8; k++) {
-    const filler = pickShip(['DD', 'TB', 'CL', 'CA', 'BB']);
-    if (!filler) break;
-    if (!addShip(filler)) break;
+  const bbCount = isAce ? 3 : isSmart ? 2 : 1;
+  for (let i = 0; i < bbCount && ships.length < maxTotalShips; i++) {
+    const bb = pickShip(['BB', 'BC'], isSmart);
+    if (!bb || !addShip(bb)) break;
+  }
+  for (let k = 0; k < 5 && ships.length < maxTotalShips; k++) {
+    const next = pickShip(k < 2 ? ['CA', 'CL'] : ['DD', 'TB'], isSmart);
+    if (!next || !addShip(next)) break;
+  }
+  // Exhaust remaining budget on Hard/Ace with ships or defending infantry
+  while (ships.length < maxTotalShips && budget >= 130) {
+    const filler = pickShip(['BB', 'BC', 'CA', 'CL', 'DD', 'TB'], isSmart);
+    if (!filler || !addShip(filler)) break;
+  }
+  if (isSmart && eco.allowLandUnits && ownIslands.length > 0) {
+    const isl0 = ownIslands[0];
+    while (budget >= getInfantryCost('mg') && landUnits.length < 28) {
+      const pt = findLandSpot(isl0, 'near_flag');
+      if (!pt) break;
+      const w: InfantryWeaponType = landUnits.length % 3 === 0 ? 'mortar' : landUnits.length % 2 === 0 ? 'flamethrower' : 'mg';
+      const c = getInfantryCost(w);
+      if (c > budget) break;
+      landUnits.push({
+        id: `ai-l-${seq++}`,
+        kind: 'infantry',
+        weapon: w,
+        label: w === 'mortar' ? '迫击炮班' : w === 'flamethrower' ? '喷火工兵班' : '重机枪班',
+        x: pt.x,
+        z: pt.z,
+        heading: defaultHeading,
+        cost: c,
+      });
+      budget -= c;
+    }
   }
 
-  return { ships, landUnits };
+  return { ships, landUnits, amphibShips };
 }

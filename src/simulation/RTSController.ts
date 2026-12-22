@@ -11,6 +11,14 @@ import { SHIP_CATALOG } from '../config/ships';
  * - In Deployment phase (PVP & Sandbox unit placement): renders strict Red/Blue faction deployment zones,
  *   movable 3D ship ghosts with heading arrows, and rejects out-of-zone deployment attempts!
  */
+export interface TacticalOrderLine {
+  id: string;
+  fleet: FleetSide;
+  kind: 'move' | 'attack' | 'assault';
+  from: THREE.Vector3;
+  to: THREE.Vector3;
+}
+
 export class RTSController {
   private scene: THREE.Scene;
   private rtsRoot = new THREE.Group();
@@ -22,6 +30,8 @@ export class RTSController {
   private selectionRings = new Map<string, THREE.Mesh>();
   private unitSelectionRings = new Map<string, THREE.Mesh>();
   private waypointMarkers = new Map<string, { ring: THREE.Mesh; line: THREE.Line }>();
+  private attackLines = new Map<string, THREE.Line>();
+  private extraOrderMarkers = new Map<string, { ring: THREE.Mesh; line: THREE.Line; kind: string }>();
   private targetReticles = new Map<string, THREE.Mesh>();
 
   // Deployment Editor state
@@ -166,7 +176,8 @@ export class RTSController {
     allShips: Battleship[],
     battleTime: number,
     enabled: boolean,
-    allUnits: SelectableUnitInfo[] = []
+    allUnits: SelectableUnitInfo[] = [],
+    extraOrderLines: TacticalOrderLine[] = []
   ): void {
     this.rtsRoot.visible = enabled && !this.deploymentActive;
     if (!this.rtsRoot.visible) return;
@@ -316,7 +327,87 @@ export class RTSController {
       posAttr.needsUpdate = true;
     }
 
-    // 3. Focus-fire target reticles around manually targeted enemy ships
+    // 3. Focus-fire target reticles AND crimson attack lines (Rusted Warfare style)
+    const activeAttackLineIds = new Set<string>();
+    for (const s of allShips) {
+      if (s.isSinking() || !s.rtsAttackTargetId || !aliveIds.has(s.rtsAttackTargetId)) continue;
+      const target = shipMap.get(s.rtsAttackTargetId);
+      if (!target) continue;
+      const key = s.config.id;
+      activeAttackLineIds.add(key);
+      let line = this.attackLines.get(key);
+      if (!line) {
+        const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+        line = new THREE.Line(
+          lineGeo,
+          new THREE.LineBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.78 })
+        );
+        this.rtsRoot.add(line);
+        this.attackLines.set(key, line);
+      }
+      const posAttr = line.geometry.getAttribute('position') as THREE.BufferAttribute;
+      posAttr.setXYZ(0, s.position.x, 4.5, s.position.z);
+      posAttr.setXYZ(1, target.position.x, 4.5, target.position.z);
+      posAttr.needsUpdate = true;
+    }
+    for (const [id, line] of this.attackLines.entries()) {
+      if (!activeAttackLineIds.has(id)) {
+        this.rtsRoot.remove(line);
+        line.geometry.dispose();
+        this.attackLines.delete(id);
+      }
+    }
+
+    // 4. Extra tactical order lines (ground units, landing craft, amphibious ships, aircraft)
+    const activeExtraIds = new Set<string>();
+    for (const ol of extraOrderLines) {
+      // Show for selected units or amphibious assault lines so landing routes stay crystal clear
+      if (!this.selectedUnitIds.has(ol.id) && ol.kind !== 'assault') continue;
+      activeExtraIds.add(ol.id);
+      const col = ol.kind === 'attack' ? 0xef4444 : ol.kind === 'assault' ? 0x22d3ee : 0x34d399;
+      let m = this.extraOrderMarkers.get(ol.id);
+      if (m && m.kind !== ol.kind) {
+        this.rtsRoot.remove(m.ring);
+        this.rtsRoot.remove(m.line);
+        m.ring.geometry.dispose();
+        m.line.geometry.dispose();
+        this.extraOrderMarkers.delete(ol.id);
+        m = undefined;
+      }
+      if (!m) {
+        const rGeo = new THREE.RingGeometry(14, 24, 20);
+        rGeo.rotateX(-Math.PI / 2);
+        const ring = new THREE.Mesh(
+          rGeo,
+          new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false })
+        );
+        const lGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+        const line = new THREE.Line(
+          lGeo,
+          new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.72 })
+        );
+        this.rtsRoot.add(ring, line);
+        m = { ring, line, kind: ol.kind };
+        this.extraOrderMarkers.set(ol.id, m);
+      }
+      m.ring.position.set(ol.to.x, Math.max(2.0, ol.to.y + 1.5), ol.to.z);
+      const pulse = 1 + Math.sin(battleTime * 5.5) * 0.1;
+      m.ring.scale.set(pulse, 1, pulse);
+      const posAttr = m.line.geometry.getAttribute('position') as THREE.BufferAttribute;
+      posAttr.setXYZ(0, ol.from.x, Math.max(3.0, ol.from.y + 2.0), ol.from.z);
+      posAttr.setXYZ(1, ol.to.x, Math.max(3.0, ol.to.y + 2.0), ol.to.z);
+      posAttr.needsUpdate = true;
+    }
+    for (const [id, m] of this.extraOrderMarkers.entries()) {
+      if (!activeExtraIds.has(id)) {
+        this.rtsRoot.remove(m.ring);
+        this.rtsRoot.remove(m.line);
+        m.ring.geometry.dispose();
+        m.line.geometry.dispose();
+        this.extraOrderMarkers.delete(id);
+      }
+    }
+
     for (const [id, mesh] of this.targetReticles.entries()) {
       if (!focusedTargets.has(id)) {
         this.rtsRoot.remove(mesh);

@@ -39,6 +39,7 @@ import { AmphibiousShipHudInfo, AmphibiousSummary } from '../simulation/Amphibio
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import {
   SandboxBrushOptions,
+  SandboxEditState,
   SandboxEraseTarget,
   SandboxTool,
   SandboxTrenchEraseMode,
@@ -77,6 +78,12 @@ export interface HUDCallbacks {
   onOpenSavesModal: () => void;
   onReturnToMainMenu: () => void;
   onSandboxBrushChanged: () => void;
+  onSandboxUnitRotate?: (deg: number, commit: boolean) => void;
+  onSandboxUndo?: () => void;
+  onSandboxRedo?: () => void;
+  onSandboxCopy?: () => void;
+  onSandboxPaste?: () => void;
+  onSandboxDeleteSelected?: () => void;
   onSandboxSpawnZoneResize: (fleet: FleetSide, width: number, depth: number) => void;
   onSandboxTemplate: (tpl: 'blank' | 'default' | 'iwo_jima') => void;
   onSandboxPlay: (openFleetSetup: boolean) => void;
@@ -628,12 +635,29 @@ export class BattleHUD {
     }
   }
 
+  private lastSandboxEditState: SandboxEditState = {
+    canUndo: false,
+    canRedo: false,
+    canCopy: false,
+    canPaste: false,
+    hasSelection: false,
+    clipboardLabel: null,
+    selectedLabel: null,
+    selectedDetail: null,
+    selectedCanRotate: false,
+  };
+
   public showSandboxPanel(
     brush: SandboxBrushOptions,
     statsSummary: string,
     statusMsg?: string,
-    mapPresetName?: string
+    mapPresetName?: string,
+    editState?: SandboxEditState
   ): void {
+    if (editState) {
+      this.lastSandboxEditState = editState;
+    }
+    const es = this.lastSandboxEditState;
     this.hudChromeEl.classList.add('hud-hidden');
     this.sandboxPanelEl.style.display = 'block';
 
@@ -675,7 +699,7 @@ export class BattleHUD {
           </div>
         </div>
         <div class="sb-field"><span>岛屿半径 (m)</span><input type="number" id="sb-isl-r" min="300" max="1500" step="50" value="${brush.islandRadius}" style="width:68px" /></div>
-        <div class="sb-field"><span>山峰高度 (m)</span><input type="number" id="sb-isl-h" min="30" max="260" step="10" value="${brush.islandHeight}" style="width:68px" /></div>
+        <div class="sb-field"><span>山峰高度 (m)</span><input type="number" id="sb-isl-h" min="15" max="260" step="5" value="${brush.islandHeight}" style="width:68px" /></div>
         <div class="sb-field"><span>滩头朝向 (${brush.islandBeachHeadingDeg}°)</span><input type="range" id="sb-isl-bh" min="-180" max="180" step="15" value="${brush.islandBeachHeadingDeg}" style="width:92px" /></div>
         <div class="sb-field"><span>滩头数量</span>
           <select id="sb-isl-bc">
@@ -684,7 +708,7 @@ export class BattleHUD {
             <option value="3" ${brush.islandBeachCount === 3 ? 'selected' : ''}>3 处</option>
           </select>
         </div>
-        <div class="sb-field"><span>滩头宽度 (°)</span><input type="number" id="sb-isl-bw" min="18" max="48" step="3" value="${brush.islandBeachWidthDeg}" style="width:68px" /></div>
+        <div class="sb-field"><span>滩头宽度 (°)</span><input type="number" id="sb-isl-bw" min="15" max="60" step="3" value="${brush.islandBeachWidthDeg}" style="width:68px" /></div>
         <div class="sb-field"><span>悬崖比例 (%)</span><input type="number" id="sb-isl-cl" min="0" max="100" step="10" value="${brush.islandCliffRatio}" style="width:68px" /></div>
         <div class="sb-field"><span>暗礁覆盖 (%)</span><input type="number" id="sb-isl-rf" min="0" max="100" step="10" value="${brush.islandReefCoverage}" style="width:68px" /></div>
         <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.9">
@@ -943,7 +967,13 @@ export class BattleHUD {
       <div class="sb-title">🛠 沙盒地图编辑器</div>
       <div class="sb-stats">${statsSummary}</div>
       ${statusMsg ? `<div class="sb-toast">${statusMsg}</div>` : ''}
-      <div class="sb-tip">左键点击海面/岛屿放置 · 拖拽旋转/滚轮缩放视角</div>
+      <div style="display:flex;gap:4px;margin:4px 0 6px;flex-wrap:wrap">
+        <button class="ctrl-btn" id="sb-undo-btn" title="撤销 (Ctrl+Z)" ${es.canUndo ? '' : 'disabled'} style="flex:1;padding:4px 6px;font-size:11.5px;opacity:${es.canUndo ? 1 : 0.42}">↩ 撤销</button>
+        <button class="ctrl-btn" id="sb-redo-btn" title="重做 (Ctrl+Y)" ${es.canRedo ? '' : 'disabled'} style="flex:1;padding:4px 6px;font-size:11.5px;opacity:${es.canRedo ? 1 : 0.42}">↪ 重做</button>
+        <button class="ctrl-btn" id="sb-copy-btn" title="复制 (Ctrl+C)" ${es.canCopy ? '' : 'disabled'} style="flex:1;padding:4px 6px;font-size:11.5px;opacity:${es.canCopy ? 1 : 0.42}">复制</button>
+        <button class="ctrl-btn" id="sb-paste-btn" title="粘贴 (Ctrl+V)${es.clipboardLabel ? ` · ${es.clipboardLabel}` : ''}" ${es.canPaste ? '' : 'disabled'} style="flex:1;padding:4px 6px;font-size:11.5px;opacity:${es.canPaste ? 1 : 0.42}">粘贴</button>
+        <button class="ctrl-btn" id="sb-del-sel-btn" title="删除选中 (Delete)" ${es.hasSelection ? '' : 'disabled'} style="padding:4px 7px;font-size:11.5px;opacity:${es.hasSelection ? 1 : 0.42}">删除</button>
+      </div>
 
       <div class="sb-tools-grid">
         ${tools
@@ -966,6 +996,26 @@ export class BattleHUD {
             : ''
         }
         ${detailHtml}
+        ${
+          es.selectedLabel
+            ? `<div style="margin-top:6px;padding:6px 8px;background:rgba(15,23,42,0.58);border:1px solid rgba(56,189,248,0.28);border-radius:6px">
+                <div style="font-size:12px;font-weight:700;color:#fde68a">${es.selectedLabel}</div>
+                ${es.selectedDetail ? `<div style="font-size:11px;color:#93c5fd;margin-top:2px">${es.selectedDetail}</div>` : ''}
+              </div>`
+            : ''
+        }
+        ${
+          brush.tool === 'battery' ||
+          (brush.tool === 'fortification' && brush.fortType !== 'trench') ||
+          brush.tool === 'garrison' ||
+          brush.tool === 'preset_ship' ||
+          (brush.tool === 'airfield' && es.selectedCanRotate)
+            ? `<div class="sb-field" style="margin-top:4px">
+                <span>朝向 (<span id="sb-hdg-val">${Math.round(brush.placementHeadingDeg)}</span>°)</span>
+                <input id="sb-hdg-slider" type="range" min="0" max="360" step="1" value="${Math.round(brush.placementHeadingDeg)}" style="width:118px" />
+              </div>`
+            : ''
+        }
       </div>
 
       <div class="sb-inspector" style="margin-top:6px">
@@ -1041,27 +1091,38 @@ export class BattleHUD {
         brush.biome = biome;
         if (biome === 'volcanic_black') {
           brush.islandShape = 'porkchop';
-          brush.islandHeight = 125;
-          brush.islandCliffRatio = 76;
-          brush.islandReefCoverage = 16;
+          brush.islandHeight = 120;
+          brush.islandCliffRatio = 74;
+          brush.islandReefCoverage = 18;
           brush.islandBeachCount = 2;
+          brush.islandBeachWidthDeg = 32;
         } else if (biome === 'tropical') {
           brush.islandShape = 'crescent_atoll';
-          brush.islandHeight = 58;
-          brush.islandCliffRatio = 32;
-          brush.islandReefCoverage = 72;
+          brush.islandHeight = 36;
+          brush.islandCliffRatio = 35;
+          brush.islandReefCoverage = 68;
           brush.islandBeachCount = 2;
+          brush.islandBeachWidthDeg = 36;
         } else {
           brush.islandShape = 'bay_peninsula';
-          brush.islandHeight = 135;
-          brush.islandCliffRatio = 86;
-          brush.islandReefCoverage = 24;
+          brush.islandHeight = 125;
+          brush.islandCliffRatio = 84;
+          brush.islandReefCoverage = 28;
           brush.islandBeachCount = 1;
+          brush.islandBeachWidthDeg = 28;
         }
       },
       true
     );
-    bind('sb-isl-shape', (v) => (brush.islandShape = v as IslandShapePreset));
+    bind(
+      'sb-isl-shape',
+      (v) => {
+        const sh = v as IslandShapePreset;
+        brush.islandShape = sh;
+        brush.islandHeight = sh === 'crescent_atoll' ? 36 : sh === 'porkchop' ? 120 : sh === 'elongated_ridge' ? 110 : 125;
+      },
+      true
+    );
     bind('sb-isl-seed', (v) => (brush.islandSeed = Math.round(Number(v) || 1945)));
     const randBtn = this.sandboxPanelEl.querySelector('#sb-isl-rand');
     if (randBtn) {
@@ -1072,10 +1133,10 @@ export class BattleHUD {
       });
     }
     bind('sb-isl-r', (v) => (brush.islandRadius = Math.max(300, Math.min(1500, Number(v) || 640))));
-    bind('sb-isl-h', (v) => (brush.islandHeight = Math.max(30, Math.min(260, Number(v) || 115))));
+    bind('sb-isl-h', (v) => (brush.islandHeight = Math.max(15, Math.min(260, Number(v) || 36))));
     bind('sb-isl-bh', (v) => (brush.islandBeachHeadingDeg = Math.max(-180, Math.min(180, Math.round(Number(v) || 0)))), true);
     bind('sb-isl-bc', (v) => (brush.islandBeachCount = (Math.max(1, Math.min(3, Number(v) || 2)) as 1 | 2 | 3)));
-    bind('sb-isl-bw', (v) => (brush.islandBeachWidthDeg = Math.max(18, Math.min(48, Math.round(Number(v) || 30)))));
+    bind('sb-isl-bw', (v) => (brush.islandBeachWidthDeg = Math.max(15, Math.min(60, Math.round(Number(v) || 32)))));
     bind('sb-isl-cl', (v) => (brush.islandCliffRatio = Math.max(0, Math.min(100, Math.round(Number(v) || 0)))));
     bind('sb-isl-rf', (v) => (brush.islandReefCoverage = Math.max(0, Math.min(100, Math.round(Number(v) || 0)))));
     bind(
@@ -1180,6 +1241,23 @@ export class BattleHUD {
     bind('sb-eco-fa', (v) => (brush.ecoFactionA = v as 'allies' | 'axis' | 'both'));
     bind('sb-eco-fb', (v) => (brush.ecoFactionB = v as 'allies' | 'axis' | 'both'));
 
+    const hdgSlider = this.sandboxPanelEl.querySelector('#sb-hdg-slider') as HTMLInputElement | null;
+    const hdgValEl = this.sandboxPanelEl.querySelector('#sb-hdg-val') as HTMLElement | null;
+    if (hdgSlider) {
+      hdgSlider.addEventListener('input', () => {
+        const deg = Math.round(Number(hdgSlider.value) || 0);
+        brush.placementHeadingDeg = deg;
+        if (hdgValEl) hdgValEl.textContent = String(deg);
+        this.callbacks.onSandboxUnitRotate?.(deg, false);
+      });
+      hdgSlider.addEventListener('change', () => {
+        const deg = Math.round(Number(hdgSlider.value) || 0);
+        brush.placementHeadingDeg = deg;
+        if (hdgValEl) hdgValEl.textContent = String(deg);
+        this.callbacks.onSandboxUnitRotate?.(deg, true);
+      });
+    }
+
     const spWEl = this.sandboxPanelEl.querySelector('#sb-sp-w') as HTMLInputElement | null;
     const spDEl = this.sandboxPanelEl.querySelector('#sb-sp-d') as HTMLInputElement | null;
     const onSpawnSizeChange = () => {
@@ -1205,6 +1283,11 @@ export class BattleHUD {
       this.callbacks.onSandboxBrushChanged();
       this.showSandboxPanel(brush, statsSummary, '选择舰船后点击海域放置', mapPresetName);
     });
+    this.sandboxPanelEl.querySelector('#sb-undo-btn')?.addEventListener('click', () => this.callbacks.onSandboxUndo?.());
+    this.sandboxPanelEl.querySelector('#sb-redo-btn')?.addEventListener('click', () => this.callbacks.onSandboxRedo?.());
+    this.sandboxPanelEl.querySelector('#sb-copy-btn')?.addEventListener('click', () => this.callbacks.onSandboxCopy?.());
+    this.sandboxPanelEl.querySelector('#sb-paste-btn')?.addEventListener('click', () => this.callbacks.onSandboxPaste?.());
+    this.sandboxPanelEl.querySelector('#sb-del-sel-btn')?.addEventListener('click', () => this.callbacks.onSandboxDeleteSelected?.());
     this.sandboxPanelEl.querySelector('#sb-play-direct')?.addEventListener('click', () => this.callbacks.onSandboxPlay(false));
     this.sandboxPanelEl.querySelector('#sb-preset-btn')?.addEventListener('click', () => this.callbacks.onSandboxEditPreset());
     this.sandboxPanelEl.querySelector('#sb-save-export-btn')?.addEventListener('click', () => this.callbacks.onSandboxSaveOrExport());
@@ -1396,9 +1479,10 @@ export class BattleHUD {
       ? '已沉没'
       : as.moving
       ? `机动中 ${as.speedKt.toFixed(1)} kt`
-      : '待命（右键海面移动）';
-    const nextTag = as.nextCraftLabel ? `下一波：${as.nextCraftLabel}` : '登陆艇已投完';
-    ref.statusRowEl.innerHTML = `<span class="badge">${stateTag}</span><span class="badge">${nextTag}</span>`;
+      : '待命';
+    const targetTag = as.targetIslandName ? `<span class="badge" style="color:#67e8f9">目标：${as.targetIslandName}</span>` : '';
+    const nextTag = as.nextCraftLabel ? `下一波：${as.nextCraftLabel}` : '已投完';
+    ref.statusRowEl.innerHTML = `<span class="badge">${stateTag}</span>${targetTag}<span class="badge">${nextTag}</span>`;
 
     if (canControl && as.alive && as.craftRemaining > 0) {
       ref.actionsRowEl.innerHTML = `

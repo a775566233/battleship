@@ -15,6 +15,7 @@ import {
   TrenchPoint,
 } from '../types';
 import { SHIP_CATALOG } from '../config/ships';
+import { RangeArcOverlay, getLandUnitRangeAndArc, getShipDisplayRange } from '../scene/RangeArcOverlay';
 import { getAircraftModel } from '../config/aircraft';
 import { getMapConfig } from '../config/maps';
 import {
@@ -43,6 +44,7 @@ import {
 import {
   BIOME_DEFAULT_TERRAIN_GEN,
   IslandTerrainManager,
+  SHAPE_DEFAULT_HEIGHT,
 } from '../scene/IslandTerrain';
 import {
   ContourResult,
@@ -137,7 +139,43 @@ export interface SandboxBrushOptions {
   spawnDeployDepthA: number;
   spawnDeployWidthB: number;
   spawnDeployDepthB: number;
+  placementHeadingDeg: number;
 }
+
+export interface SelectedSandboxUnit {
+  kind: 'battery' | 'fort' | 'garrison' | 'preset_ship' | 'airfield' | 'capture_point';
+  id?: string;
+  islandId?: string;
+  index: number;
+  isLegacyAirfield?: boolean;
+  label: string;
+  detailText?: string;
+  x: number;
+  z: number;
+  heading: number;
+  range: number;
+  yawHalfArcDeg: number;
+}
+
+export interface SandboxEditState {
+  canUndo: boolean;
+  canRedo: boolean;
+  canCopy: boolean;
+  canPaste: boolean;
+  hasSelection: boolean;
+  clipboardLabel: string | null;
+  selectedLabel: string | null;
+  selectedDetail: string | null;
+  selectedCanRotate: boolean;
+}
+
+type SandboxClipboardItem =
+  | { kind: 'battery'; label: string; data: IslandSpec['coastalBatteries'][number] }
+  | { kind: 'fort'; label: string; data: NonNullable<IslandSpec['fortifications']>[number] }
+  | { kind: 'garrison'; label: string; data: IslandSpec['initialGarrison'][number] }
+  | { kind: 'preset_ship'; label: string; data: NonNullable<MapConfig['presetShips']>[number] }
+  | { kind: 'airfield'; label: string; data: AirfieldSpec }
+  | { kind: 'capture_point'; label: string; data: IslandSpec['capturePoints'][number] };
 
 const STORAGE_KEY = 'battleship_sandbox_map_v1';
 
@@ -165,7 +203,7 @@ export function createDefaultSandboxMap(): MapConfig {
           seed: 1944,
           beachHeadingDeg: -90,
           beachCount: 2,
-          beachWidthDeg: 32,
+          beachWidthDeg: 34,
           cliffRatio: 52,
           reefCoverage: 45,
         },
@@ -248,6 +286,21 @@ export class SandboxEditor {
   private lastCursorWorldPos: THREE.Vector3 | null = null;
   private selectedIslandId: string | null = null;
   private cursorRing: THREE.Mesh;
+  private hoverHighlightGroup = new THREE.Group();
+  private hoverOuterRing: THREE.Mesh;
+  private hoverInnerDisc: THREE.Mesh;
+  private rangeArcOverlay: RangeArcOverlay;
+  private presetShipMeshes: THREE.Group[] = [];
+  private saveDebounceTimer: number | null = null;
+  public selectedUnit: SelectedSandboxUnit | null = null;
+  public lastClickMutated = false;
+  private undoStack: string[] = [];
+  private redoStack: string[] = [];
+  private clipboard: SandboxClipboardItem | null = null;
+  private lastRotateUndoMs = 0;
+  private lastIslandBrushUndoMs = 0;
+  private eraserStrokeCaptured = false;
+  private readonly maxUndoSteps = 50;
 
   public active = false;
   public map: MapConfig;
@@ -259,11 +312,11 @@ export class SandboxEditor {
     islandSeed: 1945,
     islandBeachHeadingDeg: -90,
     islandBeachCount: 2,
-    islandBeachWidthDeg: 30,
-    islandCliffRatio: 76,
-    islandReefCoverage: 16,
+    islandBeachWidthDeg: 32,
+    islandCliffRatio: 74,
+    islandReefCoverage: 18,
     islandRadius: 640,
-    islandHeight: 125,
+    islandHeight: 120,
     batteryCaliberMm: 150,
     batteryModelId: 'de_m272_150',
     airfieldCapacity: DEFAULT_AIRFIELD_CAPACITY,
@@ -307,6 +360,7 @@ export class SandboxEditor {
     spawnDeployDepthA: DEFAULT_DEPLOY_SIZE.depth,
     spawnDeployWidthB: DEFAULT_DEPLOY_SIZE.width,
     spawnDeployDepthB: DEFAULT_DEPLOY_SIZE.depth,
+    placementHeadingDeg: 0,
   };
 
   public getDeployZones(): Record<FleetSide, DeployZoneBox> {
@@ -335,6 +389,7 @@ export class SandboxEditor {
       this.syncSpawnSizesFromMap();
       return { ok: false, msg: '部署区域不可重叠' };
     }
+    this.pushUndoSnapshot();
     this.map.fleetSpawns[fleet] = { ...cur, deployWidth: w, deployDepth: d };
     this.syncSpawnSizesFromMap();
     this.rebuildSpawnMarkers();
@@ -390,6 +445,35 @@ export class SandboxEditor {
     this.scene.add(this.freehandPreviewGroup);
     this.eraserRingGroup.visible = false;
     this.scene.add(this.eraserRingGroup);
+
+    const hRingGeo = new THREE.RingGeometry(0.84, 1.0, 36);
+    hRingGeo.rotateX(-Math.PI / 2);
+    this.hoverOuterRing = new THREE.Mesh(
+      hRingGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xfef08a,
+        transparent: true,
+        opacity: 0.92,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    const hDiscGeo = new THREE.CircleGeometry(0.84, 36);
+    hDiscGeo.rotateX(-Math.PI / 2);
+    this.hoverInnerDisc = new THREE.Mesh(
+      hDiscGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xfef08a,
+        transparent: true,
+        opacity: 0.16,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    this.hoverHighlightGroup.add(this.hoverOuterRing, this.hoverInnerDisc);
+    this.hoverHighlightGroup.visible = false;
+    this.scene.add(this.hoverHighlightGroup);
+    this.rangeArcOverlay = new RangeArcOverlay(this.scene);
   }
 
   public loadSavedMap(): MapConfig {
@@ -416,7 +500,368 @@ export class SandboxEditor {
     }
   }
 
+  public clearHistory(): void {
+    this.undoStack = [];
+    this.redoStack = [];
+    this.eraserStrokeCaptured = false;
+  }
+
+  public pushUndoSnapshot(snapshotJson?: string): void {
+    const snap = snapshotJson ?? JSON.stringify(this.map);
+    if (this.undoStack.length > 0 && this.undoStack[this.undoStack.length - 1] === snap) {
+      return;
+    }
+    this.undoStack.push(snap);
+    if (this.undoStack.length > this.maxUndoSteps) {
+      this.undoStack.shift();
+    }
+    this.redoStack = [];
+  }
+
+  public getEditState(): SandboxEditState {
+    const u = this.selectedUnit;
+    let selectedDetail: string | null = null;
+    if (u) {
+      if (u.detailText) {
+        selectedDetail = u.detailText;
+      } else if (u.kind === 'capture_point') {
+        selectedDetail = `占领半径 ${u.range}m`;
+      } else if (u.kind === 'airfield') {
+        selectedDetail = `作战半径 ${u.range}m`;
+      } else {
+        selectedDetail =
+          u.yawHalfArcDeg < 180 ? `射程 ${u.range}m · 射界 ±${u.yawHalfArcDeg}°` : `射程 ${u.range}m · 360°`;
+      }
+    }
+    return {
+      canUndo: this.undoStack.length > 0,
+      canRedo: this.redoStack.length > 0,
+      canCopy: u !== null,
+      canPaste: this.clipboard !== null,
+      hasSelection: u !== null,
+      clipboardLabel: this.clipboard?.label ?? null,
+      selectedLabel: u?.label ?? null,
+      selectedDetail,
+      selectedCanRotate: u !== null && u.kind !== 'capture_point',
+    };
+  }
+
+  public undo(): { ok: boolean; msg: string } {
+    if (this.undoStack.length === 0) {
+      return { ok: false, msg: '无可撤销操作' };
+    }
+    this.redoStack.push(JSON.stringify(this.map));
+    if (this.redoStack.length > this.maxUndoSteps) {
+      this.redoStack.shift();
+    }
+    const prevJson = this.undoStack.pop()!;
+    this.map = JSON.parse(prevJson) as MapConfig;
+    this.map.id = 'sandbox';
+    this.selectedUnit = null;
+    this.rangeArcOverlay.hide();
+    this.clearFreehandPreview();
+    this.syncEconomyFromMap();
+    this.syncSpawnSizesFromMap();
+    this.saveMap();
+    this.rebuildSpawnMarkers();
+    return { ok: true, msg: '已撤销' };
+  }
+
+  public redo(): { ok: boolean; msg: string } {
+    if (this.redoStack.length === 0) {
+      return { ok: false, msg: '无可重做操作' };
+    }
+    this.undoStack.push(JSON.stringify(this.map));
+    if (this.undoStack.length > this.maxUndoSteps) {
+      this.undoStack.shift();
+    }
+    const nextJson = this.redoStack.pop()!;
+    this.map = JSON.parse(nextJson) as MapConfig;
+    this.map.id = 'sandbox';
+    this.selectedUnit = null;
+    this.rangeArcOverlay.hide();
+    this.clearFreehandPreview();
+    this.syncEconomyFromMap();
+    this.syncSpawnSizesFromMap();
+    this.saveMap();
+    this.rebuildSpawnMarkers();
+    return { ok: true, msg: '已重做' };
+  }
+
+  public clearSelectedUnit(): void {
+    this.selectedUnit = null;
+    this.rangeArcOverlay.hide();
+  }
+
+  private extractUnitForClipboard(u: SelectedSandboxUnit): SandboxClipboardItem | null {
+    if (u.kind === 'preset_ship') {
+      const ps = (this.map.presetShips ?? [])[u.index];
+      if (!ps) return null;
+      return { kind: 'preset_ship', label: u.label, data: JSON.parse(JSON.stringify(ps)) };
+    }
+    if (!u.islandId) return null;
+    const isl = this.map.islands.find((i) => i.id === u.islandId);
+    if (!isl) return null;
+    if (u.kind === 'battery') {
+      const cb = isl.coastalBatteries[u.index];
+      if (!cb) return null;
+      return { kind: 'battery', label: cb.label, data: JSON.parse(JSON.stringify(cb)) };
+    }
+    if (u.kind === 'fort') {
+      const f = isl.fortifications?.[u.index];
+      if (!f) return null;
+      return { kind: 'fort', label: f.label, data: JSON.parse(JSON.stringify(f)) };
+    }
+    if (u.kind === 'garrison') {
+      const g = isl.initialGarrison?.[u.index];
+      if (!g) return null;
+      return { kind: 'garrison', label: g.label, data: JSON.parse(JSON.stringify(g)) };
+    }
+    if (u.kind === 'airfield') {
+      const af = u.isLegacyAirfield ? isl.airfield : isl.airfields?.[u.index];
+      if (!af) return null;
+      return { kind: 'airfield', label: af.label, data: JSON.parse(JSON.stringify(af)) };
+    }
+    if (u.kind === 'capture_point') {
+      const cp = isl.capturePoints?.[u.index];
+      if (!cp) return null;
+      return { kind: 'capture_point', label: `据点 [${cp.code}]`, data: JSON.parse(JSON.stringify(cp)) };
+    }
+    return null;
+  }
+
+  public copySelectedUnit(): { ok: boolean; msg: string } {
+    let target = this.selectedUnit;
+    if (!target && this.lastCursorWorldPos) {
+      const hovered = this.findHoverableUnitAt(this.lastCursorWorldPos.x, this.lastCursorWorldPos.z);
+      if (hovered?.selectable) {
+        target = hovered.selectable;
+        this.selectedUnit = target;
+        this.showSelectedRangeArc();
+      }
+    }
+    if (!target) {
+      return { ok: false, msg: '请先选中单位' };
+    }
+    const item = this.extractUnitForClipboard(target);
+    if (!item) {
+      return { ok: false, msg: '未找到可复制的单位' };
+    }
+    this.clipboard = item;
+    return { ok: true, msg: `已复制 ${item.label}` };
+  }
+
+  public pasteClipboard(atWorldPos?: THREE.Vector3 | null, offsetMode = false): { ok: boolean; msg: string } {
+    if (!this.clipboard) {
+      return { ok: false, msg: '剪贴板为空' };
+    }
+    const item = this.clipboard;
+    const rawPos = !offsetMode ? atWorldPos ?? this.lastCursorWorldPos : null;
+    const x = Math.round(rawPos ? rawPos.x : item.data.x + 75);
+    const z = Math.round(rawPos ? rawPos.z : item.data.z + 75);
+    const h = this.terrain.getTerrainHeight(x, z);
+
+    if (item.kind === 'preset_ship') {
+      if (h >= 0.5) return { ok: false, msg: '舰船需粘贴在海域' };
+      this.pushUndoSnapshot();
+      if (!this.map.presetShips) this.map.presetShips = [];
+      const cloned = JSON.parse(JSON.stringify(item.data)) as NonNullable<MapConfig['presetShips']>[number];
+      cloned.id = `ps-${this.nextItemId++}`;
+      cloned.x = x;
+      cloned.z = z;
+      const idx = this.map.presetShips.length;
+      this.map.presetShips.push(cloned);
+      const meta = SHIP_CATALOG.find((s) => s.classId === cloned.classId);
+      this.selectedUnit = {
+        kind: 'preset_ship',
+        index: idx,
+        label: meta?.nameCn ?? cloned.classId,
+        x,
+        z,
+        heading: cloned.heading,
+        range: getShipDisplayRange(cloned.classId),
+        yawHalfArcDeg: 180,
+      };
+      this.brush.placementHeadingDeg = Math.round(((THREE.MathUtils.radToDeg(cloned.heading) % 360) + 360) % 360);
+      this.showSelectedRangeArc();
+      this.saveMap();
+      this.rebuildSpawnMarkers();
+      return { ok: true, msg: `已粘贴 ${item.label}` };
+    }
+
+    if (h < 0.5) {
+      return { ok: false, msg: '陆地单位需粘贴在岛屿上' };
+    }
+    const isl = this.findOrCreateHostIsland(x, z);
+    this.pushUndoSnapshot();
+    this.map.isAmphibious = true;
+
+    if (item.kind === 'battery') {
+      const cloned = JSON.parse(JSON.stringify(item.data)) as IslandSpec['coastalBatteries'][number];
+      cloned.id = `sb-cb-${this.nextItemId++}`;
+      cloned.x = x;
+      cloned.z = z;
+      const idx = isl.coastalBatteries.length;
+      isl.coastalBatteries.push(cloned);
+      const arc = getLandUnitRangeAndArc('coastal_battery', { modelId: cloned.modelId, caliberMm: cloned.caliberMm });
+      const heading = cloned.heading ?? 0;
+      this.selectedUnit = {
+        kind: 'battery',
+        islandId: isl.id,
+        index: idx,
+        label: cloned.label,
+        x,
+        z,
+        heading,
+        range: arc.range,
+        yawHalfArcDeg: arc.yawHalfArcDeg,
+      };
+      this.brush.placementHeadingDeg = Math.round(((THREE.MathUtils.radToDeg(heading) % 360) + 360) % 360);
+    } else if (item.kind === 'fort') {
+      if (!isl.fortifications) isl.fortifications = [];
+      const cloned = JSON.parse(JSON.stringify(item.data)) as NonNullable<IslandSpec['fortifications']>[number];
+      cloned.id = `sb-ft-${this.nextItemId++}`;
+      cloned.x = x;
+      cloned.z = z;
+      const idx = isl.fortifications.length;
+      isl.fortifications.push(cloned);
+      const arc = getLandUnitRangeAndArc(cloned.type, { modelId: cloned.modelId });
+      const heading = cloned.heading ?? 0;
+      this.selectedUnit = {
+        kind: 'fort',
+        islandId: isl.id,
+        index: idx,
+        label: cloned.label,
+        x,
+        z,
+        heading,
+        range: arc.range,
+        yawHalfArcDeg: arc.yawHalfArcDeg,
+      };
+      this.brush.placementHeadingDeg = Math.round(((THREE.MathUtils.radToDeg(heading) % 360) + 360) % 360);
+    } else if (item.kind === 'garrison') {
+      const cloned = JSON.parse(JSON.stringify(item.data)) as IslandSpec['initialGarrison'][number];
+      cloned.x = x;
+      cloned.z = z;
+      const idx = isl.initialGarrison.length;
+      isl.initialGarrison.push(cloned);
+      const arc = getLandUnitRangeAndArc(cloned.type, { modelId: cloned.modelId, weapon: cloned.weapon });
+      const heading = (cloned as any).heading ?? 0;
+      this.selectedUnit = {
+        kind: 'garrison',
+        islandId: isl.id,
+        index: idx,
+        label: cloned.label,
+        x,
+        z,
+        heading,
+        range: arc.range,
+        yawHalfArcDeg: arc.yawHalfArcDeg,
+      };
+      this.brush.placementHeadingDeg = Math.round(((THREE.MathUtils.radToDeg(heading) % 360) + 360) % 360);
+    } else if (item.kind === 'airfield') {
+      if (!isl.airfields) isl.airfields = [];
+      const cloned = JSON.parse(JSON.stringify(item.data)) as AirfieldSpec;
+      cloned.id = `sb-af-${this.nextItemId++}`;
+      cloned.x = x;
+      cloned.z = z;
+      const idx = isl.airfields.length;
+      isl.airfields.push(cloned);
+      this.selectedUnit = {
+        kind: 'airfield',
+        islandId: isl.id,
+        index: idx,
+        label: cloned.label,
+        x,
+        z,
+        heading: cloned.heading ?? 0,
+        range: 3600,
+        yawHalfArcDeg: 180,
+      };
+      this.brush.placementHeadingDeg = Math.round(((THREE.MathUtils.radToDeg(cloned.heading ?? 0) % 360) + 360) % 360);
+    } else if (item.kind === 'capture_point') {
+      const totalCPs = this.map.islands.reduce((sum, i) => sum + (i.capturePoints?.length ?? 0), 0);
+      const code = String.fromCharCode(65 + (totalCPs % 26));
+      const cloned = JSON.parse(JSON.stringify(item.data)) as IslandSpec['capturePoints'][number];
+      cloned.id = `sb-cp-${this.nextItemId++}`;
+      cloned.code = code;
+      cloned.name = `战略据点 ${code}`;
+      cloned.x = x;
+      cloned.z = z;
+      const idx = isl.capturePoints.length;
+      isl.capturePoints.push(cloned);
+      this.selectedUnit = {
+        kind: 'capture_point',
+        islandId: isl.id,
+        index: idx,
+        label: `据点 [${code}]`,
+        x,
+        z,
+        heading: 0,
+        range: cloned.radius,
+        yawHalfArcDeg: 180,
+      };
+    }
+
+    this.showSelectedRangeArc();
+    this.saveMap();
+    this.rebuildSpawnMarkers();
+    return { ok: true, msg: `已粘贴 ${item.label}` };
+  }
+
+  public duplicateSelectedUnit(): { ok: boolean; msg: string } {
+    const cp = this.copySelectedUnit();
+    if (!cp.ok) return cp;
+    return this.pasteClipboard(null, true);
+  }
+
+  public deleteSelectedUnit(): { ok: boolean; msg: string } {
+    const u = this.selectedUnit;
+    if (!u) return { ok: false, msg: '未选中单位' };
+    this.pushUndoSnapshot();
+    let removed = false;
+    if (u.kind === 'preset_ship' && this.map.presetShips && this.map.presetShips[u.index]) {
+      this.map.presetShips.splice(u.index, 1);
+      removed = true;
+    } else if (u.islandId) {
+      const isl = this.map.islands.find((i) => i.id === u.islandId);
+      if (isl) {
+        if (u.kind === 'battery' && isl.coastalBatteries[u.index]) {
+          isl.coastalBatteries.splice(u.index, 1);
+          removed = true;
+        } else if (u.kind === 'fort' && isl.fortifications?.[u.index]) {
+          isl.fortifications.splice(u.index, 1);
+          removed = true;
+        } else if (u.kind === 'garrison' && isl.initialGarrison?.[u.index]) {
+          isl.initialGarrison.splice(u.index, 1);
+          removed = true;
+        } else if (u.kind === 'airfield') {
+          if (u.isLegacyAirfield && isl.airfield) {
+            isl.airfield = undefined;
+            removed = true;
+          } else if (isl.airfields?.[u.index]) {
+            isl.airfields.splice(u.index, 1);
+            removed = true;
+          }
+        } else if (u.kind === 'capture_point' && isl.capturePoints[u.index]) {
+          isl.capturePoints.splice(u.index, 1);
+          removed = true;
+        }
+      }
+    }
+    if (!removed) {
+      this.undoStack.pop();
+      return { ok: false, msg: '单位已不存在' };
+    }
+    this.selectedUnit = null;
+    this.rangeArcOverlay.hide();
+    this.saveMap();
+    this.rebuildSpawnMarkers();
+    return { ok: true, msg: `已删除 ${u.label}` };
+  }
+
   public loadTemplate(template: 'blank' | 'default' | 'iwo_jima'): void {
+    this.pushUndoSnapshot();
     if (template === 'blank') {
       this.map = {
         id: 'sandbox',
@@ -491,11 +936,32 @@ export class SandboxEditor {
       this.clearContourPreview();
       this.clearFreehandPreview();
       this.eraserRingGroup.visible = false;
+      this.hoverHighlightGroup.visible = false;
+      this.rangeArcOverlay.hide();
+      this.selectedUnit = null;
     }
+  }
+
+  private doesSelectedMatchCurrentTool(): boolean {
+    if (!this.selectedUnit) return false;
+    const t = this.brush.tool;
+    const k = this.selectedUnit.kind;
+    if (t === 'battery') return k === 'battery';
+    if (t === 'airfield') return k === 'airfield';
+    if (t === 'capture_point') return k === 'capture_point';
+    if (t === 'fortification') return this.brush.fortType !== 'trench' && k === 'fort';
+    if (t === 'garrison') return k === 'garrison';
+    if (t === 'preset_ship') return k === 'preset_ship';
+    return false;
   }
 
   public syncCoastlineOverlay(): void {
     this.terrain.setCoastlineOverlayVisible(this.active && this.brush.tool === 'island');
+    if (this.selectedUnit && !this.doesSelectedMatchCurrentTool()) {
+      this.selectedUnit = null;
+      this.rangeArcOverlay.hide();
+    }
+    this.hoverHighlightGroup.visible = false;
   }
 
   public selectIsland(isl: IslandSpec): void {
@@ -504,7 +970,7 @@ export class SandboxEditor {
     const pk0 = isl.peaks[0];
     if (pk0) {
       this.brush.islandRadius = Math.round(Math.max(300, Math.min(1500, pk0.radiusX / 0.85)));
-      this.brush.islandHeight = Math.round(Math.max(30, Math.min(260, pk0.height)));
+      this.brush.islandHeight = Math.round(Math.max(15, Math.min(260, pk0.height)));
     }
     if (isl.terrainGen) {
       this.brush.islandShape = isl.terrainGen.shape;
@@ -525,7 +991,7 @@ export class SandboxEditor {
     this.brush.islandBeachWidthDeg = def.beachWidthDeg;
     this.brush.islandCliffRatio = def.cliffRatio;
     this.brush.islandReefCoverage = def.reefCoverage;
-    this.brush.islandHeight = biome === 'tropical' ? 58 : biome === 'rocky' ? 135 : 125;
+    this.brush.islandHeight = SHAPE_DEFAULT_HEIGHT[def.shape] ?? 95;
   }
 
   /**
@@ -539,6 +1005,11 @@ export class SandboxEditor {
       this.map.islands[this.map.islands.length - 1];
     if (!target) return false;
     this.selectedIslandId = target.id;
+    const nowMs = performance.now();
+    if (nowMs - this.lastIslandBrushUndoMs > 700) {
+      this.pushUndoSnapshot();
+    }
+    this.lastIslandBrushUndoMs = nowMs;
     const b = this.brush;
     target.biome = b.biome;
     target.avoidRadius = Math.round(b.islandRadius * 1.15);
@@ -562,7 +1033,7 @@ export class SandboxEditor {
       seed: Math.round(b.islandSeed) || 1945,
       beachHeadingDeg: Math.round(b.islandBeachHeadingDeg),
       beachCount: b.islandBeachCount,
-      beachWidthDeg: Math.max(18, Math.min(48, Math.round(b.islandBeachWidthDeg))),
+      beachWidthDeg: Math.max(15, Math.min(60, Math.round(b.islandBeachWidthDeg))),
       cliffRatio: Math.max(0, Math.min(100, Math.round(b.islandCliffRatio))),
       reefCoverage: Math.max(0, Math.min(100, Math.round(b.islandReefCoverage))),
     };
@@ -787,6 +1258,7 @@ export class SandboxEditor {
   }
 
   private commitTrenchLinePath(points: TrenchPoint[], isClosed: boolean): string {
+    this.pushUndoSnapshot();
     const mid = points[Math.floor(points.length / 2)];
     const isl = this.findOrCreateHostIsland(mid.x, mid.z);
     if (!isl.trenchLines) isl.trenchLines = [];
@@ -860,6 +1332,7 @@ export class SandboxEditor {
 
   public resetEraserThrottle(): void {
     this.lastEraserPos = null;
+    this.eraserStrokeCaptured = false;
   }
 
   /**
@@ -875,6 +1348,7 @@ export class SandboxEditor {
       return { changed: false, removedMeters: 0 };
     }
     this.lastEraserPos = { x: wx, z: wz };
+    const beforeSnap = !this.eraserStrokeCaptured ? JSON.stringify(this.map) : null;
 
     const r = this.brush.eraserRadius;
     let anyChanged = false;
@@ -897,6 +1371,10 @@ export class SandboxEditor {
     }
 
     if (anyChanged) {
+      if (beforeSnap) {
+        this.pushUndoSnapshot(beforeSnap);
+        this.eraserStrokeCaptured = true;
+      }
       this.saveMap();
     }
     return { changed: anyChanged, removedMeters: Math.max(0, Math.round(beforeTotal - afterTotal)) };
@@ -924,6 +1402,7 @@ export class SandboxEditor {
     }
 
     if (bestIsl && bestIdx >= 0 && bestIsl.trenchLines) {
+      this.pushUndoSnapshot();
       const removed = bestIsl.trenchLines.splice(bestIdx, 1)[0];
       this.saveMap();
       return `已整条删除 ${removed.label}（${removed.totalLength}m）`;
@@ -963,6 +1442,7 @@ export class SandboxEditor {
 
     const match = (kind: SandboxEraseTarget) => target === 'all_units' || target === kind;
 
+    const beforeBoxSnap = JSON.stringify(this.map);
     let removedCount = 0;
     let removedTrenchMeters = 0;
 
@@ -971,6 +1451,7 @@ export class SandboxEditor {
       this.map.islands = this.map.islands.filter((isl) => !isInside(isl.x, isl.z, 12));
       removedCount = before - this.map.islands.length;
       if (removedCount > 0) {
+        this.pushUndoSnapshot(beforeBoxSnap);
         this.saveMap();
         this.rebuildSpawnMarkers();
         return { count: removedCount, msg: `框选删除了 ${removedCount} 座岛屿` };
@@ -1054,6 +1535,9 @@ export class SandboxEditor {
     }
 
     if (removedCount > 0) {
+      this.pushUndoSnapshot(beforeBoxSnap);
+      this.selectedUnit = null;
+      this.rangeArcOverlay.hide();
       this.saveMap();
       this.rebuildSpawnMarkers();
       const targetLabels: Record<SandboxEraseTarget, string> = {
@@ -1244,17 +1728,284 @@ export class SandboxEditor {
     this.contourPreviewGroup.visible = true;
   }
 
+  public showSelectedRangeArc(): void {
+    const u = this.selectedUnit;
+    if (!u || !this.active) {
+      this.rangeArcOverlay.hide();
+      return;
+    }
+    const y = Math.max(0.5, this.terrain.getTerrainHeight(u.x, u.z));
+    this.rangeArcOverlay.show({
+      x: u.x,
+      y,
+      z: u.z,
+      heading: u.heading,
+      range: u.range,
+      yawHalfArcDeg: u.yawHalfArcDeg,
+      colorHex: u.yawHalfArcDeg < 180 ? 0xfbbf24 : 0x38bdf8,
+    });
+  }
+
+  public setSelectedUnitHeadingDeg(deg: number, persistNow = true): boolean {
+    const normDeg = ((deg % 360) + 360) % 360;
+    this.brush.placementHeadingDeg = normDeg;
+    const rad = THREE.MathUtils.degToRad(normDeg);
+    const u = this.selectedUnit;
+    if (!u || u.kind === 'capture_point') {
+      if (this.lastCursorWorldPos) this.updateCursor(this.lastCursorWorldPos);
+      return false;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastRotateUndoMs > 600) {
+      this.pushUndoSnapshot();
+    }
+    this.lastRotateUndoMs = nowMs;
+    u.heading = rad;
+    if (u.kind === 'preset_ship') {
+      const ps = (this.map.presetShips ?? [])[u.index];
+      if (ps) ps.heading = rad;
+      const mesh = this.presetShipMeshes[u.index];
+      if (mesh) mesh.rotation.y = rad;
+    } else if (u.islandId) {
+      const isl = this.map.islands.find((i) => i.id === u.islandId);
+      if (isl) {
+        if (u.kind === 'battery' && isl.coastalBatteries[u.index]) {
+          isl.coastalBatteries[u.index].heading = rad;
+        } else if (u.kind === 'fort' && isl.fortifications?.[u.index]) {
+          isl.fortifications[u.index].heading = rad;
+        } else if (u.kind === 'garrison' && isl.initialGarrison?.[u.index]) {
+          // Garrison heading stored via optional field if present
+          (isl.initialGarrison[u.index] as any).heading = rad;
+        } else if (u.kind === 'airfield') {
+          if (u.isLegacyAirfield && isl.airfield) isl.airfield.heading = rad;
+          else if (isl.airfields?.[u.index]) isl.airfields[u.index].heading = rad;
+        }
+      }
+    }
+    if (persistNow) {
+      if (this.saveDebounceTimer !== null) {
+        window.clearTimeout(this.saveDebounceTimer);
+        this.saveDebounceTimer = null;
+      }
+      this.saveMap();
+    } else if (this.saveDebounceTimer === null) {
+      this.saveDebounceTimer = window.setTimeout(() => {
+        this.saveDebounceTimer = null;
+        this.saveMap();
+      }, 350);
+    }
+    this.showSelectedRangeArc();
+    return true;
+  }
+
+  public rotateSelectedUnit(deltaDeg: number): boolean {
+    const base = this.selectedUnit
+      ? THREE.MathUtils.radToDeg(this.selectedUnit.heading)
+      : this.brush.placementHeadingDeg;
+    return this.setSelectedUnitHeadingDeg(base + deltaDeg);
+  }
+
+  private findHoverableUnitAt(
+    x: number,
+    z: number
+  ): {
+    x: number;
+    z: number;
+    radius: number;
+    color: number;
+    selectable?: SelectedSandboxUnit;
+  } | null {
+    const tool = this.brush.tool;
+    const eraseTgt = this.brush.eraseTarget;
+    const filter = (kind: 'battery' | 'airfield' | 'capture_point' | 'bunker' | 'garrison' | 'preset_ship' | 'island') => {
+      if (tool === 'erase') {
+        if (eraseTgt === 'all_units') return kind !== 'island';
+        return eraseTgt === kind;
+      }
+      if (tool === 'island') return kind === 'island';
+      if (tool === 'battery') return kind === 'battery';
+      if (tool === 'airfield') return kind === 'airfield';
+      if (tool === 'capture_point') return kind === 'capture_point';
+      if (tool === 'fortification') return this.brush.fortType !== 'trench' && kind === 'bunker';
+      if (tool === 'garrison') return kind === 'garrison';
+      if (tool === 'preset_ship') return kind === 'preset_ship';
+      return false;
+    };
+
+    let best: {
+      x: number;
+      z: number;
+      radius: number;
+      color: number;
+      dist: number;
+      selectable?: SelectedSandboxUnit;
+    } | null = null;
+    const check = (
+      ux: number,
+      uz: number,
+      pickR: number,
+      ringR: number,
+      color: number,
+      selectable?: SelectedSandboxUnit
+    ) => {
+      const d = Math.hypot(x - ux, z - uz);
+      if (d <= pickR && (!best || d < best.dist)) {
+        best = { x: ux, z: uz, radius: ringR, color, dist: d, selectable };
+      }
+    };
+
+    for (const isl of this.map.islands) {
+      if (filter('battery')) {
+        isl.coastalBatteries.forEach((b, idx) => {
+          const arc = getLandUnitRangeAndArc('coastal_battery', { modelId: b.modelId, caliberMm: b.caliberMm });
+          const heading = b.heading ?? Math.atan2(b.x - isl.x, b.z - isl.z);
+          check(b.x, b.z, 54, 42, 0xfef08a, {
+            kind: 'battery',
+            id: b.id,
+            islandId: isl.id,
+            index: idx,
+            label: b.label,
+            detailText: `${b.caliberMm}mm · 射程 ${arc.range}m · ${arc.yawHalfArcDeg < 180 ? `射界 ±${arc.yawHalfArcDeg}°` : '360°'}`,
+            x: b.x,
+            z: b.z,
+            heading,
+            range: arc.range,
+            yawHalfArcDeg: arc.yawHalfArcDeg,
+          });
+        });
+      }
+      if (filter('airfield')) {
+        if (isl.airfield) {
+          const afPlanes = getLoadoutTotalCount(isl.airfield.aircraftLoadout) || (isl.airfield.fighterReserve + isl.airfield.aircraftReserve + (isl.airfield.torpBomberReserve ?? 0));
+          check(isl.airfield.x, isl.airfield.z, 118, 108, 0x38bdf8, {
+            kind: 'airfield',
+            id: isl.airfield.id,
+            islandId: isl.id,
+            index: 0,
+            isLegacyAirfield: true,
+            label: isl.airfield.label,
+            detailText: `机库 ${afPlanes}/${isl.airfield.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY} 架`,
+            x: isl.airfield.x,
+            z: isl.airfield.z,
+            heading: isl.airfield.heading ?? 0,
+            range: 3600,
+            yawHalfArcDeg: 180,
+          });
+        }
+        (isl.airfields ?? []).forEach((af, idx) => {
+          const afPlanes = getLoadoutTotalCount(af.aircraftLoadout) || (af.fighterReserve + af.aircraftReserve + (af.torpBomberReserve ?? 0));
+          check(af.x, af.z, 118, 108, 0x38bdf8, {
+            kind: 'airfield',
+            id: af.id,
+            islandId: isl.id,
+            index: idx,
+            label: af.label,
+            detailText: `机库 ${afPlanes}/${af.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY} 架`,
+            x: af.x,
+            z: af.z,
+            heading: af.heading ?? 0,
+            range: 3600,
+            yawHalfArcDeg: 180,
+          });
+        });
+      }
+      if (filter('capture_point')) {
+        (isl.capturePoints ?? []).forEach((cp, idx) => {
+          const ownLbl = cp.initialOwner === 'teamA' ? '红方' : cp.initialOwner === 'teamB' ? '蓝方' : '中立';
+          check(cp.x, cp.z, Math.max(70, cp.radius * 0.48), Math.max(56, cp.radius * 0.42), 0xfacc15, {
+            kind: 'capture_point',
+            id: cp.id,
+            islandId: isl.id,
+            index: idx,
+            label: `据点 [${cp.code}]`,
+            detailText: `${ownLbl} · 占领半径 ${cp.radius}m`,
+            x: cp.x,
+            z: cp.z,
+            heading: 0,
+            range: cp.radius,
+            yawHalfArcDeg: 180,
+          });
+        });
+      }
+      if (filter('bunker')) {
+        (isl.fortifications ?? []).forEach((f, idx) => {
+          if (f.type === 'trench') return;
+          const arc = getLandUnitRangeAndArc(f.type, { modelId: f.modelId });
+          check(f.x, f.z, 46, 32, 0xfde68a, {
+            kind: 'fort',
+            id: f.id,
+            islandId: isl.id,
+            index: idx,
+            label: f.label,
+            detailText: `射程 ${arc.range}m · ${arc.yawHalfArcDeg < 180 ? `射界 ±${arc.yawHalfArcDeg}°` : '360°'}`,
+            x: f.x,
+            z: f.z,
+            heading: f.heading ?? 0,
+            range: arc.range,
+            yawHalfArcDeg: arc.yawHalfArcDeg,
+          });
+        });
+      }
+      if (filter('garrison')) {
+        (isl.initialGarrison ?? []).forEach((g, idx) => {
+          const arc = getLandUnitRangeAndArc(g.type, {
+            modelId: g.modelId,
+            weapon: g.weapon,
+          });
+          check(g.x, g.z, 44, 30, 0x86efac, {
+            kind: 'garrison',
+            islandId: isl.id,
+            index: idx,
+            label: g.label,
+            detailText: `射程 ${arc.range}m`,
+            x: g.x,
+            z: g.z,
+            heading: (g as any).heading ?? 0,
+            range: arc.range,
+            yawHalfArcDeg: arc.yawHalfArcDeg,
+          });
+        });
+      }
+      if (filter('island')) {
+        const d = Math.hypot(x - isl.x, z - isl.z);
+        const onThisIsland = this.terrain.getTerrainHeight(x, z) >= 0.5 && d <= isl.avoidRadius * 1.15;
+        const pickR = onThisIsland ? isl.avoidRadius * 1.15 : Math.max(160, isl.avoidRadius * 0.65);
+        check(isl.x, isl.z, pickR, Math.max(180, isl.avoidRadius * 0.78), tool === 'erase' ? 0xf87171 : 0x4ade80);
+      }
+    }
+    if (filter('preset_ship')) {
+      (this.map.presetShips ?? []).forEach((ps, idx) => {
+        const meta = SHIP_CATALOG.find((s) => s.classId === ps.classId);
+        check(ps.x, ps.z, 115, 86, 0x67e8f9, {
+          kind: 'preset_ship',
+          index: idx,
+          label: meta?.nameCn ?? ps.classId,
+          x: ps.x,
+          z: ps.z,
+          heading: ps.heading,
+          range: getShipDisplayRange(ps.classId),
+          yawHalfArcDeg: 180,
+        });
+      });
+    }
+    return best;
+  }
+
   public updateCursor(worldPos: THREE.Vector3 | null): void {
     this.lastCursorWorldPos = worldPos ? worldPos.clone() : null;
     if (!this.active || !worldPos) {
       this.cursorRing.visible = false;
       this.eraserRingGroup.visible = false;
+      this.hoverHighlightGroup.visible = false;
+      if (!this.selectedUnit) this.rangeArcOverlay.hide();
       this.clearContourPreview();
       return;
     }
 
     if (this.isTrenchBrushEraserActive()) {
       this.cursorRing.visible = false;
+      this.hoverHighlightGroup.visible = false;
+      this.rangeArcOverlay.hide();
       this.clearContourPreview();
       this.updateEraserRing(worldPos.x, worldPos.z);
       return;
@@ -1286,6 +2037,89 @@ export class SandboxEditor {
       scale = 0.85;
       color = this.brush.fleet === 'teamA' ? 0xff6b4a : 0x38bdf8;
     }
+
+    const hovered = this.findHoverableUnitAt(worldPos.x, worldPos.z);
+    if (hovered) {
+      const hy = Math.max(1.5, this.terrain.getTerrainHeight(hovered.x, hovered.z) + 2.8);
+      this.hoverHighlightGroup.visible = true;
+      this.hoverHighlightGroup.position.set(hovered.x, hy, hovered.z);
+      const pulse = 1 + Math.sin(performance.now() * 0.008) * 0.06;
+      this.hoverHighlightGroup.scale.setScalar(hovered.radius * pulse);
+      const hlColor = this.brush.tool === 'erase' ? 0xf87171 : hovered.color;
+      (this.hoverOuterRing.material as THREE.MeshBasicMaterial).color.setHex(hlColor);
+      (this.hoverInnerDisc.material as THREE.MeshBasicMaterial).color.setHex(hlColor);
+      color = hlColor;
+      scale *= 1.08;
+      (this.cursorRing.material as THREE.MeshBasicMaterial).opacity = 0.96;
+    } else {
+      this.hoverHighlightGroup.visible = false;
+      (this.cursorRing.material as THREE.MeshBasicMaterial).opacity = 0.78;
+    }
+
+    // Live firing-arc / range visualizer: selected unit > hovered unit > placement brush preview
+    if (this.selectedUnit) {
+      this.showSelectedRangeArc();
+    } else if (hovered?.selectable && this.brush.tool !== 'erase') {
+      const u = hovered.selectable;
+      this.rangeArcOverlay.show({
+        x: u.x,
+        y: Math.max(0.5, this.terrain.getTerrainHeight(u.x, u.z)),
+        z: u.z,
+        heading: u.heading,
+        range: u.range,
+        yawHalfArcDeg: u.yawHalfArcDeg,
+        colorHex: u.yawHalfArcDeg < 180 ? 0xfbbf24 : 0x38bdf8,
+      });
+    } else if (this.brush.tool === 'battery') {
+      const arc = getLandUnitRangeAndArc('coastal_battery', { modelId: this.brush.batteryModelId });
+      this.rangeArcOverlay.show({
+        x: worldPos.x,
+        y: Math.max(0.5, y - 2.5),
+        z: worldPos.z,
+        heading: THREE.MathUtils.degToRad(this.brush.placementHeadingDeg),
+        range: arc.range,
+        yawHalfArcDeg: arc.yawHalfArcDeg,
+        colorHex: arc.yawHalfArcDeg < 180 ? 0xfbbf24 : 0x38bdf8,
+      });
+    } else if (this.brush.tool === 'fortification' && this.brush.fortType !== 'trench' && this.brush.fortPlaceMode !== 'contour') {
+      const arc = getLandUnitRangeAndArc(this.brush.fortType, { modelId: this.brush.aaModelId });
+      this.rangeArcOverlay.show({
+        x: worldPos.x,
+        y: Math.max(0.5, y - 2.5),
+        z: worldPos.z,
+        heading: THREE.MathUtils.degToRad(this.brush.placementHeadingDeg),
+        range: arc.range,
+        yawHalfArcDeg: arc.yawHalfArcDeg,
+        colorHex: arc.yawHalfArcDeg < 180 ? 0xfbbf24 : 0x38bdf8,
+      });
+    } else if (this.brush.tool === 'garrison') {
+      const arc = getLandUnitRangeAndArc(this.brush.groundType, {
+        modelId: this.brush.groundType === 'tank' ? this.brush.tankModelId : this.brush.artModelId,
+        weapon: this.brush.infantryWeapon,
+      });
+      this.rangeArcOverlay.show({
+        x: worldPos.x,
+        y: Math.max(0.5, y - 2.5),
+        z: worldPos.z,
+        heading: THREE.MathUtils.degToRad(this.brush.placementHeadingDeg),
+        range: arc.range,
+        yawHalfArcDeg: arc.yawHalfArcDeg,
+        colorHex: 0x38bdf8,
+      });
+    } else if (this.brush.tool === 'preset_ship') {
+      this.rangeArcOverlay.show({
+        x: worldPos.x,
+        y: 1.0,
+        z: worldPos.z,
+        heading: THREE.MathUtils.degToRad(this.brush.placementHeadingDeg),
+        range: getShipDisplayRange(this.brush.presetShipClassId),
+        yawHalfArcDeg: 180,
+        colorHex: 0x38bdf8,
+      });
+    } else {
+      this.rangeArcOverlay.hide();
+    }
+
     this.cursorRing.scale.setScalar(scale);
     (this.cursorRing.material as THREE.MeshBasicMaterial).color.setHex(color);
 
@@ -1371,6 +2205,7 @@ export class SandboxEditor {
     addDeployZonePreview(zones.teamB, 0x38bdf8);
 
     // Render persistent preset ships placed on the map
+    this.presetShipMeshes = [];
     if (this.map.presetShips && this.map.presetShips.length > 0) {
       for (const ps of this.map.presetShips) {
         const col = ps.fleet === 'teamA' ? 0xff6b4a : 0x38bdf8;
@@ -1393,6 +2228,7 @@ export class SandboxEditor {
         arrow.rotation.x = Math.PI / 2;
         arrow.position.set(0, 8, len * 0.5 + 24);
         g.add(arrow);
+        this.presetShipMeshes.push(g);
         this.overlayGroup.add(g);
       }
     }
@@ -1445,9 +2281,34 @@ export class SandboxEditor {
    * Executes a left-click placement or deletion at world (x, z). Returns a status message for toast/log.
    */
   public applyClick(worldPos: THREE.Vector3, shiftKey = false): string {
+    this.lastClickMutated = true;
     const x = Math.round(worldPos.x);
     const z = Math.round(worldPos.z);
     const b = this.brush;
+
+    // Clicking on ANY hover-highlighted existing unit selects it immediately (exact same radius as hover highlight -> never overlaps!)
+    if (
+      b.tool !== 'erase' &&
+      b.tool !== 'island' &&
+      b.tool !== 'spawn_red' &&
+      b.tool !== 'spawn_blue' &&
+      !this.isFreehandTrenchMode() &&
+      !this.isContourModeActive()
+    ) {
+      const hitUnit = this.findHoverableUnitAt(x, z);
+      if (hitUnit?.selectable) {
+        this.lastClickMutated = false;
+        this.selectedUnit = hitUnit.selectable;
+        this.brush.placementHeadingDeg = Math.round(((THREE.MathUtils.radToDeg(hitUnit.selectable.heading) % 360) + 360) % 360);
+        this.showSelectedRangeArc();
+        const detail =
+          hitUnit.selectable.detailText ??
+          (hitUnit.selectable.yawHalfArcDeg < 180
+            ? `射程 ${hitUnit.selectable.range}m · 射界 ±${hitUnit.selectable.yawHalfArcDeg}°`
+            : `射程 ${hitUnit.selectable.range}m`);
+        return `${hitUnit.selectable.label} · ${detail}`;
+      }
+    }
 
     if (b.tool === 'spawn_red') {
       const w = Math.max(600, Math.round(b.spawnDeployWidthA || DEFAULT_DEPLOY_SIZE.width));
@@ -1458,6 +2319,7 @@ export class SandboxEditor {
         return '部署区域不可重叠';
       }
       if (!this.map.fleetSpawns) this.map.fleetSpawns = {};
+      this.pushUndoSnapshot();
       this.map.fleetSpawns.teamA = { x, z, heading: 0, deployWidth: w, deployDepth: d };
       this.saveMap();
       this.rebuildSpawnMarkers();
@@ -1473,6 +2335,7 @@ export class SandboxEditor {
         return '部署区域不可重叠';
       }
       if (!this.map.fleetSpawns) this.map.fleetSpawns = {};
+      this.pushUndoSnapshot();
       this.map.fleetSpawns.teamB = { x, z, heading: Math.PI, deployWidth: w, deployDepth: d };
       this.saveMap();
       this.rebuildSpawnMarkers();
@@ -1484,8 +2347,10 @@ export class SandboxEditor {
         return '预设舰船需放置在海域';
       }
       if (!this.map.presetShips) this.map.presetShips = [];
+      this.pushUndoSnapshot();
       const meta = SHIP_CATALOG.find((s) => s.classId === b.presetShipClassId);
-      const heading = b.fleet === 'teamA' ? Math.PI * 0.5 : -Math.PI * 0.5;
+      const heading = THREE.MathUtils.degToRad(b.placementHeadingDeg);
+      const idx = this.map.presetShips.length;
       this.map.presetShips.push({
         id: `ps-${this.nextItemId++}`,
         fleet: b.fleet,
@@ -1494,6 +2359,18 @@ export class SandboxEditor {
         z,
         heading,
       });
+      this.selectedUnit = {
+        kind: 'preset_ship',
+        index: idx,
+        label: meta?.nameCn ?? b.presetShipClassId,
+        x,
+        z,
+        heading,
+        range: getShipDisplayRange(b.presetShipClassId),
+        yawHalfArcDeg: 180,
+      };
+      this.showSelectedRangeArc();
+      this.saveMap();
       this.rebuildSpawnMarkers();
       return `已放置${b.fleet === 'teamA' ? '红方' : '蓝方'}预设舰船：${meta?.nameCn ?? b.presetShipClassId}`;
     }
@@ -1507,9 +2384,11 @@ export class SandboxEditor {
         const dx = x - nearby.x;
         const dz = z - nearby.z;
         if (Math.hypot(dx, dz) < 160) {
+          this.lastClickMutated = false;
           this.selectIsland(nearby);
-          return `已选中 ${nearby.name}（调整左侧参数可实时改变地形）`;
+          return `已选中 ${nearby.name}`;
         }
+        this.pushUndoSnapshot();
         nearby.peaks.push({
           dx,
           dz,
@@ -1535,7 +2414,7 @@ export class SandboxEditor {
             seed: Math.round(b.islandSeed) || 1945,
             beachHeadingDeg: Math.round(b.islandBeachHeadingDeg),
             beachCount: b.islandBeachCount,
-            beachWidthDeg: Math.max(18, Math.min(48, Math.round(b.islandBeachWidthDeg))),
+            beachWidthDeg: Math.max(15, Math.min(60, Math.round(b.islandBeachWidthDeg))),
             cliffRatio: Math.max(0, Math.min(100, Math.round(b.islandCliffRatio))),
             reefCoverage: Math.max(0, Math.min(100, Math.round(b.islandReefCoverage))),
           },
@@ -1557,6 +2436,7 @@ export class SandboxEditor {
           capturePoints: [],
           initialGarrison: [],
         };
+        this.pushUndoSnapshot();
         this.map.islands.push(newIsl);
         this.selectedIslandId = newIsl.id;
         this.map.isAmphibious = true;
@@ -1588,8 +2468,12 @@ export class SandboxEditor {
       }
 
       // 2. Filtered Click Erase (strictly matches `b.eraseTarget` and picks the closest item within tight radius)
+      const beforeEraseSnap = JSON.stringify(this.map);
       const removed = this.eraseNearestMatchingAt(x, z, b.eraseTarget);
       if (removed) {
+        this.pushUndoSnapshot(beforeEraseSnap);
+        this.selectedUnit = null;
+        this.rangeArcOverlay.hide();
         this.saveMap();
         this.rebuildSpawnMarkers();
         return `已删除 ${removed}`;
@@ -1608,31 +2492,49 @@ export class SandboxEditor {
     }
 
     // All remaining tools live on an island (auto-creates a host island if clicked on open water!)
+    const beforePlaceSnap = JSON.stringify(this.map);
     const isl = this.findOrCreateHostIsland(x, z);
     this.map.isAmphibious = true;
 
     if (b.tool === 'battery') {
+      this.pushUndoSnapshot(beforePlaceSnap);
       const cbSpec = COASTAL_BATTERY_CATALOG[b.batteryModelId] ?? COASTAL_BATTERY_CATALOG.de_m272_150;
       const label = `${b.fleet === 'teamA' ? '红方' : '蓝方'} ${cbSpec.nameCn}`;
-      // Orient casemate outward from island center toward sea (downhill)
-      const outwardHeading = Math.atan2(x - isl.x, z - isl.z);
+      const heading = THREE.MathUtils.degToRad(b.placementHeadingDeg);
+      const idx = isl.coastalBatteries.length;
+      const newId = `sb-cb-${this.nextItemId++}`;
       isl.coastalBatteries.push({
-        id: `sb-cb-${this.nextItemId++}`,
+        id: newId,
         label,
         modelId: cbSpec.id,
         x,
         z,
-        heading: outwardHeading,
+        heading,
         caliberMm: cbSpec.caliberMm,
         range: cbSpec.range,
         reloadTime: cbSpec.reloadTime,
         fleet: b.fleet,
       });
+      this.selectedUnit = {
+        kind: 'battery',
+        id: newId,
+        islandId: isl.id,
+        index: idx,
+        label,
+        detailText: `${cbSpec.caliberMm}mm · 射程 ${cbSpec.range}m · ${cbSpec.yawHalfArcDeg < 180 ? `射界 ±${cbSpec.yawHalfArcDeg}°` : '360°'}`,
+        x,
+        z,
+        heading,
+        range: cbSpec.range,
+        yawHalfArcDeg: cbSpec.yawHalfArcDeg,
+      };
+      this.showSelectedRangeArc();
       this.saveMap();
       return `已放置 ${label}（射程 ${cbSpec.range}m · $${cbSpec.cost}）`;
     }
 
     if (b.tool === 'airfield') {
+      this.pushUndoSnapshot(beforePlaceSnap);
       if (!isl.airfields) isl.airfields = [];
       const cap = Math.max(6, Math.min(150, Math.round(b.airfieldCapacity || DEFAULT_AIRFIELD_CAPACITY)));
       const clampedLoadout = clampLoadoutToCapacity(b.airfieldLoadout, cap);
@@ -1660,16 +2562,34 @@ export class SandboxEditor {
         fighterReserve: fCnt,
         fleet: b.fleet,
       };
+      const afIdx = isl.airfields.length;
       isl.airfields.push(afSpec);
+      this.selectedUnit = {
+        kind: 'airfield',
+        id: afSpec.id,
+        islandId: isl.id,
+        index: afIdx,
+        label: afSpec.label,
+        detailText: `机库 ${totalPlanes}/${cap} 架`,
+        x,
+        z,
+        heading: afSpec.heading,
+        range: 3600,
+        yawHalfArcDeg: 180,
+      };
+      this.showSelectedRangeArc();
       this.saveMap();
       return `已放置 ${afSpec.label}（机库 ${totalPlanes}/${cap} 架）`;
     }
 
     if (b.tool === 'capture_point') {
+      this.pushUndoSnapshot(beforePlaceSnap);
       const totalCPs = this.map.islands.reduce((sum, i) => sum + (i.capturePoints?.length ?? 0), 0);
       const code = String.fromCharCode(65 + (totalCPs % 26));
+      const cpIdx = isl.capturePoints.length;
+      const newCpId = `sb-cp-${this.nextItemId++}`;
       isl.capturePoints.push({
-        id: `sb-cp-${this.nextItemId++}`,
+        id: newCpId,
         code,
         name: `战略据点 ${code}`,
         x,
@@ -1677,6 +2597,21 @@ export class SandboxEditor {
         radius: b.captureRadius,
         initialOwner: b.captureOwner,
       });
+      const ownLbl = b.captureOwner === 'teamA' ? '红方' : b.captureOwner === 'teamB' ? '蓝方' : '中立';
+      this.selectedUnit = {
+        kind: 'capture_point',
+        id: newCpId,
+        islandId: isl.id,
+        index: cpIdx,
+        label: `据点 [${code}]`,
+        detailText: `${ownLbl} · 占领半径 ${b.captureRadius}m`,
+        x,
+        z,
+        heading: 0,
+        range: b.captureRadius,
+        yawHalfArcDeg: 180,
+      };
+      this.showSelectedRangeArc();
       this.saveMap();
       return `🚩 已放置夺旗据点 [${code}]（半径 ${b.captureRadius}m）`;
     }
@@ -1720,6 +2655,7 @@ export class SandboxEditor {
           if (res.lines.length === 0) {
             return '当前位置未提取到有效等高线战壕';
           }
+          this.pushUndoSnapshot(beforePlaceSnap);
 
           let totalMeters = 0;
           let totalMerged = 0;
@@ -1781,6 +2717,7 @@ export class SandboxEditor {
         if (res.points.length === 0) {
           return '当前位置未提取到有效等高线点位';
         }
+        this.pushUndoSnapshot(beforePlaceSnap);
 
         for (const pt of res.points) {
           isl.fortifications.push({
@@ -1806,22 +2743,42 @@ export class SandboxEditor {
         return this.addFreehandControlPoint(worldPos);
       }
 
+      this.pushUndoSnapshot(beforePlaceSnap);
+      const heading = THREE.MathUtils.degToRad(b.placementHeadingDeg);
+      const idx = isl.fortifications.length;
+      const newFtId = `sb-ft-${this.nextItemId++}`;
       isl.fortifications.push({
-        id: `sb-ft-${this.nextItemId++}`,
+        id: newFtId,
         label: baseName,
         type: b.fortType,
         modelId: b.fortType === 'aa_fort' ? b.aaModelId : undefined,
         x,
         z,
-        heading: Math.atan2(isl.x - x, isl.z - z) + Math.PI,
+        heading,
         length: 72,
         fleet: b.fleet,
       });
+      const arc = getLandUnitRangeAndArc(b.fortType, { modelId: b.aaModelId });
+      this.selectedUnit = {
+        kind: 'fort',
+        id: newFtId,
+        islandId: isl.id,
+        index: idx,
+        label: baseName,
+        detailText: `射程 ${arc.range}m · ${arc.yawHalfArcDeg < 180 ? `射界 ±${arc.yawHalfArcDeg}°` : '360°'}`,
+        x,
+        z,
+        heading,
+        range: arc.range,
+        yawHalfArcDeg: arc.yawHalfArcDeg,
+      };
+      this.showSelectedRangeArc();
       this.saveMap();
       return `已放置 ${baseName}`;
     }
 
     if (b.tool === 'garrison') {
+      this.pushUndoSnapshot(beforePlaceSnap);
       const wMap: Record<InfantryWeaponType, string> = {
         mg: '重机枪班',
         flamethrower: '喷火工兵班',
@@ -1834,6 +2791,8 @@ export class SandboxEditor {
           : b.groundType === 'artillery'
           ? `${b.fleet === 'teamA' ? '红方' : '蓝方'}${ARTILLERY_CATALOG[b.artModelId].nameCn}`
           : `${b.fleet === 'teamA' ? '红方' : '蓝方'}${wMap[b.infantryWeapon]}`;
+      const heading = THREE.MathUtils.degToRad(b.placementHeadingDeg);
+      const idx = isl.initialGarrison.length;
       isl.initialGarrison.push({
         type: b.groundType,
         weapon: b.groundType === 'infantry' ? b.infantryWeapon : undefined,
@@ -1848,8 +2807,24 @@ export class SandboxEditor {
         label,
         fleet: b.fleet,
       });
+      const arc = getLandUnitRangeAndArc(b.groundType, {
+        modelId: b.groundType === 'tank' ? b.tankModelId : b.artModelId,
+        weapon: b.infantryWeapon,
+      });
+      this.selectedUnit = {
+        kind: 'garrison',
+        islandId: isl.id,
+        index: idx,
+        label,
+        x,
+        z,
+        heading,
+        range: arc.range,
+        yawHalfArcDeg: arc.yawHalfArcDeg,
+      };
+      this.showSelectedRangeArc();
       this.saveMap();
-      return `🪖 已部署 ${label}`;
+      return `已部署 ${label}`;
     }
 
     return '';
