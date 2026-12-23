@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import {
   AAEmplacement,
   AATierSummary,
+  AircraftLoadoutEntry,
+  AircraftModelId,
+  AircraftRoleType,
   BattleLogEntry,
   FleetSide,
   HitOutcome,
@@ -14,6 +17,7 @@ import {
   TurretRuntime,
   WeaponCategory,
 } from '../types';
+import { getAircraftModel } from '../config/aircraft';
 import { buildHistoricalShipModel, BuiltShipModel } from '../models/ShipModelBuilder';
 import { normalizeAngle, Projectile, solveBallisticSolution } from './Ballistics';
 import { NeighborShipObstacle, ShipNavigationAI } from './ShipAI';
@@ -22,6 +26,7 @@ import { IslandObstacle } from '../scene/IslandTerrain';
 import { CoastalThreatInfo, GroundTargetInfo } from './AmphibiousSystem';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import { ShipDamageModel } from './DamageModel';
+import { UnitControlState } from './UnitControlState';
 
 export interface HitResult {
   hit: boolean;
@@ -84,6 +89,14 @@ export class Battleship {
   public diveBomberReserve = 0;
   public torpBomberReserve = 0;
   public fighterReserve = 0;
+  public carrierStock: AircraftLoadoutEntry[] = [];
+  private initialCarrierStock: AircraftLoadoutEntry[] = [];
+  public hasCustomCarrierStock = false;
+  private stockDrawCursor: Record<AircraftRoleType, number> = {
+    fighter: 0,
+    dive_bomber: 0,
+    torp_bomber: 0,
+  };
   public launchTimer = 0;
   public fighterLaunchTimer = 0;
   public nextWaveRole: 'dive_bomber' | 'torp_bomber' = 'dive_bomber';
@@ -97,9 +110,43 @@ export class Battleship {
   // Per-turret longitudinal aim offset along enemy hull axis so salvos naturally disperse bow-to-stern!
   private turretAimOffsetZ = new Map<string, number>();
 
-  // Manual RTS Command Orders (used in Sandbox RTS & PVP RTS modes!)
-  public rtsMoveTarget: THREE.Vector3 | null = null;
-  public rtsAttackTargetId: string | null = null;
+  // Unified 3-state AI / Manual control state machine (AI_AUTO / MANUAL_TEMP / MANUAL_LOCKED)
+  public readonly controlState = new UnitControlState('AI_AUTO');
+  /** Pending player-issued carrier air strike target (via G hotkey or RTS bar) */
+  public pendingAirStrikeOrder: {
+    shipId?: string;
+    groundPos?: THREE.Vector3;
+    label?: string;
+  } | null = null;
+
+  public get rtsMoveTarget(): THREE.Vector3 | null {
+    const wp = this.controlState.getCurrentWaypoint();
+    return wp ? new THREE.Vector3(wp.x, 0, wp.z) : null;
+  }
+
+  public set rtsMoveTarget(val: THREE.Vector3 | null) {
+    if (!val) {
+      this.controlState.waypoints = [];
+      this.controlState.desiredFinalHeading = null;
+      if (!this.controlState.attackTargetId && this.controlState.mode === 'MANUAL_TEMP') {
+        this.controlState.mode = 'AI_AUTO';
+      }
+    } else {
+      this.controlState.issueMoveOrder({ x: val.x, z: val.z }, false);
+    }
+  }
+
+  public get rtsAttackTargetId(): string | null {
+    return this.controlState.attackTargetId;
+  }
+
+  public set rtsAttackTargetId(val: string | null) {
+    if (!val) {
+      this.controlState.onAttackTargetLost();
+    } else {
+      this.controlState.issueAttackOrder(val, false);
+    }
+  }
 
   // Gunnery ranging bonus (0..0.30)
   private rangingBonus = 0;
@@ -397,9 +444,114 @@ export class Battleship {
     return { maxRange, maxCaliberMm };
   }
 
-  public recoverAircraft(role: 'fighter' | 'dive_bomber' | 'torp_bomber' = 'dive_bomber'): void {
+  public setCustomAircraftLoadout(loadout: AircraftLoadoutEntry[]): void {
+    const aw = this.config.airWing;
+    if (!aw) return;
+    const merged = new Map<AircraftModelId, number>();
+    for (const item of loadout) {
+      if (!item || item.count <= 0) continue;
+      merged.set(item.modelId, (merged.get(item.modelId) ?? 0) + Math.floor(item.count));
+    }
+    this.carrierStock = Array.from(merged.entries()).map(([modelId, count]) => ({ modelId, count }));
+    this.initialCarrierStock = this.carrierStock.map((e) => ({ ...e }));
+    this.hasCustomCarrierStock = true;
+    this.stockDrawCursor = { fighter: 0, dive_bomber: 0, torp_bomber: 0 };
+
+    // Sync primary role display labels from stock models
+    let firstF: AircraftModelId | undefined;
+    let firstD: AircraftModelId | undefined;
+    let firstT: AircraftModelId | undefined;
+    for (const item of this.carrierStock) {
+      const m = getAircraftModel(item.modelId);
+      if (m.role === 'fighter' && !firstF) {
+        firstF = m.id;
+        aw.fighterModelId = m.id;
+        aw.fighterName = m.nameCn;
+      } else if (m.role === 'dive_bomber' && !firstD) {
+        firstD = m.id;
+        aw.diveBomberModelId = m.id;
+        aw.diveBomberName = m.nameCn;
+      } else if (m.role === 'torp_bomber' && !firstT) {
+        firstT = m.id;
+        aw.torpBomberModelId = m.id;
+        aw.torpBomberName = m.nameCn;
+      }
+    }
+    this.syncReservesFromCarrierStock();
+    aw.fighterReserve = this.fighterReserve;
+    aw.diveBomberReserve = this.diveBomberReserve;
+    aw.torpBomberReserve = this.torpBomberReserve;
+    aw.totalAircraft = this.aircraftReserve;
+  }
+
+  private syncReservesFromCarrierStock(): void {
+    let f = 0;
+    let d = 0;
+    let t = 0;
+    for (const item of this.carrierStock) {
+      if (item.count <= 0) continue;
+      const role = getAircraftModel(item.modelId).role;
+      if (role === 'fighter') f += item.count;
+      else if (role === 'dive_bomber') d += item.count;
+      else t += item.count;
+    }
+    this.fighterReserve = f;
+    this.diveBomberReserve = d;
+    this.torpBomberReserve = t;
+    this.aircraftReserve = d + t;
+  }
+
+  /**
+   * Draws up to `count` concrete aircraft models of `role` from this carrier's configured hangar stock.
+   * When custom stock is active, decrements exact per-model inventory and syncs role reserve counters.
+   */
+  public drawStockForRole(role: AircraftRoleType, count: number): AircraftModelId[] {
+    if (!this.hasCustomCarrierStock || count <= 0) return [];
+    const matching = this.carrierStock.filter(
+      (e) => e.count > 0 && getAircraftModel(e.modelId).role === role
+    );
+    if (matching.length === 0) return [];
+    const drawn: AircraftModelId[] = [];
+    let cursor = this.stockDrawCursor[role] % matching.length;
+    while (drawn.length < count) {
+      let pickedAny = false;
+      for (let step = 0; step < matching.length; step++) {
+        const entry = matching[(cursor + step) % matching.length];
+        if (entry.count > 0) {
+          entry.count--;
+          drawn.push(entry.modelId);
+          cursor = (cursor + step + 1) % matching.length;
+          pickedAny = true;
+          break;
+        }
+      }
+      if (!pickedAny) break;
+    }
+    this.stockDrawCursor[role] = cursor;
+    this.syncReservesFromCarrierStock();
+    return drawn;
+  }
+
+  public recoverAircraft(
+    role: AircraftRoleType = 'dive_bomber',
+    modelId?: AircraftModelId
+  ): void {
     const aw = this.config.airWing;
     if (!aw || this.isSinking()) return;
+    if (this.hasCustomCarrierStock) {
+      const targetInit =
+        (modelId ? this.initialCarrierStock.find((e) => e.modelId === modelId) : undefined) ??
+        this.initialCarrierStock.find((e) => getAircraftModel(e.modelId).role === role);
+      if (!targetInit) return;
+      const cur = this.carrierStock.find((e) => e.modelId === targetInit.modelId);
+      if (cur) {
+        if (cur.count < targetInit.count) cur.count++;
+      } else {
+        this.carrierStock.push({ modelId: targetInit.modelId, count: 1 });
+      }
+      this.syncReservesFromCarrierStock();
+      return;
+    }
     if (role === 'fighter') {
       if (this.fighterReserve < aw.fighterReserve) {
         this.fighterReserve++;
@@ -419,42 +571,61 @@ export class Battleship {
   public tryLaunchFighterCAP(
     dt: number,
     activeFighters: number
-  ): number {
+  ): { count: number; modelIds?: AircraftModelId[] } {
     const aw = this.config.airWing;
-    if (!aw || this.statusState !== 'combat') return 0;
-    if (this.flightDeckBlocked || this.fighterReserve <= 0) return 0;
+    if (!aw || this.statusState !== 'combat') return { count: 0 };
+    if (this.flightDeckBlocked || this.fighterReserve <= 0) return { count: 0 };
     // Keep up to 6 CAP fighters aloft per carrier (Finger-Four + reinforcement pair)
-    if (activeFighters >= 6) return 0;
+    if (activeFighters >= 6) return { count: 0 };
 
     this.fighterLaunchTimer -= dt;
-    if (this.fighterLaunchTimer > 0) return 0;
+    if (this.fighterLaunchTimer > 0) return { count: 0 };
 
-    const count = Math.min(4, this.fighterReserve, 6 - activeFighters);
-    if (count <= 0) return 0;
+    const desired = Math.min(4, this.fighterReserve, 6 - activeFighters);
+    if (desired <= 0) return { count: 0 };
 
-    this.fighterReserve -= count;
+    let count = desired;
+    let modelIds: AircraftModelId[] | undefined;
+    if (this.hasCustomCarrierStock) {
+      modelIds = this.drawStockForRole('fighter', desired);
+      count = modelIds.length;
+      if (count <= 0) return { count: 0 };
+    } else {
+      this.fighterReserve -= count;
+    }
     this.stats.planesLaunched += count;
     this.fighterLaunchTimer = 24.0;
-    return count;
+    return { count, modelIds };
   }
 
   /**
    * Launches escort fighters directly alongside a carrier strike squadron.
    * Allows higher airborne fighter cap (up to 10) so fleet CAP + strike escort coexist!
    */
-  public tryLaunchEscortFighters(activeFighters: number, desiredCount = 3): number {
+  public tryLaunchEscortFighters(
+    activeFighters: number,
+    desiredCount = 3
+  ): { count: number; modelIds?: AircraftModelId[] } {
     const aw = this.config.airWing;
-    if (!aw || this.statusState !== 'combat') return 0;
-    if (this.flightDeckBlocked || this.fighterReserve <= 0) return 0;
+    if (!aw || this.statusState !== 'combat') return { count: 0 };
+    if (this.flightDeckBlocked || this.fighterReserve <= 0) return { count: 0 };
     const maxTotalFighters = 10;
-    if (activeFighters >= maxTotalFighters) return 0;
+    if (activeFighters >= maxTotalFighters) return { count: 0 };
 
-    const count = Math.min(desiredCount, this.fighterReserve, maxTotalFighters - activeFighters);
-    if (count <= 0) return 0;
+    const desired = Math.min(desiredCount, this.fighterReserve, maxTotalFighters - activeFighters);
+    if (desired <= 0) return { count: 0 };
 
-    this.fighterReserve -= count;
+    let count = desired;
+    let modelIds: AircraftModelId[] | undefined;
+    if (this.hasCustomCarrierStock) {
+      modelIds = this.drawStockForRole('fighter', desired);
+      count = modelIds.length;
+      if (count <= 0) return { count: 0 };
+    } else {
+      this.fighterReserve -= count;
+    }
     this.stats.planesLaunched += count;
-    return count;
+    return { count, modelIds };
   }
 
   private buildDistributedAABattery(): ShipAABatteryState {
@@ -695,7 +866,7 @@ export class Battleship {
     dt: number,
     target: Battleship | null,
     activeAirborne: number
-  ): { role: 'dive_bomber' | 'torp_bomber'; count: number } | null {
+  ): { role: 'dive_bomber' | 'torp_bomber'; count: number; modelIds?: AircraftModelId[] } | null {
     const aw = this.config.airWing;
     if (!aw || this.statusState !== 'combat') return null;
 
@@ -725,17 +896,25 @@ export class Battleship {
     if (role === 'torp_bomber' && this.torpBomberReserve <= 0) role = 'dive_bomber';
 
     const avail = role === 'dive_bomber' ? this.diveBomberReserve : this.torpBomberReserve;
-    const count = Math.min(aw.squadronSize, avail);
-    if (count <= 0) return null;
+    const desired = Math.min(aw.squadronSize, avail);
+    if (desired <= 0) return null;
 
-    if (role === 'dive_bomber') this.diveBomberReserve -= count;
-    else this.torpBomberReserve -= count;
-    this.aircraftReserve = this.diveBomberReserve + this.torpBomberReserve;
+    let count = desired;
+    let modelIds: AircraftModelId[] | undefined;
+    if (this.hasCustomCarrierStock) {
+      modelIds = this.drawStockForRole(role, desired);
+      count = modelIds.length;
+      if (count <= 0) return null;
+    } else {
+      if (role === 'dive_bomber') this.diveBomberReserve -= count;
+      else this.torpBomberReserve -= count;
+      this.aircraftReserve = this.diveBomberReserve + this.torpBomberReserve;
+    }
 
     this.stats.planesLaunched += count;
     this.launchTimer = aw.launchCooldownSec * (0.92 + Math.random() * 0.16);
     this.nextWaveRole = role === 'dive_bomber' ? 'torp_bomber' : 'dive_bomber';
-    return { role, count };
+    return { role, count, modelIds };
   }
 
   public update(
@@ -855,17 +1034,31 @@ export class Battleship {
       : coastalThreat?.islandCenter ?? null;
     const navTargetVel = enemy ? enemy.velocity : new THREE.Vector3();
 
-    if (this.statusState === 'combat' && (navTargetPos || this.rtsMoveTarget)) {
-      // Clear arrived RTS waypoint automatically once within 95m
-      if (this.rtsMoveTarget) {
+    const activeWpNode = this.controlState.getCurrentWaypoint();
+    if (
+      this.statusState === 'combat' &&
+      (navTargetPos || activeWpNode || this.controlState.mode === 'MANUAL_LOCKED')
+    ) {
+      // Advance waypoint queue automatically once within 95m; auto-return MANUAL_TEMP -> AI_AUTO when finished
+      if (activeWpNode) {
         const wpDist = Math.hypot(
-          this.rtsMoveTarget.x - this.position.x,
-          this.rtsMoveTarget.z - this.position.z
+          activeWpNode.x - this.position.x,
+          activeWpNode.z - this.position.z
         );
         if (wpDist < 95) {
-          this.rtsMoveTarget = null;
+          const returnedToAI = this.controlState.onWaypointReached();
+          if (returnedToAI) {
+            onLog({
+              time: battleTime,
+              fleet: this.config.fleet,
+              severity: 'info',
+              text: `📡 ${this.config.nameCn} 已抵达预定海域，转入自主作战`,
+            });
+          }
         }
       }
+      const curWp = this.controlState.getCurrentWaypoint();
+      const curWpVec = curWp ? new THREE.Vector3(curWp.x, 0, curWp.z) : null;
       const gunCap = this.getMainGunCapability();
       const shoreAssaultContext =
         !enemy && coastalThreat?.hasEnemyIsland
@@ -883,19 +1076,23 @@ export class Battleship {
         this.position,
         this.velocity,
         this.heading,
-        navTargetPos ?? this.rtsMoveTarget ?? this.position,
+        navTargetPos ?? curWpVec ?? this.position,
         navTargetVel,
         buoyancyRatio,
         allShips,
         shoreAssaultContext ? undefined : fleetOrder,
         islands,
         shoreAssaultContext,
-        this.rtsMoveTarget
+        curWpVec,
+        this.controlState.mode,
+        this.controlState.desiredFinalHeading
       );
       this.targetRudder = helm.targetRudder;
       this.targetThrottle = helm.targetThrottle;
       this.tacticalState =
-        this.rtsAttackTargetId && !this.rtsMoveTarget ? 'RTS 集火目标' : helm.tacticalState;
+        this.controlState.attackTargetId && !curWpVec
+          ? '集火炮击'
+          : helm.tacticalState;
     } else {
       // Mission-killed ship loses helm control and drifts to a gradual halt via water drag
       this.targetRudder = 0;
@@ -966,25 +1163,54 @@ export class Battleship {
     }
 
     // 4. Fire Control, Strict Range Check, Turret Traverse & Firing
-    // Ships engage enemy warships OR deliver Naval Gunfire Support against enemy coastal bunkers/airfields/troops!
+    // Ships engage enemy warships, enemy amphibious landing ships/craft, OR coastal bunkers/airfields/troops!
     const canFireAtShip = enemy !== null && !enemy.isSinking();
-    if (this.statusState === 'combat' && canFireAtShip) {
-      this.rangingBonus = Math.min(0.30, this.rangingBonus + dt * 0.0042);
-      const targetCenter = enemy.position.clone().add(new THREE.Vector3(0, enemy.config.freeboard * 0.55, 0));
-      this.updateTurretsAndFire(
-        dt,
-        targetCenter,
-        enemy.velocity,
-        false,
-        events.firedShells,
-        enemy.heading,
-        enemy.config.length,
-        enemy.config.freeboard
-      );
-    } else if (this.statusState === 'combat' && groundTarget) {
-      this.rangingBonus = Math.min(0.30, this.rangingBonus + dt * 0.0042);
-      const elevatedAim = groundTarget.position.clone().add(new THREE.Vector3(0, 3.5, 0));
-      this.updateTurretsAndFire(dt, elevatedAim, new THREE.Vector3(), true, events.firedShells);
+    if (this.statusState === 'combat' && (canFireAtShip || groundTarget)) {
+      const maxGunRange = this.getMainGunCapability().maxRange;
+      const enemyDist = canFireAtShip ? this.position.distanceTo(enemy!.position) : Infinity;
+      const groundDist = groundTarget ? this.position.distanceTo(groundTarget.position) : Infinity;
+      const enemyInGunRange = canFireAtShip && maxGunRange > 0 && enemyDist <= maxGunRange * 1.02;
+      const groundInGunRange = groundTarget !== null && maxGunRange > 0 && groundDist <= maxGunRange * 1.02;
+      const manualLockedOnEnemy =
+        canFireAtShip && this.controlState.attackTargetId === enemy!.config.id;
+      const preferSurfaceAmphib =
+        groundInGunRange &&
+        !!groundTarget?.isNavalSurface &&
+        !manualLockedOnEnemy &&
+        (!enemyInGunRange || groundDist < enemyDist * 0.92);
+      const fireAtGroundOrAmphib =
+        groundTarget !== null &&
+        (!canFireAtShip || (!enemyInGunRange && groundInGunRange) || preferSurfaceAmphib);
+
+      if (fireAtGroundOrAmphib && groundTarget) {
+        this.rangingBonus = Math.min(0.30, this.rangingBonus + dt * 0.0042);
+        const isAmphibSurface = !!groundTarget.isNavalSurface;
+        const aimHeight = isAmphibSurface ? (groundTarget.freeboard ?? 6) * 0.55 : 3.5;
+        const elevatedAim = groundTarget.position.clone().add(new THREE.Vector3(0, aimHeight, 0));
+        this.updateTurretsAndFire(
+          dt,
+          elevatedAim,
+          groundTarget.velocity ?? new THREE.Vector3(),
+          !isAmphibSurface,
+          events.firedShells,
+          groundTarget.heading ?? 0,
+          groundTarget.length ?? 0,
+          groundTarget.freeboard ?? 8
+        );
+      } else if (canFireAtShip && enemy) {
+        this.rangingBonus = Math.min(0.30, this.rangingBonus + dt * 0.0042);
+        const targetCenter = enemy.position.clone().add(new THREE.Vector3(0, enemy.config.freeboard * 0.55, 0));
+        this.updateTurretsAndFire(
+          dt,
+          targetCenter,
+          enemy.velocity,
+          false,
+          events.firedShells,
+          enemy.heading,
+          enemy.config.length,
+          enemy.config.freeboard
+        );
+      }
     }
 
     return events;

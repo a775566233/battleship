@@ -5,6 +5,7 @@ import { ShipCategory } from '../types';
 import { FleetFormationOrder } from './FleetCommander';
 import { IslandObstacle } from '../scene/IslandTerrain';
 import { CoastalThreatInfo } from './AmphibiousSystem';
+import { UnitControlMode } from './UnitControlState';
 
 export interface HelmCommand {
   targetRudder: number;
@@ -80,7 +81,9 @@ export class ShipNavigationAI {
       mainGunMaxRange: number;
       mainGunCaliberMm: number;
     },
-    manualWaypoint?: THREE.Vector3 | null
+    manualWaypoint?: THREE.Vector3 | null,
+    controlMode: UnitControlMode = 'AI_AUTO',
+    desiredFinalHeading: number | null = null
   ): HelmCommand {
     this.phaseTimer += dt;
     this.weavePhase += dt * (this.category === 'DD' || this.category === 'TB' ? 0.25 : 0.14);
@@ -98,14 +101,33 @@ export class ShipNavigationAI {
     const maxCombatDist = this.aiConfig.maxCombatDistance;
     const arenaRadius = this.aiConfig.arenaRadius;
 
-    // 1. Base tactical heading: RTS Manual Waypoint (highest priority!) OR Threat-Aware Shore Support OR Naval Fleet Battle
-    if (manualWaypoint) {
+    // 1. Base tactical heading: RTS Manual Waypoint (highest priority!) OR Locked Manual Station-Keeping OR Shore Support OR Naval Fleet Battle
+    if (manualWaypoint && Number.isFinite(manualWaypoint.x) && Number.isFinite(manualWaypoint.z)) {
       const dx = manualWaypoint.x - selfPos.x;
       const dz = manualWaypoint.z - selfPos.z;
       const wpDist = Math.hypot(dx, dz);
-      desiredHeading = Math.atan2(dx, dz);
-      targetThrottle = wpDist > 260 ? 1.0 : wpDist > 120 ? 0.65 : 0.25;
-      tacticalState = 'RTS 航路机动';
+      desiredHeading = wpDist > 1e-4 ? Math.atan2(dx, dz) : selfHeading;
+      targetThrottle = wpDist > 260 ? 1.0 : wpDist > 120 ? 0.65 : 0.28;
+      tacticalState = desiredFinalHeading !== null ? '列阵航行' : '全速机动';
+    } else if (controlMode === 'MANUAL_LOCKED') {
+      // Strictly manual station-keeping: hold position, gently turn to desired battle-line heading if specified
+      if (desiredFinalHeading !== null && Number.isFinite(desiredFinalHeading)) {
+        desiredHeading = desiredFinalHeading;
+        const alignErr = Math.abs(normalizeAngle(desiredFinalHeading - selfHeading));
+        targetThrottle = alignErr > 0.14 ? 0.16 : 0;
+        tacticalState = alignErr > 0.14 ? '列阵航行' : '坚守阵位';
+      } else {
+        desiredHeading = selfHeading;
+        targetThrottle = 0;
+        tacticalState = '坚守阵位';
+      }
+      const headingError = normalizeAngle(desiredHeading - selfHeading);
+      const targetRudder = THREE.MathUtils.clamp(headingError * 1.8, -1, 1);
+      return {
+        targetRudder,
+        targetThrottle,
+        tacticalState,
+      };
     } else if (shoreAssaultContext && shoreAssaultContext.coastalThreat.hasEnemyIsland && shoreAssaultContext.coastalThreat.islandCenter) {
       const ct = shoreAssaultContext.coastalThreat;
       const gunRange = Math.max(600, shoreAssaultContext.mainGunMaxRange);

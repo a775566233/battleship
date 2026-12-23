@@ -651,6 +651,7 @@ export interface IslandSpec {
     modelId?: string;
     x: number;
     z: number;
+    heading?: number;
     label: string;
     fleet?: FleetSide;
   }>;
@@ -700,6 +701,8 @@ export interface PresetShipPlacement {
   x: number;
   z: number;
   heading: number;
+  /** Optional custom aircraft inventory configured for preset carriers in the Sandbox Editor */
+  aircraftLoadout?: AircraftLoadoutEntry[];
 }
 
 // =========================================================================
@@ -717,6 +720,8 @@ export interface ShipDeploymentPose {
   x: number;
   z: number;
   heading: number;
+  /** Optional per-ship custom aircraft inventory (used for sandbox preset carriers in Demo & Battle) */
+  aircraftLoadout?: AircraftLoadoutEntry[];
 }
 
 export interface RTSOrder {

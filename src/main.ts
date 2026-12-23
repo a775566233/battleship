@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RtsCameraController } from './scene/RtsCameraController';
+import {
+  CameraControlSettings,
+  loadCameraSettings,
+  matchesKeyBinding,
+} from './config/cameraSettings';
+import { SettingsModal } from './ui/SettingsModal';
 import { createShipConfig, SHIP_CATALOG } from './config/ships';
 import { getMapConfig } from './config/maps';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG, loadBattleConfig } from './config/battleConfig';
@@ -22,6 +28,8 @@ import {
   generateAIDeployment,
   getAircraftCost,
   getArtilleryCost,
+  getCarrierHangarCapacity,
+  getDefaultCarrierLoadout,
   getEconomyForMap,
   getInfantryCost,
   getLoadoutCost,
@@ -40,7 +48,11 @@ import {
 } from './config/amphibiousUnits';
 import { AmphibiousManager } from './simulation/AmphibiousSystem';
 import { SandboxEditor, SandboxTool } from './sandbox/SandboxEditor';
+import { SandboxOverlayUI } from './sandbox/SandboxOverlayUI';
 import { RTSController } from './simulation/RTSController';
+import { DeploymentController, EcoPendingBuySpec } from './deploy/DeploymentController';
+import { BattleIconItem, BattleIconMarkerKind, BattleOverlayUI } from './ui/BattleOverlayUI';
+import { UnitControlMode, getTacticalStatusDisplay } from './simulation/UnitControlState';
 import { ServerClient, RoomWSConnection } from './services/ServerClient';
 import {
   buildDefaultDeployments,
@@ -80,14 +92,20 @@ class NavalBattleSimulation {
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
-  private controls: OrbitControls;
+  private rtsCamera: RtsCameraController;
+  private cameraSettings: CameraControlSettings;
+  private settingsModal: SettingsModal;
+  private cameraLookTarget = new THREE.Vector3(0, 0, 0);
   private ocean: OceanEnvironment;
   private terrain: IslandTerrainManager;
   private effects: EffectsManager;
   private airWing: AirWingManager;
   private amphibious: AmphibiousManager;
   private sandbox: SandboxEditor;
+  private sandboxOverlay: SandboxOverlayUI;
   private rts: RTSController;
+  private deployCtrl: DeploymentController;
+  private battleOverlay: BattleOverlayUI;
   private deployRangeArc: RangeArcOverlay;
   private serverClient: ServerClient;
   private onlinePanels: OnlinePanels;
@@ -133,23 +151,23 @@ class NavalBattleSimulation {
   private rtsBoxMoved = false;
   private rtsBoxShift = false;
   private rtsBoxStart = { x: 0, y: 0 };
+  private rtsRmbDragging = false;
+  private rtsRmbDragMoved = false;
+  private rtsRmbStartClient = { x: 0, y: 0 };
+  private rtsRmbStartWorld = new THREE.Vector3();
+  private rtsRmbEndWorld = new THREE.Vector3();
+  private rtsControlGroups = new Map<number, string[]>();
+  private lastControlGroupTap = { num: 0, timeMs: 0 };
+  private lastUnitClick = { id: '', timeMs: 0 };
+  private rtsAirStrikeTargeting = false;
+  private battleHoveredUnitId: string | null = null;
+  private battleAltOverviewHeld = false;
+  private deployHandleDragging = false;
   private ecoDeployActive = false;
   private ecoConfig: BattleEconomyConfig | null = null;
   private ecoPlan: SideDeploymentPlan = { ships: [], landUnits: [] };
   private ecoTab: 'sea' | 'land' | 'air' | 'amphib' | 'deployed' = 'sea';
-  private ecoPendingBuy:
-    | { kind: 'ship'; classId: ShipClassId; label: string; cost: number }
-    | { kind: 'amphib_ship'; classId: AmphibiousShipClassId; label: string; cost: number }
-    | {
-        kind: 'land';
-        landKind: DeployableLandKind;
-        modelId?: string;
-        weapon?: 'mg' | 'mortar' | 'grenade' | 'flamethrower';
-        caliberMm?: number;
-        label: string;
-        cost: number;
-      }
-    | null = null;
+  private ecoPendingBuy: EcoPendingBuySpec | null = null;
   private ecoSelectedId: string | null = null;
   private ecoDraggingId: string | null = null;
   private ecoTimeLeftSec = 120;
@@ -170,7 +188,15 @@ class NavalBattleSimulation {
   private sandboxBoxErasing = false;
   private sandboxBoxEraseMoved = false;
   private sandboxBoxEraseStart = { x: 0, y: 0 };
-  private cameraKeysDown = new Set<string>();
+  private sandboxPlacementDragging = false;
+  private sandboxEntityDragging = false;
+  private sandboxPendingSingleSelectKey: string | null = null;
+  private sandboxRotateDragging = false;
+  private sandboxBoxSelecting = false;
+  private sandboxBoxSelectMoved = false;
+  private sandboxBoxSelectShift = false;
+  private sandboxBoxSelectStart = { x: 0, y: 0 };
+  private sandboxIslandLiveRaf: number | null = null;
   private commanderA = new FleetCommander('teamA');
   private commanderB = new FleetCommander('teamB');
   private tacticTextA = '战列线机动';
@@ -227,32 +253,138 @@ class NavalBattleSimulation {
     this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 3, 48000);
     this.camera.position.set(0, 680, 2400);
 
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.06;
-    this.controls.maxPolarAngle = Math.PI * 0.485;
-    this.controls.minDistance = 60;
-    this.controls.maxDistance = 16000;
-
-    this.controls.addEventListener('start', () => {
-      if (this.cameraMode !== 'free') {
-        this.cameraMode = 'free';
-        this.hud.setActiveCamera('free');
-      }
-    });
-
     this.ocean = new OceanEnvironment(this.scene);
     this.terrain = new IslandTerrainManager(this.scene);
+    this.terrain.setBathymetryListener((payload) => this.ocean.setBathymetry(payload));
     this.effects = new EffectsManager(this.scene);
     this.airWing = new AirWingManager(this.scene, this.effects);
     this.amphibious = new AmphibiousManager(this.scene, this.terrain, this.effects);
     this.sandbox = new SandboxEditor(this.scene, this.terrain);
+
+    this.cameraSettings = loadCameraSettings();
+    this.settingsModal = new SettingsModal(this.cameraSettings, (next) => {
+      this.cameraSettings = next;
+      this.rtsCamera.setSettings(next);
+    });
+    this.rtsCamera = new RtsCameraController({
+      camera: this.camera,
+      domElement: this.renderer.domElement,
+      getTerrainHeight: (x, z) => this.terrain.getTerrainHeight(x, z),
+      raycastGround: (cx, cy) => this.raycastSeaOrTerrain(cx, cy),
+      shouldIgnoreKeyboard: () => this.inMainMenu || this.settingsModal.isOpen(),
+      shouldIgnorePointer: () => this.inMainMenu || this.settingsModal.isOpen(),
+      onUserInteract: () => {
+        if (this.cameraMode !== 'free') {
+          this.rtsCamera.syncFromCamera(this.cameraLookTarget);
+          this.cameraMode = 'free';
+          this.hud.setActiveCamera('free');
+        }
+      },
+      onFocusRequest: () => this.handleCameraFocusRequest(),
+      settings: this.cameraSettings,
+      seaLevel: 0,
+    });
+    this.sandboxOverlay = new SandboxOverlayUI({
+      onIconPointerDown: (entityKey, e) => {
+        if (!this.sandbox.active || this.sandbox.getEditorMode() !== 'SELECT_EDIT') return;
+        this.pointerDownClient = { x: e.clientX, y: e.clientY, button: 0 };
+        if (e.shiftKey) {
+          this.sandbox.selectEntityByKey(entityKey, true);
+          this.syncSandboxHudPanel();
+          return;
+        }
+        if (!this.sandbox.selectedKeys.has(entityKey)) {
+          this.sandbox.selectEntityByKey(entityKey, false);
+          this.sandboxPendingSingleSelectKey = null;
+        } else if (this.sandbox.selectedKeys.size > 1) {
+          this.sandboxPendingSingleSelectKey = entityKey;
+        } else {
+          this.sandboxPendingSingleSelectKey = null;
+        }
+        const ent = this.sandbox.getEntityByKey(entityKey);
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY) ?? (ent ? new THREE.Vector3(ent.x, 0, ent.z) : null);
+        if (hit && this.sandbox.beginEntityMoveDrag(hit)) {
+          this.sandboxEntityDragging = true;
+        }
+        this.syncSandboxHudPanel();
+      },
+      onToggleFleet: (targetFleet) => {
+        const res = this.sandbox.toggleSelectedFleet(targetFleet);
+        if (res.ok) {
+          this.refreshSandboxScene(res.msg);
+          this.sandboxOverlay.forceRefreshDrawer();
+        } else {
+          this.onlinePanels.showToast(res.msg, true);
+        }
+      },
+      onDuplicate: () => this.performSandboxCopy(),
+      onDelete: () => this.performSandboxDeleteSelected(),
+      onApplyEntityPatch: (entityKey, patch) => {
+        const res = this.sandbox.applyEntityPatch(entityKey, patch);
+        if (res.ok) {
+          this.refreshSandboxScene(res.msg);
+          this.sandboxOverlay.forceRefreshDrawer();
+        } else {
+          this.onlinePanels.showToast(res.msg, true);
+        }
+      },
+    });
     this.rts = new RTSController(this.scene);
     this.deployRangeArc = new RangeArcOverlay(this.scene);
+    this.deployCtrl = new DeploymentController(this.scene, this.terrain, this.deployRangeArc, {
+      onSelectUnit: (id) => {
+        if (!this.ecoDeployActive) return;
+        this.ecoPendingBuy = null;
+        this.ecoSelectedId = id;
+        this.rebuildEcoMarkers();
+        this.refreshDeploymentPanel();
+      },
+      onRefundUnit: (id) => {
+        this.refundEcoUnitById(id);
+      },
+    });
+    this.battleOverlay = new BattleOverlayUI({
+      onIconClick: (id, shiftKey) => {
+        if (!this.isRTSEnabled() || this.inSetupScreen) return;
+        if (this.rtsAirStrikeTargeting) {
+          this.executeCarrierAirStrikeOnUnitId(id);
+          return;
+        }
+        const allowed = this.getRTSAllowedFleet();
+        const unit = this.getAllSelectableUnits().find((u) => u.id === id);
+        if (!unit) return;
+        if (allowed !== 'both' && unit.fleet !== allowed) return;
+        if (shiftKey && this.rts.selectedUnitIds.has(id)) {
+          this.rts.selectedUnitIds.delete(id);
+          this.rts.selectedShipIds.delete(id);
+        } else {
+          this.rts.selectUnit(unit, shiftKey);
+        }
+        this.focusedUnitId = id;
+        if (unit.kind === 'ship') this.focusedShipId = id;
+        this.rtsBarDirty = false;
+        this.refreshRTSBar();
+      },
+      onIconDoubleClick: (_id, typeKey) => {
+        if (!this.isRTSEnabled() || this.inSetupScreen) return;
+        this.selectSameTypeUnitsInView(typeKey);
+      },
+      onIconRightClick: (id, shiftKey) => {
+        if (!this.isRTSEnabled() || this.inSetupScreen) return;
+        if (this.rts.selectedUnitIds.size === 0) return;
+        this.handleRTSRightClickOnUnitId(id, shiftKey);
+      },
+      onIconHover: (id) => {
+        this.battleHoveredUnitId = id;
+      },
+    });
     this.serverClient = new ServerClient();
 
     this.hud = new BattleHUD(hudRoot, {
       onCameraModeChange: (mode) => {
+        if (mode === 'free' && this.cameraMode !== 'free') {
+          this.rtsCamera.syncFromCamera(this.cameraLookTarget);
+        }
         this.cameraMode = mode;
         this.hud.setActiveCamera(mode);
         if (mode !== 'follow') {
@@ -265,7 +397,11 @@ class NavalBattleSimulation {
           const allowed = this.getRTSAllowedFleet();
           if (sh && !sh.isSinking() && (allowed === 'both' || sh.config.fleet === allowed)) {
             this.rts.selectShip(shipId, false);
-            this.rtsBarDirty = true;
+            this.rtsBarDirty = false;
+            this.refreshRTSBar();
+            this.focusedShipId = shipId;
+            this.focusedUnitId = shipId;
+            return;
           }
         }
         this.focusedShipId = shipId;
@@ -273,10 +409,21 @@ class NavalBattleSimulation {
         this.cameraMode = 'follow';
         this.hud.setActiveCamera('follow');
       },
+      onFocusShipCard: (shipId) => {
+        const sh = this.shipById.get(shipId);
+        if (!sh) return;
+        this.focusedShipId = shipId;
+        this.focusedUnitId = shipId;
+        if (this.cameraMode !== 'free') {
+          this.rtsCamera.syncFromCamera(this.cameraLookTarget);
+          this.cameraMode = 'free';
+          this.hud.setActiveCamera('free');
+          this.hud.setFocusedUnitBanner(null);
+        }
+        this.rtsCamera.focusOn(sh.position, Math.max(260, sh.config.length * 2.2));
+      },
       onSelectAmphibShip: (unitId) => {
         this.focusedUnitId = unitId;
-        this.cameraMode = 'follow';
-        this.hud.setActiveCamera('follow');
         if (this.isRTSEnabled()) {
           const allowed = this.getRTSAllowedFleet();
           const unit = this.getAllSelectableUnits().find((u) => u.id === unitId);
@@ -284,8 +431,23 @@ class NavalBattleSimulation {
             this.rts.selectUnit(unit, false);
             this.rtsBarDirty = false;
             this.refreshRTSBar();
+            return;
           }
         }
+        this.cameraMode = 'follow';
+        this.hud.setActiveCamera('follow');
+      },
+      onFocusAmphibCard: (unitId) => {
+        const unit = this.getAllSelectableUnits().find((u) => u.id === unitId);
+        if (!unit) return;
+        this.focusedUnitId = unitId;
+        if (this.cameraMode !== 'free') {
+          this.rtsCamera.syncFromCamera(this.cameraLookTarget);
+          this.cameraMode = 'free';
+          this.hud.setActiveCamera('free');
+          this.hud.setFocusedUnitBanner(null);
+        }
+        this.rtsCamera.focusOn(unit.position, 320);
       },
       onDeployAmphibCraft: (unitId, deployAll) => {
         const allowed = this.getRTSAllowedFleet();
@@ -317,6 +479,9 @@ class NavalBattleSimulation {
         this.hud.setActiveCamera('overview');
         this.hud.setFocusedUnitBanner(null);
       },
+      onOpenSettingsModal: () => {
+        this.settingsModal.open(this.cameraSettings);
+      },
       onOpenSavesModal: () => {
         const wasSetup = this.inSetupScreen;
         this.inSetupScreen = true;
@@ -339,9 +504,26 @@ class NavalBattleSimulation {
       onSandboxBrushChanged: () => {
         this.sandbox.syncCoastlineOverlay();
         this.sandbox.invalidateContourPreview();
+        if (this.sandbox.getEditorMode() !== 'SELECT_EDIT') {
+          this.sandboxOverlay.closeDetailDrawer();
+        }
+        this.sandboxOverlay.showCursorHint(0, 0, null);
         if (this.sandbox.brush.tool === 'island' && this.sandbox.applyIslandBrushToSelected()) {
           this.refreshSandboxScene();
+        } else {
+          this.syncSandboxHudPanel();
         }
+      },
+      onSandboxIslandLiveUpdate: () => {
+        if (this.sandboxIslandLiveRaf !== null) return;
+        this.sandboxIslandLiveRaf = requestAnimationFrame(() => {
+          this.sandboxIslandLiveRaf = null;
+          if (!this.sandbox.active || this.sandbox.brush.tool !== 'island') return;
+          const updatedIsl = this.sandbox.applyIslandBrushToSelectedIsland();
+          if (updatedIsl) {
+            this.terrain.rebuildSingleIsland(updatedIsl);
+          }
+        });
       },
       onSandboxUnitRotate: (deg, commit) => {
         this.applySandboxUnitRotation(deg, commit);
@@ -351,6 +533,14 @@ class NavalBattleSimulation {
       onSandboxCopy: () => this.performSandboxCopy(),
       onSandboxPaste: () => this.performSandboxPaste(),
       onSandboxDeleteSelected: () => this.performSandboxDeleteSelected(),
+      onSandboxCarrierLoadoutChange: (action, modelId, delta) => {
+        const res = this.sandbox.updateSelectedCarrierLoadout(action, modelId, delta);
+        if (!res.ok) {
+          this.onlinePanels.showToast(res.msg, true);
+        }
+        this.sandboxOverlay.forceRefreshDrawer();
+        this.syncSandboxHudPanel(res.msg);
+      },
       onSandboxSpawnZoneResize: (fleet, width, depth) => {
         const res = this.sandbox.updateSpawnDeploySize(fleet, width, depth);
         if (!res.ok) {
@@ -537,8 +727,22 @@ class NavalBattleSimulation {
               teamB: pB.map((p) => p.classId),
             };
             this.customDeployments = {
-              teamA: pA.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
-              teamB: pB.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
+              teamA: pA.map((p, idx) => ({
+                rosterIdx: idx,
+                classId: p.classId,
+                x: p.x,
+                z: p.z,
+                heading: p.heading,
+                ...(p.aircraftLoadout !== undefined ? { aircraftLoadout: p.aircraftLoadout.map((e) => ({ ...e })) } : {}),
+              })),
+              teamB: pB.map((p, idx) => ({
+                rosterIdx: idx,
+                classId: p.classId,
+                x: p.x,
+                z: p.z,
+                heading: p.heading,
+                ...(p.aircraftLoadout !== undefined ? { aircraftLoadout: p.aircraftLoadout.map((e) => ({ ...e })) } : {}),
+              })),
             };
           }
         } else if (mapId) {
@@ -614,6 +818,9 @@ class NavalBattleSimulation {
       onOpenConfigFromMenu: () => {
         this.openGlobalConfigModal('menu');
       },
+      onOpenSettingsFromMenu: () => {
+        this.settingsModal.open(this.cameraSettings);
+      },
     });
 
     // Restore server login session if token exists (silently falls back to Guest mode if offline!)
@@ -625,70 +832,254 @@ class NavalBattleSimulation {
 
     window.addEventListener('resize', () => this.onResize());
     this.renderer.domElement.addEventListener('contextmenu', (e) => {
-      if (this.isRTSEnabled() || this.rts.deploymentActive || this.sandbox.isFreehandTrenchMode()) {
+      if (this.isRTSEnabled() || this.rts.deploymentActive || this.sandbox.active) {
         e.preventDefault();
       }
     });
     this.renderer.domElement.addEventListener('pointerdown', (e) => {
       this.pointerDownClient = { x: e.clientX, y: e.clientY, button: e.button };
       if (this.sandbox.active && e.button === 0 && !e.altKey) {
-        if (this.sandbox.isFreehandTrenchMode() && !this.sandbox.hasActiveFreehandDraft()) {
-          const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
-          if (hit && this.sandbox.beginFreehandDrag(hit)) {
-            this.sandboxFreehandActive = true;
-            this.sandboxFreehandDragged = false;
-            this.controls.enabled = false;
+        const mode = this.sandbox.getEditorMode();
+
+        // 1. TRENCH_BRUSH (existing continuous trench & circular trench eraser — isolated!)
+        if (mode === 'TRENCH_BRUSH') {
+          if (this.sandbox.isFreehandTrenchMode() && !this.sandbox.hasActiveFreehandDraft()) {
+            const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+            if (hit && this.sandbox.beginFreehandDrag(hit)) {
+              this.sandboxFreehandActive = true;
+              this.sandboxFreehandDragged = false;
+              return;
+            }
+          }
+          if (this.sandbox.isTrenchBrushEraserActive() && !e.shiftKey) {
+            this.sandboxErasingActive = true;
+            this.sandboxErasedAny = false;
+            this.sandboxErasedMeters = 0;
+            this.sandbox.resetEraserThrottle();
             return;
           }
-        }
-        if (this.sandbox.isTrenchBrushEraserActive() && !e.shiftKey) {
-          this.sandboxErasingActive = true;
-          this.sandboxErasedAny = false;
-          this.sandboxErasedMeters = 0;
-          this.sandbox.resetEraserThrottle();
-          this.controls.enabled = false;
           return;
         }
-        if (this.sandbox.isBoxEraseActive()) {
+
+        // 2. DELETE_BRUSH (existing click/marquee eraser)
+        if (mode === 'DELETE_BRUSH') {
           this.sandboxBoxErasing = true;
           this.sandboxBoxEraseMoved = false;
           this.sandboxBoxEraseStart = { x: e.clientX, y: e.clientY };
-          this.controls.enabled = false;
+          return;
+        }
+
+        // 3. TERRAIN_EDIT (island sculpting — click handled on pointerup)
+        if (mode === 'TERRAIN_EDIT') {
+          return;
+        }
+
+        // 4. PLACE_ENTITY (3D ghost single/facing/line/formation placement)
+        if (mode === 'PLACE_ENTITY') {
+          const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+          if (hit && this.sandbox.beginPlacementDrag(hit)) {
+            this.sandboxPlacementDragging = true;
+            return;
+          }
+          return;
+        }
+
+        // 5. SELECT_EDIT (3D heading handle -> entity click/drag-move -> marquee box select; NEVER drags islands!)
+        if (mode === 'SELECT_EDIT') {
+          if (
+            this.sandbox.visuals.isPointOverHeadingHandle(
+              e.clientX,
+              e.clientY,
+              this.camera,
+              window.innerWidth,
+              window.innerHeight
+            )
+          ) {
+            if (this.sandbox.beginHeadingHandleDrag()) {
+              this.sandboxRotateDragging = true;
+              return;
+            }
+          }
+
+          const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+          if (hit) {
+            const hitEnt = this.sandbox.findEntityAtWorld(hit.x, hit.z);
+            if (hitEnt) {
+              if (e.shiftKey) {
+                this.sandbox.selectEntityByKey(hitEnt.key, true);
+                this.syncSandboxHudPanel();
+                return;
+              }
+              if (!this.sandbox.selectedKeys.has(hitEnt.key)) {
+                this.sandbox.selectEntityByKey(hitEnt.key, false);
+                this.sandboxPendingSingleSelectKey = null;
+              } else if (this.sandbox.selectedKeys.size > 1) {
+                this.sandboxPendingSingleSelectKey = hitEnt.key;
+              } else {
+                this.sandboxPendingSingleSelectKey = null;
+              }
+              if (this.sandbox.beginEntityMoveDrag(hit)) {
+                this.sandboxEntityDragging = true;
+              }
+              this.syncSandboxHudPanel();
+              return;
+            }
+          }
+
+          // Clicking/dragging on empty sea OR empty island starts marquee box selection (never selects/drags island!)
+          this.sandboxBoxSelecting = true;
+          this.sandboxBoxSelectMoved = false;
+          this.sandboxBoxSelectShift = e.shiftKey;
+          this.sandboxBoxSelectStart = { x: e.clientX, y: e.clientY };
           return;
         }
       }
       if (this.ecoDeployActive && this.rts.deploymentActive && e.button === 0 && !e.altKey) {
+        if (
+          this.deployCtrl.isPointOverHeadingHandle(
+            e.clientX,
+            e.clientY,
+            this.camera,
+            window.innerWidth,
+            window.innerHeight
+          )
+        ) {
+          this.deployHandleDragging = true;
+          this.deployCtrl.setHeadingHandleHover(true, true);
+          return;
+        }
+        if (this.ecoPendingBuy && this.ecoConfig) {
+          const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+          if (hit) {
+            const myFleet = this.rts.deployFleet;
+            const budget = myFleet === 'teamA' ? this.ecoConfig.budgetA : this.ecoConfig.budgetB;
+            this.deployCtrl.beginPlacementDrag(
+              hit,
+              this.ecoPendingBuy,
+              myFleet,
+              this.rts.activeDeployZones,
+              this.ecoPlan,
+              budget
+            );
+            return;
+          }
+        }
         const hitId = this.pickEcoDeployUnitAtScreen(e.clientX, e.clientY);
-        const canAffordPending =
-          this.ecoPendingBuy && this.ecoConfig
-            ? (this.rts.deployFleet === 'teamA' ? this.ecoConfig.budgetA : this.ecoConfig.budgetB) -
-                getSidePlanCost(this.ecoPlan) >=
-              this.ecoPendingBuy.cost
-            : false;
-        if (hitId && !canAffordPending) {
+        if (hitId) {
           this.ecoPendingBuy = null;
           this.ecoSelectedId = hitId;
-          this.ecoDraggingId = hitId;
-          this.controls.enabled = false;
+          this.deployCtrl.beginMoveUnit(hitId, this.ecoPlan);
           this.rebuildEcoMarkers();
           this.refreshDeploymentPanel();
           return;
         }
       }
+      if (!this.inSetupScreen && this.isRTSEnabled() && e.button === 2 && !this.cameraSettings.allowRmbRotate) {
+        if (this.rtsAirStrikeTargeting) {
+          this.rtsAirStrikeTargeting = false;
+          this.battleOverlay.showCursorHint(0, 0, null);
+          this.refreshRTSBar();
+          return;
+        }
+        if (this.rts.selectedUnitIds.size > 0) {
+          const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+          if (hit) {
+            this.rtsRmbDragging = true;
+            this.rtsRmbDragMoved = false;
+            this.rtsRmbStartClient = { x: e.clientX, y: e.clientY };
+            this.rtsRmbStartWorld.copy(hit);
+            this.rtsRmbEndWorld.copy(hit);
+          }
+        }
+        return;
+      }
       if (!this.inSetupScreen && this.isRTSEnabled() && e.button === 0 && !e.altKey) {
+        if (this.rtsAirStrikeTargeting) {
+          return;
+        }
         this.rtsBoxSelecting = true;
         this.rtsBoxMoved = false;
         this.rtsBoxShift = e.shiftKey;
         this.rtsBoxStart = { x: e.clientX, y: e.clientY };
-        this.controls.enabled = false;
       }
     });
     window.addEventListener('pointerup', (e) => {
+      if (this.sandboxPlacementDragging) {
+        this.sandboxPlacementDragging = false;
+        this.sandboxOverlay.showCursorHint(0, 0, null);
+        const res = this.sandbox.commitPlacementDrag(e.shiftKey);
+        if (res.mutated) {
+          this.refreshSandboxScene(res.msg);
+        } else if (res.msg) {
+          this.onlinePanels.showToast(res.msg, true);
+          this.syncSandboxHudPanel(res.msg);
+        }
+        return;
+      }
+      if (this.sandboxRotateDragging) {
+        this.sandboxRotateDragging = false;
+        this.sandboxOverlay.showCursorHint(0, 0, null);
+        this.renderer.domElement.style.cursor = '';
+        if (this.sandbox.finishHeadingHandleDrag()) {
+          this.syncSandboxHudPanel();
+        }
+        return;
+      }
+      if (this.sandboxEntityDragging) {
+        const narrowKey = this.sandboxPendingSingleSelectKey;
+        this.sandboxEntityDragging = false;
+        this.sandboxPendingSingleSelectKey = null;
+        this.sandboxOverlay.showCursorHint(0, 0, null);
+        const res = this.sandbox.finishEntityMoveDrag();
+        if (res.reverted) {
+          this.onlinePanels.showToast(res.msg, true);
+          this.refreshSandboxScene(res.msg);
+        } else if (res.moved) {
+          if (res.needsRefresh) {
+            this.refreshSandboxScene(res.msg);
+          } else {
+            this.syncSandboxHudPanel(res.msg);
+          }
+        } else if (narrowKey) {
+          this.sandbox.selectEntityByKey(narrowKey, false);
+          this.syncSandboxHudPanel();
+        }
+        return;
+      }
+      if (this.sandboxBoxSelecting) {
+        const wasMoved = this.sandboxBoxSelectMoved;
+        const startX = this.sandboxBoxSelectStart.x;
+        const startY = this.sandboxBoxSelectStart.y;
+        const additive = this.sandboxBoxSelectShift;
+        this.sandboxBoxSelecting = false;
+        this.sandboxBoxSelectMoved = false;
+        this.rtsMarqueeEl.style.display = 'none';
+        this.rtsMarqueeEl.classList.remove('erase-mode');
+        if (this.sandbox.active && this.sandbox.getEditorMode() === 'SELECT_EDIT') {
+          if (wasMoved) {
+            this.sandbox.selectEntitiesInScreenBox(
+              startX,
+              startY,
+              e.clientX,
+              e.clientY,
+              this.camera,
+              window.innerWidth,
+              window.innerHeight,
+              additive
+            );
+            this.syncSandboxHudPanel();
+          } else if (!additive) {
+            this.sandbox.clearSelectedUnit();
+            this.sandboxOverlay.closeDetailDrawer();
+            this.syncSandboxHudPanel();
+          }
+        }
+        return;
+      }
       if (this.sandboxFreehandActive) {
         const wasDragged = this.sandboxFreehandDragged;
         this.sandboxFreehandActive = false;
         this.sandboxFreehandDragged = false;
-        this.controls.enabled = true;
         const res = this.sandbox.finishFreehandDrag();
         if (wasDragged && res.committed) {
           this.amphibious.reloadTrenchLines(this.sandbox.map);
@@ -708,7 +1099,6 @@ class NavalBattleSimulation {
         this.sandboxErasingActive = false;
         this.sandboxErasedAny = false;
         this.sandboxErasedMeters = 0;
-        this.controls.enabled = true;
         if (erasedAny) {
           this.hud.showSandboxPanel(
             this.sandbox.brush,
@@ -728,7 +1118,6 @@ class NavalBattleSimulation {
         this.sandboxBoxEraseMoved = false;
         this.rtsMarqueeEl.style.display = 'none';
         this.rtsMarqueeEl.classList.remove('erase-mode');
-        this.controls.enabled = true;
         if (wasMoved && this.sandbox.active) {
           const res = this.sandbox.eraseInScreenBox(
             startX,
@@ -752,9 +1141,70 @@ class NavalBattleSimulation {
           return;
         }
       }
+      if (this.deployHandleDragging) {
+        this.deployHandleDragging = false;
+        this.deployCtrl.setHeadingHandleHover(false, false);
+        this.deployCtrl.showCursorHint(0, 0, null);
+        this.renderer.domElement.style.cursor = '';
+        this.refreshDeploymentPanel();
+        return;
+      }
+      if (this.deployCtrl.placementDragging && this.ecoDeployActive) {
+        const res = this.deployCtrl.commitPlacementDrag();
+        if (res.committed && this.ecoPendingBuy) {
+          this.commitEconomyPlacementSlots(this.ecoPendingBuy, res.slots);
+        } else if (res.reason) {
+          this.onlinePanels.showToast(res.reason, true);
+        }
+        this.rebuildEcoMarkers();
+        this.refreshDeploymentPanel();
+        return;
+      }
+      if (this.deployCtrl.entityMovingId && this.ecoDeployActive) {
+        const res = this.deployCtrl.finishMoveUnit(this.ecoPlan, this.rts.deployFleet);
+        if (res.reverted && res.reason) {
+          this.onlinePanels.showToast(res.reason, true);
+        }
+        this.refreshDeploymentPanel();
+        return;
+      }
+      if (this.rtsRmbDragging && e.button === 2) {
+        const wasDragged = this.rtsRmbDragMoved;
+        this.rtsRmbDragging = false;
+        this.rtsRmbDragMoved = false;
+        this.rts.hideBattleLinePreview();
+        if (wasDragged && !this.inSetupScreen && this.isRTSEnabled() && this.rts.selectedShipIds.size > 0) {
+          const allowed = this.getRTSAllowedFleet();
+          const shipIds = Array.from(this.rts.selectedShipIds);
+          const slots = this.rts.computeBattleLineSlots(
+            this.rtsRmbStartWorld,
+            this.rtsRmbEndWorld,
+            shipIds.length
+          );
+          const moved = this.rts.applyFormationOrderToShips(
+            shipIds,
+            slots,
+            this.allShips,
+            allowed,
+            e.shiftKey
+          );
+          if (moved > 0) {
+            this.rts.spawnCommandRipple(this.rtsRmbStartWorld, 'move');
+            const deg = Math.round(((THREE.MathUtils.radToDeg(slots[0].heading) % 360) + 360) % 360);
+            this.addLog({
+              time: this.battleTime,
+              fleet: allowed === 'both' ? undefined : allowed,
+              severity: 'info',
+              text: `🧭 已命令 ${moved} 艘战舰展开战列线${e.shiftKey ? '（追加航路点）' : ''}，目标航向 ${deg}°`,
+            });
+            this.rtsBarDirty = false;
+            this.refreshRTSBar();
+          }
+          return;
+        }
+      }
       if (this.ecoDraggingId) {
         this.ecoDraggingId = null;
-        this.controls.enabled = true;
         this.refreshDeploymentPanel();
         return;
       }
@@ -766,7 +1216,6 @@ class NavalBattleSimulation {
         this.rtsBoxSelecting = false;
         this.rtsBoxMoved = false;
         this.rtsMarqueeEl.style.display = 'none';
-        this.controls.enabled = true;
         if (wasMoved && this.isRTSEnabled() && !this.inSetupScreen) {
           this.selectUnitsInScreenBox(startX, startY, e.clientX, e.clientY, additive);
           return;
@@ -777,22 +1226,30 @@ class NavalBattleSimulation {
       const moveDist = Math.hypot(e.clientX - this.pointerDownClient.x, e.clientY - this.pointerDownClient.y);
       if (moveDist > 6) return; // User was orbiting/dragging camera or box-selecting, not clicking!
 
-      // 1. Deployment Phase: Left-click ocean/land to place or move unit; Right-click cancels buy mode!
+      // 1. Deployment Phase: Right-click cancels buy mode; Left-click selects/places
       if (this.rts.deploymentActive) {
         if (this.ecoDeployActive && e.button === 2 && this.pointerDownClient.button === 2) {
           if (this.ecoPendingBuy) {
             this.ecoPendingBuy = null;
+            this.deployCtrl.clearGhost();
+            this.rebuildEcoMarkers();
             this.refreshDeploymentPanel();
           }
           return;
         }
         if (e.button === 0 && this.pointerDownClient.button === 0) {
+          if (this.ecoDeployActive) {
+            // Placement drag & unit drag-move are handled cleanly by DeploymentController in window pointerup;
+            // clicking empty sea/land with no buy mode clears selection!
+            if (!this.ecoPendingBuy && !this.pickEcoDeployUnitAtScreen(e.clientX, e.clientY)) {
+              this.ecoSelectedId = null;
+              this.rebuildEcoMarkers();
+              this.refreshDeploymentPanel();
+            }
+            return;
+          }
           const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
           if (hit) {
-            if (this.ecoDeployActive) {
-              this.handleEconomyDeployClick(hit, e.clientX, e.clientY);
-              return;
-            }
             const res = this.rts.tryPlaceSelectedShip(hit.x, hit.z, !this.rts.restrictToFaction);
             if (!res.ok && res.error) {
               this.onlinePanels.showToast(res.error, true);
@@ -804,8 +1261,9 @@ class NavalBattleSimulation {
         return;
       }
 
-      // 2. Sandbox Terrain Sculpting
+      // 2. Sandbox Mode Click Fallback (Right-click exit & TERRAIN_EDIT / TRENCH_BRUSH / DELETE_BRUSH clicks)
       if (this.sandbox.active) {
+        const mode = this.sandbox.getEditorMode();
         if (
           e.button === 2 &&
           this.pointerDownClient.button === 2 &&
@@ -816,27 +1274,26 @@ class NavalBattleSimulation {
           if (res.committed) {
             this.amphibious.reloadTrenchLines(this.sandbox.map);
           }
-          this.hud.showSandboxPanel(
-            this.sandbox.brush,
-            this.sandbox.getStatsSummary(),
-            res.msg,
-            this.sandbox.map.defaultPresetName,
-            this.sandbox.getEditState()
-          );
+          this.syncSandboxHudPanel(res.msg);
           return;
         }
-        if (e.button === 0 && this.pointerDownClient.button === 0) {
+        // Right-click exits placement tool back to SELECT_EDIT cleanly
+        if (e.button === 2 && this.pointerDownClient.button === 2 && mode === 'PLACE_ENTITY') {
+          this.sandbox.exitToolToSelect();
+          this.sandboxOverlay.showCursorHint(0, 0, null);
+          this.syncSandboxHudPanel('已返回选择编辑态');
+          return;
+        }
+        if (
+          e.button === 0 &&
+          this.pointerDownClient.button === 0 &&
+          (mode === 'TERRAIN_EDIT' || mode === 'TRENCH_BRUSH' || mode === 'DELETE_BRUSH')
+        ) {
           const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
           if (hit) {
             const msg = this.sandbox.applyClick(hit, e.shiftKey);
             if (!this.sandbox.lastClickMutated || this.sandbox.isFreehandTrenchMode()) {
-              this.hud.showSandboxPanel(
-                this.sandbox.brush,
-                this.sandbox.getStatsSummary(),
-                msg,
-                this.sandbox.map.defaultPresetName,
-                this.sandbox.getEditState()
-              );
+              this.syncSandboxHudPanel(msg);
             } else {
               this.refreshSandboxScene(msg);
             }
@@ -845,21 +1302,36 @@ class NavalBattleSimulation {
         return;
       }
 
-      // 3. RTS Mode Right-Click Command (Rusted Warfare-style: Move / Focus-fire / Multi-target Bombing!)
+      // 3. RTS Mode Right-Click Command (short click; >12px RMB drag is handled as Battle-Line Formation!)
       if (!this.inSetupScreen && this.isRTSEnabled() && e.button === 2 && this.pointerDownClient.button === 2) {
         if (this.rts.selectedUnitIds.size > 0) {
-          this.handleRTSRightClick(e.clientX, e.clientY);
+          this.handleRTSRightClick(e.clientX, e.clientY, e.shiftKey);
         }
         return;
       }
 
-      // 4. Normal Left-Click: RTS selection (when RTS enabled) + Unit Focus Follow
+      // 4. Normal Left-Click: Carrier Air-Strike Targeting -> RTS Selection (with Double-Click Same-Type) -> Follow Focus
       if (e.button === 0 && this.pointerDownClient.button === 0 && !this.inSetupScreen) {
+        if (this.isRTSEnabled() && this.rtsAirStrikeTargeting) {
+          this.executeCarrierAirStrikeAtScreen(e.clientX, e.clientY);
+          return;
+        }
         if (this.isRTSEnabled()) {
           const allowed = this.getRTSAllowedFleet();
           const clickedUnit = this.pickSelectableUnitAtScreen(e.clientX, e.clientY, allowed);
           if (clickedUnit) {
-            this.rts.selectUnit(clickedUnit, e.shiftKey);
+            const nowMs = performance.now();
+            const isDouble =
+              this.lastUnitClick.id === clickedUnit.id && nowMs - this.lastUnitClick.timeMs < 350;
+            this.lastUnitClick = { id: clickedUnit.id, timeMs: nowMs };
+            if (isDouble) {
+              this.selectSameTypeUnitsInView(this.getUnitTypeKey(clickedUnit));
+            } else if (e.shiftKey && this.rts.selectedUnitIds.has(clickedUnit.id)) {
+              this.rts.selectedUnitIds.delete(clickedUnit.id);
+              this.rts.selectedShipIds.delete(clickedUnit.id);
+            } else {
+              this.rts.selectUnit(clickedUnit, e.shiftKey);
+            }
             this.rtsBarDirty = false;
             this.refreshRTSBar();
             if (clickedUnit.kind === 'ship') {
@@ -878,6 +1350,60 @@ class NavalBattleSimulation {
       }
     });
     window.addEventListener('pointermove', (e) => {
+      if (this.sandboxPlacementDragging) {
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+        if (hit) {
+          const hint = this.sandbox.updatePlacementDrag(hit);
+          this.sandboxOverlay.showCursorHint(e.clientX, e.clientY, hint.text, hint.invalid);
+        }
+        return;
+      }
+      if (this.sandboxRotateDragging) {
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+        if (hit) {
+          const deg = this.sandbox.updateHeadingHandleDrag(hit, e.shiftKey, (ent, rad) => {
+            this.syncEntityMeshRotationInPlace(ent, rad);
+          });
+          if (deg !== null) {
+            this.sandboxOverlay.showCursorHint(e.clientX, e.clientY, `朝向 ${deg}°${e.shiftKey ? ' (15°吸附)' : ''}`, false);
+          }
+        }
+        return;
+      }
+      if (this.sandboxEntityDragging) {
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+        if (hit) {
+          const res = this.sandbox.updateEntityMoveDrag(hit, (item, prevX, prevZ, nextX, nextZ) => {
+            if (item.kind === 'battery' || item.kind === 'bunker' || item.kind === 'garrison' || item.kind === 'airfield' || item.kind === 'capture_point') {
+              const ampKind = item.kind === 'bunker' ? 'fort' : item.kind;
+              this.amphibious.updateUnitPositionInPlace(ampKind, { id: item.id, prevX, prevZ }, nextX, nextZ);
+              if (item.kind === 'airfield' && item.id) {
+                this.terrain.updateAirfieldPosition(item.id, nextX, nextZ);
+              }
+            }
+          });
+          this.sandboxOverlay.showCursorHint(e.clientX, e.clientY, res.valid ? null : res.reason, !res.valid);
+        }
+        return;
+      }
+      if (this.sandboxBoxSelecting) {
+        const dx = e.clientX - this.sandboxBoxSelectStart.x;
+        const dy = e.clientY - this.sandboxBoxSelectStart.y;
+        if (!this.sandboxBoxSelectMoved && Math.hypot(dx, dy) > 6) {
+          this.sandboxBoxSelectMoved = true;
+        }
+        if (this.sandboxBoxSelectMoved) {
+          const left = Math.min(this.sandboxBoxSelectStart.x, e.clientX);
+          const top = Math.min(this.sandboxBoxSelectStart.y, e.clientY);
+          this.rtsMarqueeEl.classList.remove('erase-mode');
+          this.rtsMarqueeEl.style.display = 'block';
+          this.rtsMarqueeEl.style.left = `${left}px`;
+          this.rtsMarqueeEl.style.top = `${top}px`;
+          this.rtsMarqueeEl.style.width = `${Math.abs(dx)}px`;
+          this.rtsMarqueeEl.style.height = `${Math.abs(dy)}px`;
+        }
+        return;
+      }
       if (this.sandboxFreehandActive) {
         const moveDist = Math.hypot(e.clientX - this.pointerDownClient.x, e.clientY - this.pointerDownClient.y);
         if (!this.sandboxFreehandDragged && moveDist > 6) {
@@ -922,6 +1448,72 @@ class NavalBattleSimulation {
           this.rtsMarqueeEl.style.top = `${top}px`;
           this.rtsMarqueeEl.style.width = `${Math.abs(dx)}px`;
           this.rtsMarqueeEl.style.height = `${Math.abs(dy)}px`;
+        }
+        return;
+      }
+      if (this.deployHandleDragging && this.ecoDeployActive) {
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+        const arc = this.getSelectedEcoRangeArc();
+        if (hit && arc) {
+          let yaw = Math.atan2(hit.x - arc.x, hit.z - arc.z);
+          if (e.shiftKey) {
+            const snap = THREE.MathUtils.degToRad(15);
+            yaw = Math.round(yaw / snap) * snap;
+          }
+          this.setSelectedEcoHeadingRad(yaw);
+          const deg = Math.round(((THREE.MathUtils.radToDeg(yaw) % 360) + 360) % 360);
+          this.deployCtrl.showCursorHint(e.clientX, e.clientY, `朝向 ${deg}°${e.shiftKey ? ' (15°吸附)' : ''}`, false);
+        }
+        return;
+      }
+      if (this.deployCtrl.placementDragging && this.ecoDeployActive && this.ecoPendingBuy && this.ecoConfig) {
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+        const myFleet = this.rts.deployFleet;
+        const budget = myFleet === 'teamA' ? this.ecoConfig.budgetA : this.ecoConfig.budgetB;
+        this.deployCtrl.updateHoverPreview(
+          hit,
+          this.ecoPendingBuy,
+          myFleet,
+          this.rts.activeDeployZones,
+          this.ecoPlan,
+          budget,
+          e.clientX,
+          e.clientY
+        );
+        return;
+      }
+      if (this.deployCtrl.entityMovingId && this.ecoDeployActive) {
+        const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+        if (hit) {
+          this.deployCtrl.updateMoveUnit(
+            hit,
+            this.ecoPlan,
+            this.rts.deployFleet,
+            this.rts.activeDeployZones,
+            e.clientX,
+            e.clientY
+          );
+        }
+        return;
+      }
+      if (this.rtsRmbDragging && !this.inSetupScreen && this.isRTSEnabled()) {
+        const pxDist = Math.hypot(
+          e.clientX - this.rtsRmbStartClient.x,
+          e.clientY - this.rtsRmbStartClient.y
+        );
+        if (!this.rtsRmbDragMoved && pxDist > 12) {
+          this.rtsRmbDragMoved = true;
+        }
+        if (this.rtsRmbDragMoved && this.rts.selectedShipIds.size > 0) {
+          const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+          if (hit) {
+            this.rtsRmbEndWorld.copy(hit);
+            this.rts.showBattleLinePreview(
+              this.rtsRmbStartWorld,
+              this.rtsRmbEndWorld,
+              this.rts.selectedShipIds.size
+            );
+          }
         }
         return;
       }
@@ -974,69 +1566,118 @@ class NavalBattleSimulation {
       this.pointerScreen.inside = true;
       this.pointerNdc.x = (e.clientX / window.innerWidth) * 2 - 1;
       this.pointerNdc.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      if (this.ecoDeployActive && this.rts.deploymentActive) {
+        if (!this.deployHandleDragging && !this.deployCtrl.placementDragging && !this.deployCtrl.entityMovingId) {
+          const overHandle = this.deployCtrl.isPointOverHeadingHandle(
+            e.clientX,
+            e.clientY,
+            this.camera,
+            window.innerWidth,
+            window.innerHeight
+          );
+          this.deployCtrl.setHeadingHandleHover(overHandle, false);
+          this.renderer.domElement.style.cursor = overHandle ? 'grab' : '';
+          if (this.ecoPendingBuy && this.ecoConfig) {
+            const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+            const myFleet = this.rts.deployFleet;
+            const budget = myFleet === 'teamA' ? this.ecoConfig.budgetA : this.ecoConfig.budgetB;
+            this.deployCtrl.updateHoverPreview(
+              hit,
+              this.ecoPendingBuy,
+              myFleet,
+              this.rts.activeDeployZones,
+              this.ecoPlan,
+              budget,
+              e.clientX,
+              e.clientY
+            );
+          } else {
+            this.deployCtrl.clearGhost();
+          }
+        }
+      }
+      if (!this.inSetupScreen && this.isRTSEnabled() && !this.rtsRmbDragging) {
+        if (this.rtsAirStrikeTargeting) {
+          this.battleOverlay.showCursorHint(
+            e.clientX,
+            e.clientY,
+            '✈ 空袭目标模式：左键点击敌舰或敌方岛屿区域（右键/Esc 取消）',
+            'amber'
+          );
+          this.rts.showIslandAssaultHighlight(null);
+        } else {
+          const hasAmphibSelected = Array.from(this.rts.selectedUnitIds).some(
+            (id) => this.amphibious.isAmphibiousCarrierId(id) || id.startsWith('lc-')
+          );
+          if (hasAmphibSelected) {
+            const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
+            const hoverIsl = hit ? this.terrain.findIslandAtPoint(hit.x, hit.z, 120) : null;
+            if (hoverIsl) {
+              this.rts.showIslandAssaultHighlight(hoverIsl);
+              this.battleOverlay.showCursorHint(
+                e.clientX,
+                e.clientY,
+                `⚓ 右键指定登陆目标岛屿：${hoverIsl.name}`,
+                'cyan'
+              );
+            } else {
+              this.rts.showIslandAssaultHighlight(null);
+              this.battleOverlay.showCursorHint(0, 0, null);
+            }
+          } else {
+            this.rts.showIslandAssaultHighlight(null);
+            this.battleOverlay.showCursorHint(0, 0, null);
+          }
+        }
+      }
       if (this.sandbox.active) {
+        if (this.sandbox.getEditorMode() === 'SELECT_EDIT' && !this.sandboxEntityDragging && !this.sandboxRotateDragging) {
+          const overHandle = this.sandbox.visuals.isPointOverHeadingHandle(
+            e.clientX,
+            e.clientY,
+            this.camera,
+            window.innerWidth,
+            window.innerHeight
+          );
+          this.sandbox.visuals.setHeadingHandleState(overHandle, false);
+          this.renderer.domElement.style.cursor = overHandle ? 'grab' : '';
+        } else if (!this.sandboxRotateDragging) {
+          this.renderer.domElement.style.cursor = '';
+        }
         const hit = this.raycastSeaOrTerrain(e.clientX, e.clientY);
-        this.sandbox.updateCursor(hit);
+        const hint = this.sandbox.updateCursor(hit);
+        if (!this.sandboxPlacementDragging && !this.sandboxEntityDragging && !this.sandboxRotateDragging) {
+          this.sandboxOverlay.showCursorHint(e.clientX, e.clientY, hint.text, hint.invalid);
+        }
       }
     });
     this.renderer.domElement.addEventListener('pointerleave', () => {
       this.pointerScreen.inside = false;
       this.hud.hideRangeTooltip();
     });
-    this.renderer.domElement.addEventListener(
-      'wheel',
-      (e) => {
-        if (this.sandbox.isTrenchBrushEraserActive() && e.shiftKey) {
-          e.preventDefault();
-          e.stopPropagation();
-          const delta = e.deltaY < 0 ? 2 : -2;
-          const rad = this.sandbox.adjustEraserRadius(delta);
-          this.hud.showSandboxPanel(
-            this.sandbox.brush,
-            this.sandbox.getStatsSummary(),
-            `橡皮擦半径：${rad}m`,
-            this.sandbox.map.defaultPresetName
-          );
-          return;
-        }
-        if (this.sandbox.isContourModeActive() && e.shiftKey) {
-          e.preventDefault();
-          e.stopPropagation();
-          const delta = e.deltaY < 0 ? 15 : -15;
-          const arc = this.sandbox.adjustContourArc(delta);
-          this.hud.showSandboxPanel(
-            this.sandbox.brush,
-            this.sandbox.getStatsSummary(),
-            `等高线弧度：${arc}°`,
-            this.sandbox.map.defaultPresetName
-          );
-        }
-      },
-      { passive: false, capture: true }
-    );
     window.addEventListener('keyup', (e) => {
-      this.cameraKeysDown.delete(e.code);
+      if (e.key === 'Alt') {
+        this.battleAltOverviewHeld = false;
+      }
+      if (matchesKeyBinding(e.code, this.cameraSettings.keybindings.firepowerWeb) && this.sandbox.active) {
+        this.sandbox.setAltFirepowerWeb(false);
+      }
     });
     window.addEventListener('blur', () => {
-      this.cameraKeysDown.clear();
+      this.battleAltOverviewHeld = false;
+      this.battleHoveredUnitId = null;
+      if (this.sandbox.active) {
+        this.sandbox.setAltFirepowerWeb(false);
+      }
     });
     window.addEventListener('keydown', (e) => {
+      if (this.settingsModal.isOpen()) return;
+      const activeEl = document.activeElement as HTMLElement | null;
       if (
-        document.activeElement &&
-        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+        activeEl &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName) || activeEl.isContentEditable)
       ) {
         return;
-      }
-      if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight'].includes(e.code)) {
-        if (!e.ctrlKey && !e.metaKey) {
-          this.cameraKeysDown.add(e.code);
-          if (['KeyW', 'KeyA', 'KeyS', 'KeyD'].includes(e.code) && !this.inMainMenu) {
-            if (this.cameraMode !== 'free') {
-              this.cameraMode = 'free';
-              this.hud.setActiveCamera('free');
-            }
-          }
-        }
       }
       if (this.sandbox.isFreehandTrenchMode() && this.sandbox.hasActiveFreehandDraft()) {
         if (e.key === 'Enter') {
@@ -1099,6 +1740,10 @@ class NavalBattleSimulation {
         }
       }
       if (this.sandbox.active) {
+        if (matchesKeyBinding(e.code, this.cameraSettings.keybindings.firepowerWeb)) {
+          e.preventDefault();
+          this.sandbox.setAltFirepowerWeb(true);
+        }
         const mod = e.ctrlKey || e.metaKey;
         const k = e.key.toLowerCase();
         if (mod && k === 'z') {
@@ -1135,22 +1780,59 @@ class NavalBattleSimulation {
           return;
         }
         if (e.key === 'Delete' || e.key === 'Backspace') {
-          if (this.sandbox.selectedUnit) {
+          if (this.sandbox.selectedKeys.size > 0) {
             e.preventDefault();
             this.performSandboxDeleteSelected();
             return;
           }
         }
         if (e.key === 'Escape') {
-          if (this.sandbox.selectedUnit) {
+          if (this.sandboxPlacementDragging) {
+            this.sandboxPlacementDragging = false;
+            this.sandbox.cancelPlacementDrag();
+            this.sandboxOverlay.showCursorHint(0, 0, null);
+          }
+          if (this.sandbox.getEditorMode() !== 'SELECT_EDIT') {
+            this.sandbox.exitToolToSelect();
+            this.sandboxOverlay.showCursorHint(0, 0, null);
+            this.syncSandboxHudPanel('已返回选择编辑态');
+            return;
+          }
+          if (this.sandboxOverlay.isDetailDrawerOpen()) {
+            this.sandboxOverlay.closeDetailDrawer();
+            this.sandboxOverlay.forceRefreshDrawer();
+            return;
+          }
+          if (this.sandbox.selectedKeys.size > 0) {
             this.sandbox.clearSelectedUnit();
-            this.hud.showSandboxPanel(
-              this.sandbox.brush,
-              this.sandbox.getStatsSummary(),
-              '已取消选中',
-              this.sandbox.map.defaultPresetName,
-              this.sandbox.getEditState()
-            );
+            this.syncSandboxHudPanel('已取消选中');
+            return;
+          }
+        }
+        if (!mod && !e.altKey && k === 'v') {
+          if (this.sandbox.exitToolToSelect()) {
+            this.sandboxOverlay.showCursorHint(0, 0, null);
+            this.syncSandboxHudPanel();
+          }
+          return;
+        }
+        if (!mod && !e.altKey && matchesKeyBinding(e.code, this.cameraSettings.keybindings.rotateUnit)) {
+          if (this.sandboxPlacementDragging) {
+            const flipped = this.sandbox.flipLineDeployFacing();
+            if (flipped) {
+              this.sandboxOverlay.showCursorHint(this.pointerScreen.x, this.pointerScreen.y, flipped.text, flipped.invalid);
+              return;
+            }
+          }
+          const step = e.shiftKey ? 5 : 15;
+          if (this.sandbox.getEditorMode() === 'PLACE_ENTITY') {
+            this.sandbox.adjustPlacementHeading(step);
+            return;
+          }
+          const single = this.sandbox.getSingleSelectedEntity();
+          if (single && single.capabilities.hasFacing) {
+            const base = THREE.MathUtils.radToDeg(single.heading);
+            this.applySandboxUnitRotation(base + step, true);
             return;
           }
         }
@@ -1174,29 +1856,11 @@ class NavalBattleSimulation {
             if (nextTool === 'erase') this.sandbox.syncEraseTargetFromPreviousTool(prevTool);
             this.sandbox.syncCoastlineOverlay();
             this.sandbox.invalidateContourPreview();
-            this.hud.showSandboxPanel(
-              this.sandbox.brush,
-              this.sandbox.getStatsSummary(),
-              undefined,
-              this.sandbox.map.defaultPresetName,
-              this.sandbox.getEditState()
-            );
+            this.sandboxOverlay.closeDetailDrawer();
+            this.sandboxOverlay.showCursorHint(0, 0, null);
+            this.syncSandboxHudPanel();
             return;
           }
-        }
-        if (e.key === 'q' || e.key === 'Q' || e.key === 'e' || e.key === 'E') {
-          const step = e.shiftKey ? 2 : 10;
-          const delta = e.key === 'q' || e.key === 'Q' ? -step : step;
-          const base = this.sandbox.selectedUnit
-            ? THREE.MathUtils.radToDeg(this.sandbox.selectedUnit.heading)
-            : this.sandbox.brush.placementHeadingDeg;
-          this.applySandboxUnitRotation(base + delta, false);
-          const hdgSlider = document.getElementById('sb-hdg-slider') as HTMLInputElement | null;
-          const hdgVal = document.getElementById('sb-hdg-val');
-          const deg = Math.round(this.sandbox.brush.placementHeadingDeg);
-          if (hdgSlider) hdgSlider.value = String(deg);
-          if (hdgVal) hdgVal.textContent = String(deg);
-          return;
         }
       }
       if (this.rts.deploymentActive) {
@@ -1214,6 +1878,8 @@ class NavalBattleSimulation {
         if (e.key === 'Escape' && this.ecoDeployActive) {
           if (this.ecoPendingBuy) {
             this.ecoPendingBuy = null;
+            this.deployCtrl.clearGhost();
+            this.rebuildEcoMarkers();
             this.refreshDeploymentPanel();
             return;
           }
@@ -1224,45 +1890,95 @@ class NavalBattleSimulation {
             return;
           }
         }
-        if (e.key === 'q' || e.key === 'Q') {
-          if (this.ecoDeployActive) {
-            const step = e.shiftKey ? Math.PI / 60 : Math.PI / 18;
-            this.rotateSelectedEcoUnit(-step);
-          } else {
-            this.rts.rotateSelectedShip(-Math.PI / 12, !this.rts.restrictToFaction);
-            this.refreshDeploymentPanel();
-          }
-        } else if (e.key === 'e' || e.key === 'E') {
-          if (this.ecoDeployActive) {
-            const step = e.shiftKey ? Math.PI / 60 : Math.PI / 18;
+        if (this.ecoDeployActive && !mod && !e.altKey && matchesKeyBinding(e.code, this.cameraSettings.keybindings.rotateUnit)) {
+          e.preventDefault();
+          const step = e.shiftKey ? Math.PI / 36 : Math.PI / 12;
+          if (this.ecoPendingBuy) {
+            this.deployCtrl.rotateDefaultHeading(step);
+          } else if (this.ecoSelectedId) {
             this.rotateSelectedEcoUnit(step);
-          } else {
-            this.rts.rotateSelectedShip(Math.PI / 12, !this.rts.restrictToFaction);
-            this.refreshDeploymentPanel();
           }
+          return;
         }
         return;
       }
       if (this.inSetupScreen) return;
+      if (e.key === 'Alt' && this.isRTSEnabled()) {
+        this.battleAltOverviewHeld = true;
+      }
+      if (this.isRTSEnabled() && e.key >= '1' && e.key <= '9' && !e.altKey) {
+        const grpNum = Number(e.key);
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          const ids = Array.from(this.rts.selectedUnitIds);
+          if (ids.length > 0) {
+            this.rtsControlGroups.set(grpNum, ids);
+            this.onlinePanels.showToast(`已将 ${ids.length} 个单位编入 ${grpNum} 号编队`);
+          }
+          return;
+        }
+        const savedIds = this.rtsControlGroups.get(grpNum);
+        if (savedIds && savedIds.length > 0) {
+          e.preventDefault();
+          const allowed = this.getRTSAllowedFleet();
+          const allUnits = this.getAllSelectableUnits();
+          const idSet = new Set(savedIds);
+          const aliveMatched = allUnits.filter(
+            (u) => idSet.has(u.id) && (allowed === 'both' || u.fleet === allowed)
+          );
+          if (aliveMatched.length > 0) {
+            this.rts.selectUnits(aliveMatched, e.shiftKey);
+            this.rtsBarDirty = false;
+            this.refreshRTSBar();
+            const nowMs = performance.now();
+            const doubleTap =
+              this.lastControlGroupTap.num === grpNum && nowMs - this.lastControlGroupTap.timeMs < 380;
+            this.lastControlGroupTap = { num: grpNum, timeMs: nowMs };
+            if (doubleTap) {
+              const cx = aliveMatched.reduce((s, u) => s + u.position.x, 0) / aliveMatched.length;
+              const cz = aliveMatched.reduce((s, u) => s + u.position.z, 0) / aliveMatched.length;
+              if (this.cameraMode !== 'free') {
+                this.rtsCamera.syncFromCamera(this.cameraLookTarget);
+                this.cameraMode = 'free';
+                this.hud.setActiveCamera('free');
+                this.hud.setFocusedUnitBanner(null);
+              }
+              this.rtsCamera.focusOn({ x: cx, z: cz }, 520);
+            }
+          }
+          return;
+        }
+      }
       if (e.key === 'r' || e.key === 'R') {
         this.startNewBattle();
       } else if (e.key === 'x' || e.key === 'X') {
         this.toggleXRay();
       } else if (e.key === 'h' || e.key === 'H') {
         this.hud.toggleUIHidden();
-      } else if ((e.key === 'a' || e.key === 'A') && e.ctrlKey && this.isRTSEnabled()) {
+      } else if ((e.key === 'a' || e.key === 'A') && (e.ctrlKey || e.metaKey) && this.isRTSEnabled()) {
         e.preventDefault();
         this.rts.selectAllUnits(this.getAllSelectableUnits(), this.getRTSAllowedFleet());
         this.rtsBarDirty = false;
         this.refreshRTSBar();
       } else if ((e.key === 'z' || e.key === 'Z') && this.isRTSEnabled()) {
-        this.issueRTSOrder({ kind: 'stop' });
+        e.preventDefault();
+        this.handleRTSControlModeToggle();
+      } else if ((e.key === 'g' || e.key === 'G') && this.isRTSEnabled()) {
+        e.preventDefault();
+        this.toggleCarrierAirStrikeMode();
+      } else if ((e.key === 'l' || e.key === 'L') && this.isRTSEnabled()) {
+        e.preventDefault();
+        this.deployFromSelectedAmphibShips();
       } else if (e.key === 'Escape' && this.isRTSEnabled()) {
+        if (this.rtsAirStrikeTargeting) {
+          this.rtsAirStrikeTargeting = false;
+          this.battleOverlay.showCursorHint(0, 0, null);
+          this.refreshRTSBar();
+          return;
+        }
         this.rts.clearSelection();
         this.rtsBarDirty = false;
         this.refreshRTSBar();
-      } else if ((e.key === 'f' || e.key === 'F') && this.isRTSEnabled()) {
-        this.deployFromSelectedAmphibShips();
       } else if (e.key === ' ') {
         e.preventDefault();
         this.paused = !this.paused;
@@ -1278,13 +1994,19 @@ class NavalBattleSimulation {
 
   private enterMainMenu(): void {
     this.leaveOnlineRoom();
+    this.rtsAirStrikeTargeting = false;
+    this.battleOverlay.setVisible(false);
+    this.rts.showIslandAssaultHighlight(null);
     if (this.rts.deploymentActive) {
+      this.ecoDeployActive = false;
+      this.deployCtrl.setActive(false);
       this.deployRangeArc.hide();
       this.rts.exitDeployment();
       this.onlinePanels.hideDeploymentPanel();
     }
     if (this.sandbox.active) {
       this.sandbox.setActive(false);
+      this.sandboxOverlay.hideAll();
       this.hud.hideSandboxPanel();
     }
     if (this.xrayMode) {
@@ -1477,8 +2199,22 @@ class NavalBattleSimulation {
         teamB: pB.map((p) => p.classId),
       };
       this.customDeployments = {
-        teamA: pA.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
-        teamB: pB.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
+        teamA: pA.map((p, idx) => ({
+          rosterIdx: idx,
+          classId: p.classId,
+          x: p.x,
+          z: p.z,
+          heading: p.heading,
+          ...(p.aircraftLoadout !== undefined ? { aircraftLoadout: p.aircraftLoadout.map((e) => ({ ...e })) } : {}),
+        })),
+        teamB: pB.map((p, idx) => ({
+          rosterIdx: idx,
+          classId: p.classId,
+          x: p.x,
+          z: p.z,
+          heading: p.heading,
+          ...(p.aircraftLoadout !== undefined ? { aircraftLoadout: p.aircraftLoadout.map((e) => ({ ...e })) } : {}),
+        })),
       };
     }
     const activePVPLimits =
@@ -1486,6 +2222,7 @@ class NavalBattleSimulation {
         ? this.onlineRoomState?.limits ?? this.serverClient.getCachedLimits()
         : null;
     this.sandbox.setActive(false);
+    this.sandboxOverlay.hideAll();
     this.hud.hideSandboxPanel();
     this.terrain.loadMap(mapCfg);
     this.amphibious.loadMap(mapCfg, this.battleConfig, this.currentAirfieldOverrides, activePVPLimits);
@@ -1688,39 +2425,13 @@ class NavalBattleSimulation {
         ship.setRangeRingsVisible(this.showRangeRings);
         ship.setXRayMode(this.xrayMode);
 
-        // Apply exact economy-purchased carrier aircraft loadout using original rosterIdx (NOT sorted idx!)
+        // Apply exact configured carrier aircraft inventory (economy deployment OR sandbox preset carrier!)
         const ecoPlan = this.activeBattlePlans?.[fleet];
         const ecoShipEntry = ecoPlan?.ships[rosterIdx];
         if (ecoShipEntry && ship.config.airWing) {
-          const lo = ecoShipEntry.aircraftLoadout ?? [];
-          let f = 0;
-          let d = 0;
-          let t = 0;
-          for (const item of lo) {
-            if (item.count <= 0) continue;
-            const m = getAircraftModel(item.modelId);
-            if (m.role === 'fighter') {
-              f += item.count;
-              ship.config.airWing.fighterModelId = m.id;
-              ship.config.airWing.fighterName = m.nameCn;
-            } else if (m.role === 'dive_bomber') {
-              d += item.count;
-              ship.config.airWing.diveBomberModelId = m.id;
-              ship.config.airWing.diveBomberName = m.nameCn;
-            } else {
-              t += item.count;
-              ship.config.airWing.torpBomberModelId = m.id;
-              ship.config.airWing.torpBomberName = m.nameCn;
-            }
-          }
-          ship.fighterReserve = f;
-          ship.diveBomberReserve = d;
-          ship.torpBomberReserve = t;
-          ship.aircraftReserve = d + t;
-          ship.config.airWing.fighterReserve = f;
-          ship.config.airWing.diveBomberReserve = d;
-          ship.config.airWing.torpBomberReserve = t;
-          ship.config.airWing.totalAircraft = d + t;
+          ship.setCustomAircraftLoadout(ecoShipEntry.aircraftLoadout ?? []);
+        } else if (customPose?.aircraftLoadout !== undefined && ship.config.airWing) {
+          ship.setCustomAircraftLoadout(customPose.aircraftLoadout);
         }
 
         this.scene.add(ship.model.root);
@@ -1775,11 +2486,13 @@ class NavalBattleSimulation {
 
     const { mid, span } = this.computeFleetBounds();
     const overviewOffset = this.computeOverviewDistance(span);
-    this.controls.target.copy(mid);
+    this.syncCameraBoundsFromMap(mapCfg);
+    this.cameraLookTarget.copy(mid);
     this.camera.position
       .copy(mid)
       .add(new THREE.Vector3(perpX * overviewOffset.dist, overviewOffset.height, perpZ * overviewOffset.dist));
     this.camera.lookAt(mid);
+    this.rtsCamera.setPoseImmediate(mid, this.camera.position);
     this.cameraMode = showMainMenu ? 'cinematic' : 'overview';
     this.hud.setActiveCamera(this.cameraMode);
     this.hud.update(
@@ -1889,10 +2602,20 @@ class NavalBattleSimulation {
   private pickTargetFor(ship: Battleship): Battleship | null {
     const enemies = ship.config.fleet === 'teamA' ? this.teamB : this.teamA;
     // Honor player's manual RTS focus-fire / carrier strike target first if still afloat!
-    if (ship.rtsAttackTargetId) {
-      const manualTarget = enemies.find((e) => e.config.id === ship.rtsAttackTargetId && !e.isSinking());
+    if (ship.controlState.attackTargetId) {
+      const manualTarget = enemies.find(
+        (e) => e.config.id === ship.controlState.attackTargetId && !e.isSinking()
+      );
       if (manualTarget) return manualTarget;
-      ship.rtsAttackTargetId = null;
+      const returnedToAI = ship.controlState.onAttackTargetLost();
+      if (returnedToAI) {
+        this.addLog({
+          time: this.battleTime,
+          fleet: ship.config.fleet,
+          severity: 'info',
+          text: `📡 ${ship.config.nameCn} 目标已清除，转入自主作战`,
+        });
+      }
     }
     // Mission-killed ships NEVER lose aggro! Only a minor 180m tie-breaker favors active threats at equal range.
     // Carriers historically prioritize enemy Carriers (CV) and capital ships (BB/BC) over screening destroyers!
@@ -1982,7 +2705,7 @@ class NavalBattleSimulation {
         coastalThreat
       );
 
-      // Carrier Strike & Fighter CAP Launches (strikes enemy ships OR island bunkers/airfields!)
+      // Carrier Strike & Fighter CAP Launches (strikes enemy ships OR island bunkers/airfields/amphibious ships!)
       if (ship.config.airWing) {
         if (target || groundTarget) {
           const activeStrike = this.airWing.getActiveStrikeCountForCarrier(ship.config.id);
@@ -1993,20 +2716,24 @@ class NavalBattleSimulation {
           );
           if (wave) {
             if (!target && groundTarget) {
-              // Island-assault wave: run pre-launch Task & Loadout Allocator (clustering, reservation, loadout solver, SEAD sequencing!)
+              // Island-assault / amphibious-target wave: run pre-launch Task & Loadout Allocator
               const snapshots = this.amphibious.getEnemyShoreTargetSnapshots(ship.config.fleet);
               const curFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
-              const escortCnt = ship.tryLaunchEscortFighters(curFighters, 3);
-              const diveCnt = wave.role === 'dive_bomber' ? wave.count : Math.max(0, Math.ceil(wave.count * 0.6));
-              const torpCnt = Math.max(0, wave.count - diveCnt);
+              const escort = ship.tryLaunchEscortFighters(curFighters, 3);
+              const diveCnt = wave.role === 'dive_bomber' ? wave.count : 0;
+              const torpCnt = wave.role === 'torp_bomber' ? wave.count : 0;
               const wavePlan = planCarrierIslandWave(snapshots, {
                 carrierPos: ship.position,
                 availableDiveBombers: diveCnt,
                 availableTorpBombers: torpCnt,
-                availableFighters: escortCnt,
-                maxDeckSlots: wave.count + escortCnt,
+                availableFighters: escort.count,
+                maxDeckSlots: wave.count + escort.count,
               });
-              this.airWing.launchPlannedIslandWave(ship, wavePlan, this.battleTime, this.addLog);
+              this.airWing.launchPlannedIslandWave(ship, wavePlan, this.battleTime, this.addLog, {
+                dive_bomber: wave.role === 'dive_bomber' ? wave.modelIds : undefined,
+                torp_bomber: wave.role === 'torp_bomber' ? wave.modelIds : undefined,
+                fighter: escort.modelIds,
+              });
             } else {
               const strikeSquadId = this.airWing.launchSquadron(
                 ship,
@@ -2016,30 +2743,32 @@ class NavalBattleSimulation {
                 this.battleTime,
                 this.addLog,
                 null,
-                { mission: 'strike' }
+                { mission: 'strike', modelIds: wave.modelIds }
               );
               // Launch coordinated escort fighters with the strike package (protect bombers & suppress target AA!)
               const curFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
-              const escortCnt = ship.tryLaunchEscortFighters(curFighters, 3);
-              if (escortCnt > 0 && strikeSquadId > 0) {
+              const escort = ship.tryLaunchEscortFighters(curFighters, 3);
+              if (escort.count > 0 && strikeSquadId > 0) {
                 this.airWing.launchSquadron(
                   ship,
                   target,
                   'fighter',
-                  escortCnt,
+                  escort.count,
                   this.battleTime,
                   this.addLog,
                   null,
-                  { mission: 'escort', escortSquadronId: strikeSquadId }
+                  { mission: 'escort', escortSquadronId: strikeSquadId, modelIds: escort.modelIds }
                 );
               }
             }
           }
         }
         const activeFighters = this.airWing.getActiveFightersForCarrier(ship.config.id);
-        const capCount = ship.tryLaunchFighterCAP(dt, activeFighters);
-        if (capCount > 0) {
-          this.airWing.launchSquadron(ship, null, 'fighter', capCount, this.battleTime, this.addLog);
+        const cap = ship.tryLaunchFighterCAP(dt, activeFighters);
+        if (cap.count > 0) {
+          this.airWing.launchSquadron(ship, null, 'fighter', cap.count, this.battleTime, this.addLog, null, {
+            modelIds: cap.modelIds,
+          });
         }
       }
 
@@ -2162,7 +2891,10 @@ class NavalBattleSimulation {
         this.battleTime,
         this.addLog,
         launch.modelId,
-        { mission: launch.role === 'fighter' ? 'cap' : 'strike' }
+        {
+          mission: launch.role === 'fighter' ? 'cap' : 'strike',
+          groundTargetPositions: launch.groundTargetPositions,
+        }
       );
       if (launch.escortModelId && launch.escortCount && launch.escortCount > 0 && launchedSquadId > 0) {
         this.airWing.launchFromAirfield(
@@ -2304,9 +3036,12 @@ class NavalBattleSimulation {
       return;
     }
 
-    // Mission-Kill choice modal (only for pure sea battles or when attacker fleet is crippled)
+    // Mission-Kill choice modal (only for pure sea battles or when no amphibious landing force remains)
     if (!this.continueUntilSunkMode && !this.missionKillModalShown) {
-      const teamAOut = this.teamA.length > 0 && this.teamA.every((s) => s.isOutOfAction());
+      const redHasLandingForce =
+        amphibSum.enabled && this.amphibious.getRemainingLandingPower('teamA').total > 0;
+      const teamAOut =
+        !redHasLandingForce && this.teamA.length > 0 && this.teamA.every((s) => s.isOutOfAction());
       const teamBOut = !amphibSum.enabled && this.teamB.length > 0 && this.teamB.every((s) => s.isOutOfAction());
       if (teamAOut || teamBOut) {
         this.missionKillModalShown = true;
@@ -2415,51 +3150,97 @@ class NavalBattleSimulation {
     return { dist: camDist, height: camHeight };
   }
 
-  private updateCamera(realDt: number): void {
-    const { mid, span } = this.computeFleetBounds();
-    this.ocean.update(this.battleTime, mid);
+  private syncCameraBoundsFromMap(mapCfg: MapConfig): void {
+    let minX = -3200;
+    let maxX = 3200;
+    let minZ = -3200;
+    let maxZ = 3200;
 
-    // Distance-adaptive pan & zoom speeds so panning at max zoom-out stays fast and responsive
-    const camDist = this.camera.position.distanceTo(this.controls.target);
-    this.controls.panSpeed = THREE.MathUtils.clamp(camDist / 1050, 1.0, 5.2);
-    this.controls.zoomSpeed = THREE.MathUtils.clamp(0.95 + camDist / 3600, 1.0, 2.6);
+    const expand = (x: number, z: number, pad = 900) => {
+      if (x - pad < minX) minX = x - pad;
+      if (x + pad > maxX) maxX = x + pad;
+      if (z - pad < minZ) minZ = z - pad;
+      if (z + pad > maxZ) maxZ = z + pad;
+    };
 
-    // Smooth WASD / Arrow-key horizontal camera panning
-    if (!this.inMainMenu && this.cameraKeysDown.size > 0) {
-      let moveF = 0;
-      let moveR = 0;
-      if (this.cameraKeysDown.has('KeyW') || this.cameraKeysDown.has('ArrowUp')) moveF += 1;
-      if (this.cameraKeysDown.has('KeyS') || this.cameraKeysDown.has('ArrowDown')) moveF -= 1;
-      if (this.cameraKeysDown.has('KeyD') || this.cameraKeysDown.has('ArrowRight')) moveR += 1;
-      if (this.cameraKeysDown.has('KeyA') || this.cameraKeysDown.has('ArrowLeft')) moveR -= 1;
-      if (moveF !== 0 || moveR !== 0) {
-        if (this.cameraMode !== 'free') {
-          this.cameraMode = 'free';
-          this.hud.setActiveCamera('free');
-        }
-        const fwd = new THREE.Vector3().subVectors(this.controls.target, this.camera.position);
-        fwd.y = 0;
-        if (fwd.lengthSq() < 1e-4) fwd.set(0, 0, -1);
-        fwd.normalize();
-        const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
-        const dir = new THREE.Vector3().addScaledVector(fwd, moveF).addScaledVector(right, moveR);
-        if (dir.lengthSq() > 1e-4) dir.normalize();
-        const boost = this.cameraKeysDown.has('ShiftLeft') || this.cameraKeysDown.has('ShiftRight') ? 1.75 : 1.0;
-        const speed = Math.max(550, camDist * 0.95) * boost;
-        const step = dir.multiplyScalar(speed * realDt);
-        const nextTx = THREE.MathUtils.clamp(this.controls.target.x + step.x, -7500, 7500);
-        const nextTz = THREE.MathUtils.clamp(this.controls.target.z + step.z, -7500, 7500);
-        const dx = nextTx - this.controls.target.x;
-        const dz = nextTz - this.controls.target.z;
-        this.controls.target.x += dx;
-        this.controls.target.z += dz;
-        this.camera.position.x += dx;
-        this.camera.position.z += dz;
-      }
+    for (const isl of mapCfg.islands) {
+      expand(isl.x, isl.z, Math.max(900, isl.avoidRadius + 600));
+    }
+    const zones = computeMapDeployZones(mapCfg);
+    expand(zones.teamA.minX, zones.teamA.minZ, 700);
+    expand(zones.teamA.maxX, zones.teamA.maxZ, 700);
+    expand(zones.teamB.minX, zones.teamB.minZ, 700);
+    expand(zones.teamB.maxX, zones.teamB.maxZ, 700);
+
+    for (const ps of mapCfg.presetShips ?? []) {
+      expand(ps.x, ps.z, 700);
     }
 
+    const span = Math.max(maxX - minX, maxZ - minZ);
+    const dynamicMaxDist = Math.max(4500, Math.min(9000, Math.round(span * 0.72)));
+    this.rtsCamera.setBounds({ minX, maxX, minZ, maxZ, maxDistance: dynamicMaxDist });
+
+    const cx = (minX + maxX) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const defaultDist = THREE.MathUtils.clamp(span * 0.42, 1800, 4200);
+    this.rtsCamera.setDefaultView({ x: cx, z: cz }, defaultDist, 0, 56);
+  }
+
+  private handleCameraFocusRequest(): void {
+    if (this.sandbox.active) {
+      const selected = this.sandbox.getSelectedEntities();
+      if (selected.length > 0) {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minZ = Infinity;
+        let maxZ = -Infinity;
+        let maxFoot = 60;
+        for (const e of selected) {
+          minX = Math.min(minX, e.x);
+          maxX = Math.max(maxX, e.x);
+          minZ = Math.min(minZ, e.z);
+          maxZ = Math.max(maxZ, e.z);
+          maxFoot = Math.max(maxFoot, e.footprintRadius);
+        }
+        const cx = (minX + maxX) * 0.5;
+        const cz = (minZ + maxZ) * 0.5;
+        const span = Math.hypot(maxX - minX, maxZ - minZ);
+        const dist = THREE.MathUtils.clamp(Math.max(span * 1.4, maxFoot * 5.2), 260, 1400);
+        this.rtsCamera.focusOn({ x: cx, z: cz }, dist);
+        return;
+      }
+      if (this.sandbox.getEditorMode() === 'TERRAIN_EDIT') {
+        const isl = this.sandbox.getSelectedIsland();
+        if (isl) {
+          const dist = THREE.MathUtils.clamp(isl.avoidRadius * 1.9, 680, 2400);
+          this.rtsCamera.focusOn({ x: isl.x, z: isl.z }, dist);
+        }
+      }
+      return;
+    }
+
+    if (!this.inSetupScreen && !this.inMainMenu) {
+      const targetId = this.focusedUnitId ?? this.focusedShipId;
+      const ship = targetId ? this.shipById.get(targetId) : undefined;
+      if (ship) {
+        this.rtsCamera.focusOn(ship.position, Math.max(240, ship.config.length * 2.2));
+        return;
+      }
+      const allUnits = this.getAllSelectableUnits();
+      const u = targetId ? allUnits.find((it) => it.id === targetId) : undefined;
+      if (u) {
+        this.rtsCamera.focusOn(u.position, Math.max(220, u.followDist * 2.2));
+      }
+    }
+  }
+
+  private updateCamera(realDt: number): void {
+    const { mid, span } = this.computeFleetBounds();
+    this.ocean.update(this.battleTime, this.cameraMode === 'free' ? this.rtsCamera.getTarget() : mid);
+
     if (this.cameraMode === 'free') {
-      this.controls.update();
+      this.rtsCamera.update(realDt);
+      this.cameraLookTarget.copy(this.rtsCamera.getTarget());
       return;
     }
 
@@ -2475,9 +3256,9 @@ class NavalBattleSimulation {
       const { dist: camDist, height: camHeight } = this.computeOverviewDistance(span);
       const desiredPos = mid.clone().addScaledVector(perp, camDist).add(new THREE.Vector3(0, camHeight, 0));
 
-      this.controls.target.lerp(mid, lerpRate);
+      this.cameraLookTarget.lerp(mid, lerpRate);
       this.camera.position.lerp(desiredPos, lerpRate * 0.7);
-      this.camera.lookAt(this.controls.target);
+      this.camera.lookAt(this.cameraLookTarget);
     } else if (this.cameraMode === 'cinematic') {
       this.cinematicAngle += realDt * 0.14;
       const radius = Math.max(540, span * 0.72);
@@ -2486,9 +3267,9 @@ class NavalBattleSimulation {
         160 + Math.sin(this.cinematicAngle * 0.7) * 65,
         mid.z + Math.sin(this.cinematicAngle) * radius
       );
-      this.controls.target.lerp(mid, lerpRate);
+      this.cameraLookTarget.lerp(mid, lerpRate);
       this.camera.position.lerp(desiredPos, lerpRate * 0.65);
-      this.camera.lookAt(this.controls.target);
+      this.camera.lookAt(this.cameraLookTarget);
     } else if (this.cameraMode === 'follow') {
       const targetId = this.focusedUnitId ?? this.focusedShipId;
       const focusShip = targetId ? this.shipById.get(targetId) : undefined;
@@ -2510,9 +3291,9 @@ class NavalBattleSimulation {
         lookAtPt.y = focusShip.config.freeboard * 1.2;
 
         this.lastFocusedPos.copy(focusShip.position);
-        this.controls.target.lerp(lookAtPt, lerpRate * 1.4);
+        this.cameraLookTarget.lerp(lookAtPt, lerpRate * 1.4);
         this.camera.position.lerp(desiredPos, lerpRate * 1.2);
-        this.camera.lookAt(this.controls.target);
+        this.camera.lookAt(this.cameraLookTarget);
         this.hud.setFocusedUnitBanner({
           id: focusShip.config.id,
           kind: 'ship',
@@ -2525,7 +3306,6 @@ class NavalBattleSimulation {
           followHeight: height,
         });
       } else {
-        // Universal Unit Camera: follow ANY Aircraft, Tank, Infantry, Artillery, Landing Craft, Bunker, Airfield, or Flag!
         const allUnits = this.getAllSelectableUnits();
         const found = targetId ? allUnits.find((u) => u.id === targetId) : undefined;
         if (found) {
@@ -2537,13 +3317,13 @@ class NavalBattleSimulation {
             .add(new THREE.Vector3(0, found.followHeight, 0));
           const lookAtPt = found.position.clone().add(new THREE.Vector3(0, found.kind === 'aircraft' ? 0 : 4, 0));
 
-          this.controls.target.lerp(lookAtPt, lerpRate * 2.2);
+          this.cameraLookTarget.lerp(lookAtPt, lerpRate * 2.2);
           this.camera.position.lerp(desiredPos, lerpRate * 1.8);
-          this.camera.lookAt(this.controls.target);
+          this.camera.lookAt(this.cameraLookTarget);
           this.hud.setFocusedUnitBanner(found);
         } else {
-          this.controls.target.lerp(this.lastFocusedPos, lerpRate);
-          this.camera.lookAt(this.controls.target);
+          this.cameraLookTarget.lerp(this.lastFocusedPos, lerpRate);
+          this.camera.lookAt(this.cameraLookTarget);
           this.hud.setFocusedUnitBanner(null);
         }
       }
@@ -2559,12 +3339,18 @@ class NavalBattleSimulation {
     this.lastFrameMs = now;
 
     if (!this.paused) {
-      const scaledDt = realDt * this.timeScale;
+      const scaledDt = Math.min(0.4, Math.max(0, realDt * this.timeScale));
       const maxSubStep = 0.04;
       let remaining = scaledDt;
-      while (remaining > 0.0001) {
+      let subSteps = 0;
+      while (remaining > 0.0001 && subSteps++ < 12) {
         const step = Math.min(remaining, maxSubStep);
-        this.stepSimulation(step);
+        try {
+          this.stepSimulation(step);
+        } catch (err) {
+          console.error('[SimulationStepError]', err);
+          break;
+        }
         remaining -= step;
       }
     } else if (this.inMainMenu) {
@@ -2585,13 +3371,21 @@ class NavalBattleSimulation {
 
     this.updateCamera(realDt);
     this.updateRangeRingHover();
-    this.rts.updateRTSVisuals(
-      this.allShips,
-      this.battleTime,
-      this.isRTSEnabled() && !this.inSetupScreen,
-      this.isRTSEnabled() && !this.inSetupScreen ? this.getAllSelectableUnits() : [],
-      this.isRTSEnabled() && !this.inSetupScreen ? this.amphibious.getActiveOrderLines() : []
-    );
+    try {
+      const rtsOn = this.isRTSEnabled() && !this.inSetupScreen;
+      this.rts.updateRTSVisuals(
+        this.allShips,
+        this.battleTime,
+        rtsOn,
+        rtsOn ? this.getAllSelectableUnits() : [],
+        rtsOn ? this.amphibious.getActiveOrderLines() : [],
+        rtsOn ? this.getRTSAllowedFleet() : 'both',
+        this.battleHoveredUnitId,
+        this.battleAltOverviewHeld
+      );
+    } catch (err) {
+      console.error('[RTSVisualsError]', err);
+    }
 
     // Online PVP Host periodically sends lightweight position/heading sync snapshot to Guest
     if (
@@ -2616,6 +3410,43 @@ class NavalBattleSimulation {
       }
     }
 
+    if (this.ecoDeployActive && this.rts.deploymentActive) {
+      this.deployCtrl.syncOverlays(
+        this.camera,
+        this.ecoPlan,
+        this.rts.deployFleet,
+        this.ecoSelectedId,
+        window.innerWidth,
+        window.innerHeight
+      );
+    }
+
+    const battleRtsActive = this.isRTSEnabled() && !this.inSetupScreen && !this.inMainMenu;
+    this.battleOverlay.setVisible(battleRtsActive);
+    if (battleRtsActive) {
+      try {
+        this.syncBattleOverlayIcons();
+      } catch (err) {
+        console.error('[BattleOverlayError]', err);
+      }
+    }
+
+    if (this.sandbox.active) {
+      this.sandbox.syncFrameVisuals(this.camera);
+      this.sandboxOverlay.syncFrame({
+        active: true,
+        mode: this.sandbox.getEditorMode(),
+        entities: this.sandbox.getAllEntities(),
+        selected: this.sandbox.getSelectedEntities(),
+        hoveredKey: this.sandbox.hoveredEntityKey,
+        isDraggingOrRotating:
+          this.sandboxEntityDragging || this.sandboxRotateDragging || this.sandboxBoxSelecting,
+        map: this.sandbox.map,
+        camera: this.camera,
+        terrain: this.terrain,
+      });
+    }
+
     this.renderer.render(this.scene, this.camera);
 
     this.hudUpdateAccum += realDt;
@@ -2637,7 +3468,8 @@ class NavalBattleSimulation {
         this.amphibious.getSummary(),
         this.getAllSelectableUnits(),
         this.amphibious.getAmphibiousShipsHudInfo(),
-        this.isRTSEnabled() ? this.getRTSAllowedFleet() : null
+        this.isRTSEnabled() ? this.getRTSAllowedFleet() : null,
+        this.isRTSEnabled() ? this.rts.selectedUnitIds : undefined
       );
     }
   };
@@ -2732,19 +3564,38 @@ class NavalBattleSimulation {
 
     this.cameraMode = 'free';
     this.hud.setActiveCamera('free');
-    this.controls.target.set(450, 0, 0);
-    this.camera.position.set(-1400, 2200, 2600);
-    this.controls.update();
+    this.syncCameraBoundsFromMap(this.sandbox.map);
+    this.rtsCamera.setPoseImmediate(new THREE.Vector3(450, 0, 0), new THREE.Vector3(450, 2100, 2200));
+    this.rtsCamera.setDefaultView({ x: 450, z: 0 }, 3000, 0, 52);
+  }
+
+  private syncSandboxHudPanel(statusMsg?: string): void {
+    this.hud.showSandboxPanel(
+      this.sandbox.brush,
+      this.sandbox.getStatsSummary(),
+      statusMsg,
+      this.sandbox.map.defaultPresetName,
+      this.sandbox.getEditState()
+    );
+  }
+
+  private syncEntityMeshRotationInPlace(
+    ent: { kind: string; id?: string; x: number; z: number },
+    headingRad: number
+  ): void {
+    if (ent.kind === 'preset_ship' || ent.kind === 'capture_point' || ent.kind === 'spawn_point') return;
+    const ampKind = ent.kind === 'bunker' ? 'fort' : (ent.kind as 'battery' | 'fort' | 'garrison' | 'airfield');
+    this.amphibious.updateUnitHeadingInPlace(ampKind, { id: ent.id, x: ent.x, z: ent.z }, headingRad);
+    if (ent.kind === 'airfield' && ent.id) {
+      this.terrain.updateAirfieldHeading(ent.id, headingRad);
+    }
   }
 
   private applySandboxUnitRotation(deg: number, commit: boolean): void {
     if (!this.sandbox.setSelectedUnitHeadingDeg(deg, commit)) return;
-    const u = this.sandbox.selectedUnit;
-    if (!u || u.kind === 'preset_ship' || u.kind === 'capture_point') return;
-    this.amphibious.updateUnitHeadingInPlace(u.kind, { id: u.id, x: u.x, z: u.z }, u.heading);
-    if (u.kind === 'airfield' && u.id) {
-      this.terrain.updateAirfieldHeading(u.id, u.heading);
-    }
+    const u = this.sandbox.getSingleSelectedEntity();
+    if (!u) return;
+    this.syncEntityMeshRotationInPlace(u, u.heading);
   }
 
   private performSandboxUndo(): void {
@@ -2810,6 +3661,8 @@ class NavalBattleSimulation {
     this.terrain.loadMap(this.sandbox.map);
     this.amphibious.loadMap(this.sandbox.map, this.battleConfig);
     this.sandbox.rebuildSpawnMarkers();
+    this.sandbox.syncSelectionVisuals(false, true);
+    this.syncCameraBoundsFromMap(this.sandbox.map);
     this.hud.showSandboxPanel(
       this.sandbox.brush,
       this.sandbox.getStatsSummary(),
@@ -2994,6 +3847,7 @@ class NavalBattleSimulation {
       this.saveActiveSandboxMap('save', () => {
         this.sandboxEntrySnapshotJson = null;
         this.sandbox.setActive(false);
+        this.sandboxOverlay.hideAll();
         this.hud.hideSandboxPanel();
         this.enterMainMenu();
       });
@@ -3011,6 +3865,7 @@ class NavalBattleSimulation {
       this.sandboxEntrySnapshotJson = null;
       this.sandboxSaveSource = null;
       this.sandbox.setActive(false);
+      this.sandboxOverlay.hideAll();
       this.hud.hideSandboxPanel();
       this.enterMainMenu();
     });
@@ -3023,6 +3878,7 @@ class NavalBattleSimulation {
     this.saveActiveSandboxMap('save', () => {
       this.sandboxEntrySnapshotJson = null;
       this.sandbox.setActive(false);
+      this.sandboxOverlay.hideAll();
       this.hud.hideSandboxPanel();
       this.currentMapId = 'sandbox';
       this.customDeployments = null;
@@ -3035,8 +3891,22 @@ class NavalBattleSimulation {
           teamB: pB.map((p) => p.classId),
         };
         this.customDeployments = {
-          teamA: pA.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
-          teamB: pB.map((p, idx) => ({ rosterIdx: idx, classId: p.classId, x: p.x, z: p.z, heading: p.heading })),
+          teamA: pA.map((p, idx) => ({
+            rosterIdx: idx,
+            classId: p.classId,
+            x: p.x,
+            z: p.z,
+            heading: p.heading,
+            ...(p.aircraftLoadout !== undefined ? { aircraftLoadout: p.aircraftLoadout.map((e) => ({ ...e })) } : {}),
+          })),
+          teamB: pB.map((p, idx) => ({
+            rosterIdx: idx,
+            classId: p.classId,
+            x: p.x,
+            z: p.z,
+            heading: p.heading,
+            ...(p.aircraftLoadout !== undefined ? { aircraftLoadout: p.aircraftLoadout.map((e) => ({ ...e })) } : {}),
+          })),
         };
       }
       if (this.sandbox.map.defaultPreset && typeof this.sandbox.map.defaultPreset === 'object') {
@@ -3207,7 +4077,438 @@ class NavalBattleSimulation {
     }
   }
 
-  private handleRTSRightClick(clientX: number, clientY: number): void {
+  private getUnitTypeKey(u: SelectableUnitInfo): string {
+    if (u.kind === 'ship') {
+      const sh = this.shipById.get(u.id);
+      return sh ? `ship:${sh.config.classId}` : `ship:${u.label}`;
+    }
+    if (u.id.startsWith('as-')) {
+      const as = this.amphibious.getAmphibiousShipById(u.id);
+      return as ? `amphib:${as.classId}` : 'amphib';
+    }
+    return `${u.kind}:${u.label.split(' ')[0]}`;
+  }
+
+  private selectSameTypeUnitsInView(typeKey: string): void {
+    const allowed = this.getRTSAllowedFleet();
+    const units = this.getAllSelectableUnits();
+    const proj = new THREE.Vector3();
+    const matched: SelectableUnitInfo[] = [];
+    for (const u of units) {
+      if (allowed !== 'both' && u.fleet !== allowed) continue;
+      if (this.getUnitTypeKey(u) !== typeKey) continue;
+      proj.copy(u.position).project(this.camera);
+      if (proj.z < -1 || proj.z > 1) continue;
+      const sx = (proj.x * 0.5 + 0.5) * window.innerWidth;
+      const sy = (-proj.y * 0.5 + 0.5) * window.innerHeight;
+      if (sx >= 0 && sx <= window.innerWidth && sy >= 0 && sy <= window.innerHeight) {
+        matched.push(u);
+      }
+    }
+    if (matched.length > 0) {
+      this.rts.selectUnits(matched, false);
+      this.rtsBarDirty = false;
+      this.refreshRTSBar();
+    }
+  }
+
+  private getSelectedPrimaryControlMode(): UnitControlMode | null {
+    for (const id of this.rts.selectedUnitIds) {
+      const sh = this.shipById.get(id);
+      if (sh && !sh.isSinking()) return sh.controlState.mode;
+      const ampMode = this.amphibious.getUnitControlMode(id);
+      if (ampMode) return ampMode;
+    }
+    return null;
+  }
+
+  private getSelectedPrimaryTacticalDisplay(): {
+    mode: UnitControlMode;
+    label: string;
+    cssClass: string;
+  } | null {
+    for (const id of this.rts.selectedUnitIds) {
+      const sh = this.shipById.get(id);
+      if (sh && !sh.isSinking()) {
+        const d = getTacticalStatusDisplay(sh.controlState.mode, {
+          moving: sh.controlState.waypoints.length > 0,
+          hasAttackTarget: !!sh.controlState.attackTargetId,
+          hasBattleLineHeading: sh.controlState.desiredFinalHeading !== null,
+        });
+        return { mode: d.mode, label: d.shortLabel, cssClass: d.cssClass };
+      }
+      if (id.startsWith('as-')) {
+        const info = this.amphibious.getAmphibiousShipsHudInfo().find((a) => a.unitId === id);
+        if (info && info.alive) {
+          const d = getTacticalStatusDisplay(info.controlMode, {
+            moving: info.moving,
+            isAmphibiousAssault: info.assaultActive,
+            isAmphibiousCarrier: true,
+          });
+          return { mode: d.mode, label: d.shortLabel, cssClass: d.cssClass };
+        }
+      }
+      const ampMode = this.amphibious.getUnitControlMode(id);
+      if (ampMode) {
+        const d = getTacticalStatusDisplay(ampMode);
+        return { mode: d.mode, label: d.shortLabel, cssClass: d.cssClass };
+      }
+    }
+    return null;
+  }
+
+  private handleRTSControlModeToggle(): void {
+    if (this.rts.selectedUnitIds.size === 0) return;
+    const allowed = this.getRTSAllowedFleet();
+    const shipIds = Array.from(this.rts.selectedShipIds);
+    const otherIds = Array.from(this.rts.selectedUnitIds).filter((id) => !this.rts.selectedShipIds.has(id));
+
+    // Unify mixed multi-selections cleanly based on the primary selected unit's current mode:
+    // AI_AUTO -> MANUAL_LOCKED (直属指挥), MANUAL_TEMP / MANUAL_LOCKED -> AI_AUTO (自主作战)
+    const primaryMode = this.getSelectedPrimaryControlMode() ?? 'AI_AUTO';
+    const nextMode: UnitControlMode = primaryMode === 'AI_AUTO' ? 'MANUAL_LOCKED' : 'AI_AUTO';
+
+    let changedCount = 0;
+    for (const id of shipIds) {
+      const sh = this.shipById.get(id);
+      if (!sh || sh.isSinking()) continue;
+      if (allowed !== 'both' && sh.config.fleet !== allowed) continue;
+      sh.controlState.setMode(nextMode, true);
+      changedCount++;
+    }
+    changedCount += this.amphibious.setControlModeForUnits(otherIds, nextMode, allowed);
+    if (changedCount === 0) return;
+
+    const modeName = nextMode === 'AI_AUTO' ? '自主作战' : '直属指挥';
+    this.onlinePanels.showToast(`${changedCount} 个单位已转入${modeName}`);
+    this.addLog({
+      time: this.battleTime,
+      fleet: allowed === 'both' ? undefined : allowed,
+      severity: 'info',
+      text: `${nextMode === 'AI_AUTO' ? '📡' : '⚓'} ${changedCount} 个选中单位已转入${modeName}`,
+    });
+    this.rtsBarDirty = false;
+    this.refreshRTSBar();
+  }
+
+  private getSelectedFriendlyCarriers(): Battleship[] {
+    const allowed = this.getRTSAllowedFleet();
+    const out: Battleship[] = [];
+    for (const id of this.rts.selectedShipIds) {
+      const sh = this.shipById.get(id);
+      if (!sh || sh.isSinking() || !sh.config.airWing) continue;
+      if (allowed !== 'both' && sh.config.fleet !== allowed) continue;
+      out.push(sh);
+    }
+    return out;
+  }
+
+  private toggleCarrierAirStrikeMode(): void {
+    const cvs = this.getSelectedFriendlyCarriers();
+    if (cvs.length === 0) {
+      this.rtsAirStrikeTargeting = false;
+      this.battleOverlay.showCursorHint(0, 0, null);
+      this.onlinePanels.showToast('请先选中己方航空母舰', true);
+      return;
+    }
+    this.rtsAirStrikeTargeting = !this.rtsAirStrikeTargeting;
+    if (!this.rtsAirStrikeTargeting) {
+      this.battleOverlay.showCursorHint(0, 0, null);
+    } else {
+      this.onlinePanels.showToast('空袭模式：左键点击敌舰或岛屿发动打击（右键/Esc取消）');
+    }
+    this.refreshRTSBar();
+  }
+
+  private dispatchCarrierAirStrike(
+    targetShip: Battleship | null,
+    targetPos: THREE.Vector3 | null,
+    targetLabel: string
+  ): void {
+    const cvs = this.getSelectedFriendlyCarriers();
+    this.rtsAirStrikeTargeting = false;
+    this.battleOverlay.showCursorHint(0, 0, null);
+    if (cvs.length === 0) {
+      this.refreshRTSBar();
+      return;
+    }
+
+    let launchedTotal = 0;
+    for (const cv of cvs) {
+      const aw = cv.config.airWing;
+      if (!aw || cv.flightDeckBlocked || cv.aircraftReserve <= 0) continue;
+      const role: 'dive_bomber' | 'torp_bomber' =
+        cv.diveBomberReserve > 0 ? 'dive_bomber' : 'torp_bomber';
+      const avail = role === 'dive_bomber' ? cv.diveBomberReserve : cv.torpBomberReserve;
+      const desired = Math.min(aw.squadronSize, avail);
+      if (desired <= 0) continue;
+
+      let count = desired;
+      let strikeModelIds: import('./types').AircraftModelId[] | undefined;
+      if (cv.hasCustomCarrierStock) {
+        strikeModelIds = cv.drawStockForRole(role, desired);
+        count = strikeModelIds.length;
+        if (count <= 0) continue;
+      } else {
+        if (role === 'dive_bomber') cv.diveBomberReserve -= count;
+        else cv.torpBomberReserve -= count;
+        cv.aircraftReserve = cv.diveBomberReserve + cv.torpBomberReserve;
+      }
+      cv.stats.planesLaunched += count;
+      cv.launchTimer = Math.max(cv.launchTimer, aw.launchCooldownSec * 0.85);
+
+      if (targetShip) {
+        cv.controlState.issueAttackOrder(targetShip.config.id, false);
+        const sqId = this.airWing.launchSquadron(
+          cv,
+          targetShip,
+          role,
+          count,
+          this.battleTime,
+          this.addLog,
+          null,
+          { mission: 'strike', modelIds: strikeModelIds }
+        );
+        const activeF = this.airWing.getActiveFightersForCarrier(cv.config.id);
+        const escort = cv.tryLaunchEscortFighters(activeF, 3);
+        if (escort.count > 0 && sqId > 0) {
+          this.airWing.launchSquadron(cv, targetShip, 'fighter', escort.count, this.battleTime, this.addLog, null, {
+            mission: 'escort',
+            escortSquadronId: sqId,
+            modelIds: escort.modelIds,
+          });
+        }
+        launchedTotal += count;
+      } else if (targetPos) {
+        const snapshots = this.amphibious
+          .getEnemyShoreTargetSnapshots(cv.config.fleet)
+          .filter((t) => t.position.distanceTo(targetPos) <= 1100);
+        const activeF = this.airWing.getActiveFightersForCarrier(cv.config.id);
+        const escort = cv.tryLaunchEscortFighters(activeF, 3);
+        if (snapshots.length > 0) {
+          const diveCnt = role === 'dive_bomber' ? count : 0;
+          const torpCnt = role === 'torp_bomber' ? count : 0;
+          const wavePlan = planCarrierIslandWave(snapshots, {
+            carrierPos: cv.position,
+            availableDiveBombers: diveCnt,
+            availableTorpBombers: torpCnt,
+            availableFighters: escort.count,
+            maxDeckSlots: count + escort.count,
+          });
+          this.airWing.launchPlannedIslandWave(cv, wavePlan, this.battleTime, this.addLog, {
+            dive_bomber: role === 'dive_bomber' ? strikeModelIds : undefined,
+            torp_bomber: role === 'torp_bomber' ? strikeModelIds : undefined,
+            fighter: escort.modelIds,
+          });
+        } else {
+          this.airWing.launchSquadron(
+            cv,
+            null,
+            role,
+            count,
+            this.battleTime,
+            this.addLog,
+            targetPos.clone(),
+            { mission: 'strike', modelIds: strikeModelIds }
+          );
+        }
+        launchedTotal += count;
+      }
+    }
+
+    if (launchedTotal > 0) {
+      if (targetShip) this.rts.spawnCommandRipple(targetShip.position, 'attack');
+      else if (targetPos) this.rts.spawnCommandRipple(targetPos, 'attack');
+      this.onlinePanels.showToast(`✈ 已起飞 ${launchedTotal} 架舰载机空袭 ${targetLabel}`);
+    } else {
+      this.onlinePanels.showToast('当前航母甲板受阻或无可用攻击机库存', true);
+    }
+    this.refreshRTSBar();
+  }
+
+  private executeCarrierAirStrikeAtScreen(clientX: number, clientY: number): void {
+    const allowed = this.getRTSAllowedFleet();
+    const clickedShip = this.pickShipAtScreen(clientX, clientY);
+    if (clickedShip && (allowed === 'both' || clickedShip.config.fleet !== allowed)) {
+      this.dispatchCarrierAirStrike(clickedShip, null, clickedShip.config.nameCn);
+      return;
+    }
+    const hit = this.raycastSeaOrTerrain(clientX, clientY);
+    if (hit) {
+      const isl = this.terrain.findIslandAtPoint(hit.x, hit.z, 180);
+      this.dispatchCarrierAirStrike(null, hit, isl ? `${isl.name}区域` : '指定海域');
+    } else {
+      this.rtsAirStrikeTargeting = false;
+      this.battleOverlay.showCursorHint(0, 0, null);
+      this.refreshRTSBar();
+    }
+  }
+
+  private executeCarrierAirStrikeOnUnitId(unitId: string): void {
+    const sh = this.shipById.get(unitId);
+    if (sh && !sh.isSinking()) {
+      this.dispatchCarrierAirStrike(sh, null, sh.config.nameCn);
+      return;
+    }
+    const u = this.getAllSelectableUnits().find((it) => it.id === unitId);
+    if (u) {
+      this.dispatchCarrierAirStrike(null, u.position, u.label);
+    }
+  }
+
+  private handleRTSRightClickOnUnitId(unitId: string, append: boolean): void {
+    const allowed = this.getRTSAllowedFleet();
+    const targetShip = this.shipById.get(unitId);
+    if (targetShip && !targetShip.isSinking()) {
+      const selShips = Array.from(this.rts.selectedShipIds)
+        .map((id) => this.shipById.get(id))
+        .filter((s): s is Battleship => !!s && !s.isSinking());
+      const anyEnemy = selShips.some((s) => s.config.fleet !== targetShip.config.fleet);
+      const selAirIds = Array.from(this.rts.selectedUnitIds).filter((id) => id.startsWith('air-'));
+      const airCount = this.airWing.applyRTSAttackShip(selAirIds, targetShip, allowed);
+      if (anyEnemy || airCount > 0) {
+        if (anyEnemy) {
+          this.issueRTSOrder({ kind: 'attack_ship', targetShipId: targetShip.config.id }, append);
+        }
+        this.rts.spawnCommandRipple(targetShip.position, 'attack');
+        this.addLog({
+          time: this.battleTime,
+          fleet: allowed === 'both' ? undefined : allowed,
+          severity: 'info',
+          text: `🎯 已命令 ${selShips.length} 艘战舰${airCount > 0 ? `与 ${airCount} 架战机` : ''}集火 ${targetShip.config.nameCn}`,
+        });
+        return;
+      }
+    }
+    const u = this.getAllSelectableUnits().find((it) => it.id === unitId);
+    if (u) {
+      const isEnemyTarget = u.fleet !== 'neutral' && (allowed === 'both' || u.fleet !== allowed);
+      if (isEnemyTarget && unitId.startsWith('as-')) {
+        const selAirIds = Array.from(this.rts.selectedUnitIds).filter((id) => id.startsWith('air-'));
+        const airCount = this.airWing.applyRTSAttackGroundTargets(selAirIds, [u.position.clone()], allowed);
+        const shipCount = this.rts.selectedShipIds.size;
+        if (shipCount > 0) {
+          this.issueRTSOrder({ kind: 'move', targetPos: { x: Math.round(u.position.x), z: Math.round(u.position.z) } }, append);
+        }
+        if (airCount > 0 || shipCount > 0) {
+          this.rts.spawnCommandRipple(u.position, 'attack');
+          this.addLog({
+            time: this.battleTime,
+            fleet: allowed === 'both' ? undefined : allowed,
+            severity: 'info',
+            text: `🎯 已命令${shipCount > 0 ? ` ${shipCount} 艘战舰` : ''}${airCount > 0 ? `${shipCount > 0 ? '与' : ''} ${airCount} 架战机` : ''}拦截打击 ${u.label}`,
+          });
+          return;
+        }
+      }
+      const selGroundIds = Array.from(this.rts.selectedUnitIds).filter(
+        (id) => id.startsWith('gu-') || id.startsWith('lc-') || id.startsWith('as-')
+      );
+      if (selGroundIds.length > 0) {
+        const selCraftIds = selGroundIds.filter((id) => id.startsWith('lc-'));
+        const selAmphibIds = selGroundIds.filter((id) => id.startsWith('as-'));
+        const selPureGroundIds = selGroundIds.filter((id) => id.startsWith('gu-'));
+        const hostIsland = this.terrain.findIslandAtPoint(u.position.x, u.position.z, 140);
+        if (hostIsland && (selCraftIds.length > 0 || selAmphibIds.length > 0)) {
+          if (selCraftIds.length > 0) {
+            this.amphibious.assignLandingCraftTargetIsland(selCraftIds, hostIsland.id, allowed);
+          }
+          if (selAmphibIds.length > 0) {
+            this.amphibious.assignAmphibShipTargetIsland(selAmphibIds, hostIsland.id, allowed);
+          }
+          if (selPureGroundIds.length > 0) {
+            this.amphibious.applyRTSMoveToUnits(selPureGroundIds, u.position, allowed, append);
+          }
+          this.rts.spawnCommandRipple(new THREE.Vector3(hostIsland.x, 3, hostIsland.z), 'assault');
+          this.onlinePanels.showToast(`登陆目标：${hostIsland.name}`);
+          this.rtsBarDirty = false;
+          this.refreshRTSBar();
+          return;
+        }
+        this.amphibious.applyRTSMoveToUnits(selGroundIds, u.position, allowed, append);
+        this.rts.spawnCommandRipple(u.position, u.fleet !== allowed ? 'attack' : 'move');
+      }
+    }
+  }
+
+  private syncBattleOverlayIcons(): void {
+    const viewerFleet = this.getRTSAllowedFleet();
+    const units = this.getAllSelectableUnits();
+    const groupByUnit = new Map<string, number>();
+    for (const [grpNum, ids] of this.rtsControlGroups.entries()) {
+      for (const id of ids) {
+        if (!groupByUnit.has(id)) groupByUnit.set(id, grpNum);
+      }
+    }
+    const amphibHudMap = new Map(
+      this.amphibious.getAmphibiousShipsHudInfo().map((a) => [a.unitId, a])
+    );
+
+    const items: BattleIconItem[] = [];
+    for (const u of units) {
+      if (u.kind === 'fortification') continue;
+      const isFriendly =
+        u.fleet !== 'neutral' && (viewerFleet === 'both' || u.fleet === viewerFleet);
+      let markerKind: BattleIconMarkerKind = 'none';
+      let waveTag: string | null = null;
+      let heightOffset = 18;
+
+      if (u.kind === 'ship') {
+        const sh = this.shipById.get(u.id);
+        if (sh) {
+          heightOffset = Math.max(24, sh.config.freeboard * 2.2);
+          if (isFriendly && sh.controlState.mode === 'MANUAL_LOCKED') {
+            markerKind = sh.controlState.waypoints.length === 0 ? 'anchor' : 'pip';
+          }
+        }
+      } else if (u.id.startsWith('as-')) {
+        const ah = amphibHudMap.get(u.id);
+        heightOffset = 22;
+        if (isFriendly && ah) {
+          if (ah.autoLaunching) {
+            waveTag = `⚓ ${ah.launchedCraftCount}/${ah.initialCraftCount}`;
+          }
+          if (ah.controlMode === 'MANUAL_LOCKED') {
+            markerKind = !ah.moving && !ah.assaultActive ? 'anchor' : 'pip';
+          }
+        }
+      } else if (u.id.startsWith('gu-') || u.id.startsWith('lc-')) {
+        heightOffset = 14;
+        if (isFriendly && this.amphibious.getUnitControlMode(u.id) === 'MANUAL_LOCKED') {
+          markerKind = 'anchor';
+        }
+      } else if (u.kind === 'aircraft') {
+        heightOffset = 10;
+      } else if (u.kind === 'capture_point') {
+        heightOffset = 46;
+      }
+
+      items.push({
+        id: u.id,
+        kind: u.kind,
+        fleet: u.fleet,
+        isFriendly,
+        label: isFriendly ? u.label : u.label.replace(/\s*\(待投.*\)/, ''),
+        typeKey: this.getUnitTypeKey(u),
+        position: u.position,
+        heightOffset,
+        selected: isFriendly && this.rts.selectedUnitIds.has(u.id),
+        markerKind: isFriendly ? markerKind : 'none',
+        controlGroup: isFriendly ? groupByUnit.get(u.id) ?? null : null,
+        waveTag: isFriendly ? waveTag : null,
+      });
+    }
+
+    this.battleOverlay.sync(
+      items,
+      this.camera,
+      this.rtsCamera.getDistance(),
+      window.innerWidth,
+      window.innerHeight
+    );
+  }
+
+  private handleRTSRightClick(clientX: number, clientY: number, append = false): void {
     const clickedShip = this.pickShipAtScreen(clientX, clientY);
     const allowed = this.getRTSAllowedFleet();
     const selAllIds = Array.from(this.rts.selectedUnitIds);
@@ -3226,25 +4527,26 @@ class NavalBattleSimulation {
 
       if (anyEnemyShip || airCount > 0) {
         if (anyEnemyShip) {
-          this.issueRTSOrder({ kind: 'attack_ship', targetShipId: clickedShip.config.id });
+          this.issueRTSOrder({ kind: 'attack_ship', targetShipId: clickedShip.config.id }, append);
         }
+        this.rts.spawnCommandRipple(clickedShip.position, 'attack');
         this.addLog({
           time: this.battleTime,
           fleet: allowed === 'both' ? undefined : allowed,
           severity: 'info',
-          text: `🎯 [RTS指令] 已命令 ${selShips.length} 艘战舰${airCount > 0 ? `与 ${airCount} 架战机` : ''}集火打击 ${clickedShip.config.nameCn}！`,
+          text: `🎯 已命令 ${selShips.length} 艘战舰${airCount > 0 ? `与 ${airCount} 架战机` : ''}集火打击 ${clickedShip.config.nameCn}${append ? '（队列）' : ''}`,
         });
         return;
       }
     }
 
-    // 2. Otherwise right-clicking sea/terrain moves units OR orders aircraft to split into sub-flights to bomb shore targets!
+    // 2. Otherwise right-clicking sea/terrain moves units OR assigns amphibious island assault!
     const hit = this.raycastSeaOrTerrain(clientX, clientY);
     if (!hit) return;
 
     const shipCount = this.rts.selectedShipIds.size;
     if (shipCount > 0) {
-      this.issueRTSOrder({ kind: 'move', targetPos: { x: Math.round(hit.x), z: Math.round(hit.z) } });
+      this.issueRTSOrder({ kind: 'move', targetPos: { x: Math.round(hit.x), z: Math.round(hit.z) } }, append);
     }
 
     const selCraftIds = selGroundIds.filter((id) => id.startsWith('lc-'));
@@ -3264,10 +4566,11 @@ class NavalBattleSimulation {
         amphibAssigned = this.amphibious.assignAmphibShipTargetIsland(selAmphibIds, clickedIsland.id, allowed);
       }
       if (selPureGroundIds.length > 0) {
-        groundMoved = this.amphibious.applyRTSMoveToUnits(selPureGroundIds, hit, allowed);
+        groundMoved = this.amphibious.applyRTSMoveToUnits(selPureGroundIds, hit, allowed, append);
       }
       if (craftAssigned > 0 || amphibAssigned > 0) {
-        this.onlinePanels.showToast(`登陆目标：${clickedIsland.name}（自动规划避火滩头）`);
+        this.rts.spawnCommandRipple(new THREE.Vector3(clickedIsland.x, 3, clickedIsland.z), 'assault');
+        this.onlinePanels.showToast(`登陆目标：${clickedIsland.name}（避火寻路规划中）`);
       }
     } else {
       if (selCraftIds.length > 0) {
@@ -3276,12 +4579,14 @@ class NavalBattleSimulation {
           this.onlinePanels.showToast(beachVal.msg, true);
         }
       }
-      groundMoved = this.amphibious.applyRTSMoveToUnits(selGroundIds, hit, allowed);
+      groundMoved = this.amphibious.applyRTSMoveToUnits(selGroundIds, hit, allowed, append);
+      if (shipCount > 0 || groundMoved > 0) {
+        this.rts.spawnCommandRipple(hit, 'move');
+      }
     }
 
     let airOrdered = 0;
     if (selAirIds.length > 0) {
-      // Check if user clicked near enemy ground targets -> split into sub-flights bombing multiple targets!
       const refFleet: FleetSide = allowed === 'both' ? 'teamA' : allowed;
       const nearbyTargets = this.amphibious
         .getEnemyGroundTargets(refFleet, hit, Math.max(2, Math.ceil(selAirIds.length / 2)))
@@ -3292,8 +4597,10 @@ class NavalBattleSimulation {
           nearbyTargets.map((t) => t.position),
           allowed
         );
+        this.rts.spawnCommandRipple(hit, 'attack');
       } else {
         airOrdered = this.airWing.applyRTSMoveToAircraft(selAirIds, hit, allowed);
+        this.rts.spawnCommandRipple(hit, 'move');
       }
     }
 
@@ -3308,16 +4615,18 @@ class NavalBattleSimulation {
         time: this.battleTime,
         fleet: allowed === 'both' ? undefined : allowed,
         severity: 'info',
-        text: `🧭 [RTS指令] 已命令 ${parts.join('、')} 前往目标区域 (${Math.round(hit.x)}, ${Math.round(hit.z)})！`,
+        text: `🧭 已命令 ${parts.join('、')} 前往目标区域${append ? '（追加航路点）' : ''}`,
       });
     }
+    this.rtsBarDirty = false;
+    this.refreshRTSBar();
   }
 
-  private issueRTSOrder(order: RTSOrder): void {
+  private issueRTSOrder(order: RTSOrder, append = false): void {
     const allowed = this.getRTSAllowedFleet();
     const shipIds = Array.from(this.rts.selectedShipIds);
     if (shipIds.length > 0) {
-      this.rts.applyOrderToShips(shipIds, order, this.allShips, allowed);
+      this.rts.applyOrderToShips(shipIds, order, this.allShips, allowed, append);
       if (this.currentGameMode === 'pvp' && this.pvpSubMode === 'vs_player' && this.onlineWS) {
         this.onlineWS.sendRTSCommand({ shipIds, order });
       }
@@ -3362,30 +4671,43 @@ class NavalBattleSimulation {
       const as = this.amphibious.getAmphibiousShipById(id);
       return !!as && as.craftList.length > 0;
     });
+    const canAirStrike = this.getSelectedFriendlyCarriers().length > 0;
+    if (!canAirStrike && this.rtsAirStrikeTargeting) {
+      this.rtsAirStrikeTargeting = false;
+      this.battleOverlay.showCursorHint(0, 0, null);
+    }
     const modeLabel =
       this.currentGameMode === 'sandbox'
-        ? '🛠 沙盒模式 · 全单位 RTS 指挥'
+        ? '🛠 沙盒模式 · 指挥'
         : this.pvpSubMode === 'vs_player'
-        ? `🌐 联机 PVP · ${this.pvpMyFleet === 'teamA' ? '红方' : '蓝方'}全单位指挥`
-        : '⚔ 人机对战 · 红方全单位指挥';
+        ? `🌐 联机对战 · ${this.pvpMyFleet === 'teamA' ? '红方' : '蓝方'}指挥`
+        : '⚔ 人机对战 · 红方指挥';
 
+    const primaryDisp = this.getSelectedPrimaryTacticalDisplay();
     this.onlinePanels.updateRTSBar({
       visible,
       modeLabel,
       selectedCount: selNames.length,
       selectedNames: selNames,
+      primaryControlMode: primaryDisp?.mode ?? null,
+      primaryStatusLabel: primaryDisp?.label ?? null,
+      primaryStatusClass: primaryDisp?.cssClass ?? null,
       canDeployCraft,
+      canAirStrike,
+      airStrikeActive: this.rtsAirStrikeTargeting,
       onDeployCraft: () => this.deployFromSelectedAmphibShips(),
+      onAirStrike: () => this.toggleCarrierAirStrikeMode(),
       onSelectAll: () => {
         this.rts.selectAllUnits(this.getAllSelectableUnits(), this.getRTSAllowedFleet());
         this.rtsBarDirty = false;
         this.refreshRTSBar();
       },
       onResumeAI: () => {
-        this.issueRTSOrder({ kind: 'stop' });
-        this.onlinePanels.showToast('已清除手动航路与集火目标，恢复 AI 自动作战');
+        this.handleRTSControlModeToggle();
       },
       onClearSelect: () => {
+        this.rtsAirStrikeTargeting = false;
+        this.battleOverlay.showCursorHint(0, 0, null);
         this.rts.clearSelection();
         this.rtsBarDirty = false;
         this.refreshRTSBar();
@@ -3450,16 +4772,27 @@ class NavalBattleSimulation {
       // Pre-populate sandbox preset ships belonging to this faction at their exact sandbox coordinates (movable during deployment!)
       const presetForSide: DeployedShipEntry[] = (mapCfg.presetShips ?? [])
         .filter((p) => p.fleet === myFleet)
-        .map((p) => ({
-          id: `preset-s-${this.ecoNextSeq++}`,
-          classId: p.classId,
-          x: p.x,
-          z: p.z,
-          heading: p.heading,
-          cost: 0,
-          aircraftLoadout: [],
-          isPreset: true,
-        }));
+        .map((p) => {
+          const cvCap = getCarrierHangarCapacity(p.classId);
+          const presetLoadout =
+            cvCap > 0
+              ? p.aircraftLoadout !== undefined
+                ? p.aircraftLoadout.map((e) => ({ ...e }))
+                : getDefaultCarrierLoadout(p.classId)
+              : [];
+          return {
+            id: `preset-s-${this.ecoNextSeq++}`,
+            classId: p.classId,
+            x: p.x,
+            z: p.z,
+            heading: p.heading,
+            cost: 0,
+            hangarCapacity: cvCap > 0 ? cvCap : undefined,
+            aircraftLoadout: presetLoadout,
+            presetAirCost: cvCap > 0 ? getLoadoutCost(presetLoadout) : 0,
+            isPreset: true,
+          };
+        });
       this.ecoPlan = { ships: presetForSide, landUnits: [] };
       this.ecoUndoStack = [];
       this.ecoTab = 'sea';
@@ -3468,17 +4801,18 @@ class NavalBattleSimulation {
       this.ecoTimeLeftSec = eco.deployTimeSec;
       this.ecoTimerAccum = 0;
       this.ecoSubmittedOnline = false;
+      this.deployCtrl.setActive(true, myFleet);
       this.rebuildEcoMarkers();
     } else {
       this.ecoDeployActive = false;
       this.ecoConfig = null;
+      this.deployCtrl.setActive(false);
     }
 
     this.cameraMode = 'free';
     this.hud.setActiveCamera('free');
-    this.controls.target.set(restrictToFaction ? (myFleet === 'teamA' ? -1200 : 1200) : 0, 0, 0);
-    this.camera.position.set(restrictToFaction ? (myFleet === 'teamA' ? -1600 : 1600) : 0, 2900, 2600);
-    this.controls.update();
+    const depTargetX = restrictToFaction ? (myFleet === 'teamA' ? -1200 : 1200) : 0;
+    this.rtsCamera.setPoseImmediate(new THREE.Vector3(depTargetX, 0, 0), new THREE.Vector3(depTargetX, 2700, 2400));
     this.refreshDeploymentPanel();
   }
 
@@ -3558,30 +4892,98 @@ class NavalBattleSimulation {
       this.deployRangeArc.hide();
       return;
     }
-    this.rts.rebuildEconomyDeployMarkers(
-      [
-        ...this.ecoPlan.ships.map((s) => ({ id: s.id, classId: s.classId, x: s.x, z: s.z, heading: s.heading })),
-        ...(this.ecoPlan.amphibShips ?? []).map((a) => ({ id: a.id, classId: 'fletcher' as ShipClassId, x: a.x, z: a.z, heading: a.heading })),
-      ],
-      this.ecoPlan.landUnits.map((l) => ({
-        id: l.id,
-        kind: l.kind,
-        x: l.x,
-        z: l.z,
-        heading: l.heading,
-        y: this.terrain.getTerrainHeight(l.x, l.z),
-      })),
-      this.rts.deployFleet,
-      this.ecoSelectedId
-    );
-    const selArc = this.getSelectedEcoRangeArc();
-    if (selArc) {
-      this.deployRangeArc.show({
-        ...selArc,
-        colorHex: selArc.yawHalfArcDeg < 180 ? 0xfbbf24 : 0x38bdf8,
-      });
+    // Clear legacy RTSController simple markers; DeploymentController renders full 3D models,
+    // 4-corner brackets, 3D heading handle, and read-only range/arc overlays!
+    this.rts.rebuildEconomyDeployMarkers([], [], this.rts.deployFleet, null);
+    this.deployCtrl.syncDeployedVisuals(this.ecoPlan, this.rts.deployFleet, this.ecoSelectedId);
+  }
+
+  private commitEconomyPlacementSlots(
+    pending: EcoPendingBuySpec,
+    slots: Array<{ x: number; y: number; z: number; heading: number }>
+  ): void {
+    if (!this.ecoConfig || slots.length === 0) return;
+    const myFleet = this.rts.deployFleet;
+    const budget = myFleet === 'teamA' ? this.ecoConfig.budgetA : this.ecoConfig.budgetB;
+    const totalCost = pending.cost * slots.length;
+    if (totalCost > budget - getSidePlanCost(this.ecoPlan)) {
+      this.onlinePanels.showToast('经费不足', true);
+      return;
+    }
+
+    this.pushEcoUndoState(slots.length > 1 ? `批量购买 ${pending.label} ×${slots.length}` : `购买 ${pending.label}`);
+    let lastId: string | null = null;
+
+    if (pending.kind === 'amphib_ship') {
+      if (!this.ecoPlan.amphibShips) this.ecoPlan.amphibShips = [];
+      for (const sl of slots) {
+        const id = `dep-as-${this.ecoNextSeq++}`;
+        this.ecoPlan.amphibShips.push({
+          id,
+          classId: pending.classId,
+          x: sl.x,
+          z: sl.z,
+          heading: sl.heading,
+          cost: pending.cost,
+          craftList: [],
+        });
+        lastId = id;
+      }
+      this.ecoSelectedId = lastId;
+      this.ecoPendingBuy = null;
+      this.ecoTab = 'amphib';
+      this.onlinePanels.showToast('已部署两栖舰，请装载登陆艇');
+    } else if (pending.kind === 'ship') {
+      for (const sl of slots) {
+        const id = `dep-s-${this.ecoNextSeq++}`;
+        this.ecoPlan.ships.push({
+          id,
+          classId: pending.classId,
+          x: sl.x,
+          z: sl.z,
+          heading: sl.heading,
+          cost: pending.cost,
+          aircraftLoadout: [],
+        });
+        lastId = id;
+      }
+      this.ecoSelectedId = lastId;
+      const meta = SHIP_CATALOG.find((s) => s.classId === pending.classId);
+      if (meta?.category === 'CV') {
+        this.ecoPendingBuy = null;
+        this.ecoTab = 'air';
+        this.onlinePanels.showToast('已部署航母，请配置舰载机');
+      }
     } else {
-      this.deployRangeArc.hide();
+      for (const sl of slots) {
+        const id = `dep-l-${this.ecoNextSeq++}`;
+        this.ecoPlan.landUnits.push({
+          id,
+          kind: pending.landKind,
+          modelId: pending.modelId,
+          weapon: pending.weapon,
+          caliberMm: pending.caliberMm,
+          label: pending.label,
+          x: sl.x,
+          z: sl.z,
+          heading: sl.heading,
+          cost: pending.cost,
+          hangarCapacity: pending.landKind === 'airfield' ? DEFAULT_AIRFIELD_CAPACITY : undefined,
+          aircraftLoadout: pending.landKind === 'airfield' ? [] : undefined,
+        });
+        lastId = id;
+      }
+      this.ecoSelectedId = lastId;
+      if (pending.landKind === 'airfield') {
+        this.ecoPendingBuy = null;
+        this.ecoTab = 'air';
+        this.onlinePanels.showToast('已部署机场，请配置驻场飞机');
+      }
+    }
+
+    // Auto-exit buy mode if remaining budget cannot afford another copy
+    if (this.ecoPendingBuy && budget - getSidePlanCost(this.ecoPlan) < this.ecoPendingBuy.cost) {
+      this.ecoPendingBuy = null;
     }
   }
 
@@ -3907,12 +5309,14 @@ class NavalBattleSimulation {
     this.activeBattlePlans = { teamA: planA, teamB: planB };
 
     this.ecoDeployActive = false;
+    this.deployCtrl.setActive(false);
     this.deployRangeArc.hide();
     this.rts.exitDeployment();
     this.onlinePanels.hideDeploymentPanel();
     this.inSetupScreen = false;
     this.startNewBattle(false).then(() => {
-      this.rts.selectAllUnits(this.getAllSelectableUnits(), this.getRTSAllowedFleet());
+      // Select regular combat warships at battle start (leave amphibious carriers anchored & awaiting explicit island orders!)
+      this.rts.selectAllFleet(this.allShips, this.getRTSAllowedFleet());
       this.rtsBarDirty = false;
       this.refreshRTSBar();
     });
@@ -4084,6 +5488,11 @@ class NavalBattleSimulation {
         onSetHeadingDeg: (deg) => {
           this.setSelectedEcoHeadingRad(THREE.MathUtils.degToRad(deg));
         },
+        formationId: this.deployCtrl.formationId,
+        onSetFormation: (fid) => {
+          this.deployCtrl.formationId = fid;
+          this.refreshDeploymentPanel();
+        },
         onApplyPackage: (pkgId) => {
           const pkg = AIR_WING_PACKAGES.find((p) => p.id === pkgId);
           if (!pkg) return;
@@ -4095,18 +5504,27 @@ class NavalBattleSimulation {
           if (!base) return;
           // Same package already active -> ignore repeat click!
           if (base.activePackageId === pkgId) return;
-          if ('kind' in base && base.kind === 'airfield') {
-            const cap = base.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY;
-            if (getLoadoutTotalCount(pkg.entries) > cap) {
-              this.onlinePanels.showToast(`超出机库库存上限（${cap} 架）`, true);
-              return;
-            }
+          const cap =
+            'kind' in base && base.kind === 'airfield'
+              ? base.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY
+              : 'classId' in base
+              ? base.hangarCapacity ?? getCarrierHangarCapacity(base.classId)
+              : 0;
+          if (cap > 0 && getLoadoutTotalCount(pkg.entries) > cap) {
+            this.onlinePanels.showToast(`超出机库库存上限（${cap} 架）`, true);
+            return;
           }
           const budget = myFleet === 'teamA' ? eco.budgetA : eco.budgetB;
-          const refund = getLoadoutCost(base.aircraftLoadout);
-          const remainingAfterRefund = budget - getSidePlanCost(this.ecoPlan) + refund;
-          const cost = getLoadoutCost(pkg.entries);
-          if (cost > remainingAfterRefund) {
+          const curAirExtra =
+            'classId' in base
+              ? Math.max(0, getLoadoutCost(base.aircraftLoadout) - (base.presetAirCost ?? 0))
+              : getLoadoutCost(base.aircraftLoadout);
+          const newAirExtra =
+            'classId' in base
+              ? Math.max(0, getLoadoutCost(pkg.entries) - (base.presetAirCost ?? 0))
+              : getLoadoutCost(pkg.entries);
+          const remainingAfterRefund = budget - getSidePlanCost(this.ecoPlan) + curAirExtra;
+          if (newAirExtra > remainingAfterRefund) {
             this.onlinePanels.showToast('经费不足', true);
             return;
           }
@@ -4126,9 +5544,14 @@ class NavalBattleSimulation {
             this.ecoPlan.landUnits.find((l) => l.kind === 'airfield');
           if (!base) return;
           if (!base.aircraftLoadout) base.aircraftLoadout = [];
-          if (delta > 0 && 'kind' in base && base.kind === 'airfield') {
-            const cap = base.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY;
-            if (getLoadoutTotalCount(base.aircraftLoadout) + delta > cap) {
+          if (delta > 0) {
+            const cap =
+              'kind' in base && base.kind === 'airfield'
+                ? base.hangarCapacity ?? DEFAULT_AIRFIELD_CAPACITY
+                : 'classId' in base
+                ? base.hangarCapacity ?? getCarrierHangarCapacity(base.classId)
+                : 0;
+            if (cap > 0 && getLoadoutTotalCount(base.aircraftLoadout) + delta > cap) {
               this.onlinePanels.showToast(`已达机库库存上限（${cap} 架）`, true);
               return;
             }
@@ -4177,6 +5600,7 @@ class NavalBattleSimulation {
         onConfirm: () => this.confirmEconomyDeployment(),
         onCancel: () => {
           this.ecoDeployActive = false;
+          this.deployCtrl.setActive(false);
           this.deployRangeArc.hide();
           this.rts.exitDeployment();
           this.onlinePanels.hideDeploymentPanel();
@@ -4397,6 +5821,7 @@ class NavalBattleSimulation {
         }
         this.ecoDeployActive = false;
         this.ecoSubmittedOnline = false;
+        this.deployCtrl.setActive(false);
         this.deployRangeArc.hide();
         this.rts.exitDeployment();
         this.onlinePanels.hideDeploymentPanel();
@@ -4451,6 +5876,8 @@ class NavalBattleSimulation {
           this.activeOnlineRoomId = null;
           this.onlineWS = null;
           this.onlineRoomState = null;
+          this.ecoDeployActive = false;
+          this.deployCtrl.setActive(false);
           this.rts.exitDeployment();
           this.onlinePanels.hideDeploymentPanel();
           this.onlinePanels.closeModal();
@@ -4528,6 +5955,7 @@ class NavalBattleSimulation {
 
     if (this.sandbox.active) {
       this.sandbox.setActive(false);
+      this.sandboxOverlay.hideAll();
       this.hud.hideSandboxPanel();
     }
     this.setGameMode('sandbox');

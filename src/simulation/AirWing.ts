@@ -526,10 +526,11 @@ export class AirWingManager {
       mission?: 'strike' | 'cap' | 'escort';
       escortSquadronId?: number | null;
       groundTargetPositions?: THREE.Vector3[];
+      modelIds?: AircraftModelId[];
     }
   ): number {
     const spec = carrier.config.airWing;
-    if (!spec) return -1;
+    if (!spec || count <= 0) return -1;
 
     const squadronId = this.nextSquadronId++;
     const mission: 'strike' | 'cap' | 'escort' =
@@ -539,23 +540,33 @@ export class AirWingManager {
     const deckY = carrier.config.freeboard + 2.6;
     const vSlots = this.buildFormationOffsets(count, role);
 
-    const planeModelId =
+    const defaultPlaneModelId =
       role === 'fighter'
         ? spec.fighterModelId
         : role === 'dive_bomber'
         ? spec.diveBomberModelId
         : spec.torpBomberModelId;
-    const planeModel = planeModelId ? getAircraftModel(planeModelId) : undefined;
-    const planeLabel =
+    const defaultPlaneLabel =
       role === 'fighter'
         ? spec.fighterName
         : role === 'dive_bomber'
         ? spec.diveBomberName
         : spec.torpBomberName;
+    const launchedNames = new Set<string>();
 
     for (let i = 0; i < count; i++) {
       const startPos = carrier.position.clone().addScaledVector(fwd, -60);
       startPos.y = deckY;
+
+      const planeModelId = options?.modelIds?.[i] ?? defaultPlaneModelId;
+      const planeModel = planeModelId ? getAircraftModel(planeModelId) : undefined;
+      const planeLabel = planeModel?.nameCn ?? defaultPlaneLabel;
+      launchedNames.add(planeLabel);
+      const effectiveSpeed = planeModel
+        ? Math.round(planeModel.speed * (role === 'fighter' ? 1.15 : 1.1))
+        : role === 'fighter'
+        ? spec.fighterSpeed
+        : spec.planeSpeed;
 
       const airStyle =
         planeModel?.style ??
@@ -606,7 +617,7 @@ export class AirWingManager {
         launchDelay: i * 0.55,
         position: startPos,
         velocity: fwd.clone().multiplyScalar(carrier.speed + 52),
-        speed: role === 'fighter' ? spec.fighterSpeed : spec.planeSpeed,
+        speed: effectiveSpeed,
         damage: createAircraftDamage(planeModel?.airframe),
         age: 0,
         stateTimer: 0,
@@ -626,6 +637,7 @@ export class AirWingManager {
       if (i === 0) mesh.visible = true;
     }
 
+    const launchedLabel = Array.from(launchedNames).join(' / ') || defaultPlaneLabel;
     const missionText =
       role === 'fighter'
         ? mission === 'escort'
@@ -639,7 +651,7 @@ export class AirWingManager {
       time: battleTime,
       fleet: carrier.config.fleet,
       severity: 'info',
-      text: `✈ ${carrier.config.nameCn} 依次放飞 ${count} 架 ${planeLabel}，${missionText}！`,
+      text: `✈ ${carrier.config.nameCn} 依次放飞 ${count} 架 ${launchedLabel}，${missionText}！`,
     });
     return squadronId;
   }
@@ -1583,7 +1595,7 @@ export class AirWingManager {
           u.velocity.lerp(toHome.normalize().multiplyScalar(egressSpeed), Math.min(1, dt * 3.0));
 
           if (distHome < 95 && u.stateTimer > 3.8) {
-            u.carrier.recoverAircraft(u.role);
+            u.carrier.recoverAircraft(u.role, u.modelSpec?.id);
             this.removeUnit(i);
             continue;
           }
@@ -2209,7 +2221,8 @@ export class AirWingManager {
     carrier: Battleship,
     plan: CarrierWavePlan,
     battleTime: number,
-    onLog: (entry: BattleLogEntry) => void
+    onLog: (entry: BattleLogEntry) => void,
+    modelIdsByRole?: Partial<Record<AircraftRole, AircraftModelId[]>>
   ): number {
     const spec = carrier.config.airWing;
     if (!spec || plan.sorties.length === 0) return -1;
@@ -2218,25 +2231,39 @@ export class AirWingManager {
     const fwd = new THREE.Vector3(Math.sin(carrier.heading), 0, Math.cos(carrier.heading));
     const deckY = carrier.config.freeboard + 2.6;
     const vSlots = this.buildFormationOffsets(plan.sorties.length, 'dive_bomber');
+    const roleCursor: Record<AircraftRole, number> = {
+      fighter: 0,
+      dive_bomber: 0,
+      torp_bomber: 0,
+    };
 
     plan.sorties.forEach((sortie, i) => {
       const role: AircraftRole = sortie.airframe;
       const startPos = carrier.position.clone().addScaledVector(fwd, -60);
       startPos.y = deckY;
 
+      const pool = modelIdsByRole?.[role];
+      const drawnModelId = pool && roleCursor[role] < pool.length ? pool[roleCursor[role]++] : undefined;
       const planeModelId =
-        role === 'fighter'
+        drawnModelId ??
+        (role === 'fighter'
           ? spec.fighterModelId
           : role === 'dive_bomber'
           ? spec.diveBomberModelId
-          : spec.torpBomberModelId;
+          : spec.torpBomberModelId);
       const planeModel = planeModelId ? getAircraftModel(planeModelId) : undefined;
       const planeLabel =
-        role === 'fighter'
+        planeModel?.nameCn ??
+        (role === 'fighter'
           ? spec.fighterName
           : role === 'dive_bomber'
           ? spec.diveBomberName
-          : spec.torpBomberName;
+          : spec.torpBomberName);
+      const effectiveSpeed = planeModel
+        ? Math.round(planeModel.speed * (role === 'fighter' ? 1.15 : 1.1))
+        : role === 'fighter'
+        ? spec.fighterSpeed
+        : spec.planeSpeed;
 
       const airStyle =
         planeModel?.style ??
@@ -2278,7 +2305,7 @@ export class AirWingManager {
         launchDelay: sortie.launchDelay,
         position: startPos,
         velocity: fwd.clone().multiplyScalar(carrier.speed + 52),
-        speed: role === 'fighter' ? spec.fighterSpeed : spec.planeSpeed,
+        speed: effectiveSpeed,
         damage: createAircraftDamage(planeModel?.airframe),
         age: 0,
         stateTimer: 0,

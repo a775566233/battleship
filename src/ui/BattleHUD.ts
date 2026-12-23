@@ -36,6 +36,7 @@ import {
 } from '../config/landUnits';
 import { getMapConfig, MAP_CATALOG } from '../config/maps';
 import { AmphibiousShipHudInfo, AmphibiousSummary } from '../simulation/AmphibiousSystem';
+import { getTacticalStatusDisplay } from '../simulation/UnitControlState';
 import { BattleConfig, DEFAULT_BATTLE_CONFIG } from '../config/battleConfig';
 import {
   SandboxBrushOptions,
@@ -44,6 +45,7 @@ import {
   SandboxTool,
   SandboxTrenchEraseMode,
 } from '../sandbox/SandboxEditor';
+import { NAVAL_FORMATIONS, NavalFormationId } from '../sandbox/SandboxEntityRegistry';
 import { createLocalPreset, listLocalPresets } from '../services/StorageManager';
 import { XRayPanel } from './XRayPanel';
 
@@ -65,7 +67,9 @@ export interface PresetModalOptions {
 export interface HUDCallbacks {
   onCameraModeChange: (mode: CameraMode) => void;
   onSelectFollowShip: (shipId: string) => void;
+  onFocusShipCard?: (shipId: string) => void;
   onSelectAmphibShip: (unitId: string) => void;
+  onFocusAmphibCard?: (unitId: string) => void;
   onDeployAmphibCraft: (unitId: string, deployAll: boolean) => void;
   onSelectFollowUnit: (unitId: string) => void;
   onClearFollowUnit: () => void;
@@ -75,15 +79,22 @@ export interface HUDCallbacks {
   onToggleXRay: () => void;
   onOpenFleetSetup: () => void;
   onOpenConfigModal: () => void;
+  onOpenSettingsModal: () => void;
   onOpenSavesModal: () => void;
   onReturnToMainMenu: () => void;
   onSandboxBrushChanged: () => void;
+  onSandboxIslandLiveUpdate?: () => void;
   onSandboxUnitRotate?: (deg: number, commit: boolean) => void;
   onSandboxUndo?: () => void;
   onSandboxRedo?: () => void;
   onSandboxCopy?: () => void;
   onSandboxPaste?: () => void;
   onSandboxDeleteSelected?: () => void;
+  onSandboxCarrierLoadoutChange?: (
+    action: 'add' | 'adjust' | 'remove' | 'clear' | 'reset',
+    modelId?: AircraftModelId,
+    delta?: number
+  ) => void;
   onSandboxSpawnZoneResize: (fleet: FleetSide, width: number, depth: number) => void;
   onSandboxTemplate: (tpl: 'blank' | 'default' | 'iwo_jima') => void;
   onSandboxPlay: (openFleetSetup: boolean) => void;
@@ -293,6 +304,23 @@ export class BattleHUD {
     this.fleetACol.addEventListener('pointerdown', onCardPointerDown);
     this.fleetBCol.addEventListener('pointerdown', onCardPointerDown);
 
+    const onCardDoubleClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      const amphibCard = target.closest('[data-amphib-id]') as HTMLElement | null;
+      if (amphibCard?.dataset.amphibId) {
+        e.stopPropagation();
+        this.callbacks.onFocusAmphibCard?.(amphibCard.dataset.amphibId);
+        return;
+      }
+      const card = target.closest('[data-ship-id]') as HTMLElement | null;
+      if (card?.dataset.shipId) {
+        e.stopPropagation();
+        this.callbacks.onFocusShipCard?.(card.dataset.shipId);
+      }
+    };
+    this.fleetACol.addEventListener('dblclick', onCardDoubleClick);
+    this.fleetBCol.addEventListener('dblclick', onCardDoubleClick);
+
     // Prevent pointer/wheel events on HUD controls from interfering with 3D camera
     const controlsBar = this.root.querySelector('.controls-bar')!;
     controlsBar.addEventListener('pointerdown', (e) => e.stopPropagation());
@@ -340,7 +368,10 @@ export class BattleHUD {
     this.pauseBtn = document.createElement('button');
     this.pauseBtn.className = 'ctrl-btn';
     this.pauseBtn.textContent = '暂停';
-    this.pauseBtn.onclick = () => this.callbacks.onTogglePause();
+    this.pauseBtn.onclick = () => {
+      this.pauseBtn.blur();
+      this.callbacks.onTogglePause();
+    };
     actionGroup.appendChild(this.pauseBtn);
 
     this.ringsBtn = document.createElement('button');
@@ -362,6 +393,13 @@ export class BattleHUD {
     cfgBtn.title = '查看或修改当前战场预设';
     cfgBtn.onclick = () => this.callbacks.onOpenConfigModal();
     actionGroup.appendChild(cfgBtn);
+
+    const setBtn = document.createElement('button');
+    setBtn.className = 'ctrl-btn';
+    setBtn.textContent = '🎛 设置';
+    setBtn.title = '按键与镜头操控设置';
+    setBtn.onclick = () => this.callbacks.onOpenSettingsModal();
+    actionGroup.appendChild(setBtn);
 
     const restartBtn = document.createElement('button');
     restartBtn.className = 'ctrl-btn restart-btn';
@@ -641,10 +679,12 @@ export class BattleHUD {
     canCopy: false,
     canPaste: false,
     hasSelection: false,
+    selectedCount: 0,
     clipboardLabel: null,
     selectedLabel: null,
     selectedDetail: null,
     selectedCanRotate: false,
+    editorMode: 'SELECT_EDIT',
   };
 
   public showSandboxPanel(
@@ -662,6 +702,7 @@ export class BattleHUD {
     this.sandboxPanelEl.style.display = 'block';
 
     const tools: Array<[SandboxTool, string]> = [
+      ['select', '🖱 选择/编辑'],
       ['island', '🏝 岛屿/山峰'],
       ['battery', '🎯 岸防炮'],
       ['airfield', '✈ 岛屿机场'],
@@ -675,20 +716,27 @@ export class BattleHUD {
     ];
 
     let detailHtml = '';
-    if (brush.tool === 'island') {
+    if (brush.tool === 'select') {
+      detailHtml = `
+        <div class="sb-tip" style="margin:0;line-height:1.5">
+          点选或拖框选中单位，拖拽移动位置或拉动手柄转向。<br/>
+          <strong>WASD</strong> 平移 · <strong>Q/E</strong> 或中键/<strong>Alt+左键</strong> 旋转 · <strong>F</strong> 聚焦 · <strong>Home</strong> 复位。
+        </div>
+      `;
+    } else if (brush.tool === 'island') {
       detailHtml = `
         <div class="sb-field"><span>地形风格</span>
           <select id="sb-biome">
-            <option value="volcanic_black" ${brush.biome === 'volcanic_black' ? 'selected' : ''}>火山黑沙(硫磺岛)</option>
-            <option value="tropical" ${brush.biome === 'tropical' ? 'selected' : ''}>热带环礁/火山岛</option>
-            <option value="rocky" ${brush.biome === 'rocky' ? 'selected' : ''}>岩石悬崖要塞</option>
+            <option value="volcanic_black" ${brush.biome === 'volcanic_black' ? 'selected' : ''}>火山黑沙</option>
+            <option value="tropical" ${brush.biome === 'tropical' ? 'selected' : ''}>热带珊瑚岛</option>
+            <option value="rocky" ${brush.biome === 'rocky' ? 'selected' : ''}>岩石要塞</option>
           </select>
         </div>
         <div class="sb-field"><span>岛屿形态</span>
           <select id="sb-isl-shape">
-            <option value="porkchop" ${brush.islandShape === 'porkchop' ? 'selected' : ''}>火山锥 / 猪排形</option>
+            <option value="porkchop" ${brush.islandShape === 'porkchop' ? 'selected' : ''}>火山锥</option>
             <option value="crescent_atoll" ${brush.islandShape === 'crescent_atoll' ? 'selected' : ''}>月牙环礁</option>
-            <option value="elongated_ridge" ${brush.islandShape === 'elongated_ridge' ? 'selected' : ''}>狭长多峰岛</option>
+            <option value="elongated_ridge" ${brush.islandShape === 'elongated_ridge' ? 'selected' : ''}>多峰岛</option>
             <option value="bay_peninsula" ${brush.islandShape === 'bay_peninsula' ? 'selected' : ''}>海湾半岛</option>
           </select>
         </div>
@@ -698,9 +746,19 @@ export class BattleHUD {
             <button type="button" class="sb-tool-btn" id="sb-isl-rand" style="padding:3px 7px;font-size:11px">随机</button>
           </div>
         </div>
-        <div class="sb-field"><span>岛屿半径 (m)</span><input type="number" id="sb-isl-r" min="300" max="1500" step="50" value="${brush.islandRadius}" style="width:68px" /></div>
-        <div class="sb-field"><span>山峰高度 (m)</span><input type="number" id="sb-isl-h" min="15" max="260" step="5" value="${brush.islandHeight}" style="width:68px" /></div>
-        <div class="sb-field"><span>滩头朝向 (${brush.islandBeachHeadingDeg}°)</span><input type="range" id="sb-isl-bh" min="-180" max="180" step="15" value="${brush.islandBeachHeadingDeg}" style="width:92px" /></div>
+        <div class="sb-field"><span>岛屿半径 (m)</span>
+          <div style="display:flex;gap:6px;align-items:center">
+            <input type="range" id="sb-isl-r-rng" min="300" max="1500" step="25" value="${brush.islandRadius}" style="width:74px" />
+            <input type="number" id="sb-isl-r" min="300" max="1500" step="25" value="${brush.islandRadius}" style="width:56px" />
+          </div>
+        </div>
+        <div class="sb-field"><span>山峰高度 (m)</span>
+          <div style="display:flex;gap:6px;align-items:center">
+            <input type="range" id="sb-isl-h-rng" min="15" max="260" step="5" value="${brush.islandHeight}" style="width:74px" />
+            <input type="number" id="sb-isl-h" min="15" max="260" step="5" value="${brush.islandHeight}" style="width:56px" />
+          </div>
+        </div>
+        <div class="sb-field"><span>滩头朝向 (<span id="sb-isl-bh-val">${brush.islandBeachHeadingDeg}°</span>)</span><input type="range" id="sb-isl-bh" min="-180" max="180" step="5" value="${brush.islandBeachHeadingDeg}" style="width:92px" /></div>
         <div class="sb-field"><span>滩头数量</span>
           <select id="sb-isl-bc">
             <option value="1" ${brush.islandBeachCount === 1 ? 'selected' : ''}>1 处</option>
@@ -708,11 +766,11 @@ export class BattleHUD {
             <option value="3" ${brush.islandBeachCount === 3 ? 'selected' : ''}>3 处</option>
           </select>
         </div>
-        <div class="sb-field"><span>滩头宽度 (°)</span><input type="number" id="sb-isl-bw" min="15" max="60" step="3" value="${brush.islandBeachWidthDeg}" style="width:68px" /></div>
-        <div class="sb-field"><span>悬崖比例 (%)</span><input type="number" id="sb-isl-cl" min="0" max="100" step="10" value="${brush.islandCliffRatio}" style="width:68px" /></div>
-        <div class="sb-field"><span>暗礁覆盖 (%)</span><input type="number" id="sb-isl-rf" min="0" max="100" step="10" value="${brush.islandReefCoverage}" style="width:68px" /></div>
-        <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.9">
-          <span style="color:#4ade80">● 绿=沙滩</span> · <span style="color:#facc15">● 黄=暗礁</span> · <span style="color:#f87171">● 红=悬崖</span>
+        <div class="sb-field"><span>滩头宽度 (<span id="sb-isl-bw-val">${brush.islandBeachWidthDeg}°</span>)</span><input type="range" id="sb-isl-bw" min="15" max="60" step="3" value="${brush.islandBeachWidthDeg}" style="width:92px" /></div>
+        <div class="sb-field"><span>悬崖比例 (<span id="sb-isl-cl-val">${brush.islandCliffRatio}%</span>)</span><input type="range" id="sb-isl-cl" min="0" max="100" step="5" value="${brush.islandCliffRatio}" style="width:92px" /></div>
+        <div class="sb-field"><span>暗礁覆盖 (<span id="sb-isl-rf-val">${brush.islandReefCoverage}%</span>)</span><input type="range" id="sb-isl-rf" min="0" max="100" step="5" value="${brush.islandReefCoverage}" style="width:92px" /></div>
+        <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.92">
+          <span style="color:#4ade80">● 绿 沙滩</span> · <span style="color:#facc15">● 黄 暗礁</span> · <span style="color:#f87171">● 红 悬崖</span>
         </div>
       `;
     } else if (brush.tool === 'battery') {
@@ -858,7 +916,7 @@ export class BattleHUD {
                }
                <div class="sb-field"><span>最大坡度 (°)</span><input type="number" id="sb-ct-sl" min="15" max="75" step="5" value="${brush.contourMaxSlopeDeg}" style="width:68px" /></div>
                <div class="sb-field"><span>锯齿偏移</span><input type="checkbox" id="sb-ct-zz" ${brush.contourZigzag ? 'checked' : ''} /></div>
-               <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">Shift+滚轮或 [ ] 调弧度${!isTrench ? ' · - / = 调间距' : ''}</div>`
+               <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">按 [ ] 调弧度${!isTrench ? ' · - / = 调间距' : ''}</div>`
             : ''
         }
       `;
@@ -892,7 +950,7 @@ export class BattleHUD {
         ${
           isBrush
             ? `<div class="sb-field"><span>橡皮擦半径 (m)</span><input type="number" id="sb-er-r" min="5" max="40" step="2" value="${brush.eraserRadius}" style="width:68px" /></div>
-               <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">左键拖拽擦除圈内战壕 · Shift+点击整条删 · Shift+滚轮/[ ] 调半径</div>`
+               <div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">左键拖拽擦除圈内战壕 · Shift+点击整条删 · 按 [ ] 调半径</div>`
             : `<div class="sb-tip" style="margin-top:2px;font-size:10.5px;opacity:.85">${
                 brush.eraseTarget === 'island'
                   ? '左键点击岛屿或拖拽框选中心删除（Alt+左键旋转视角）'
@@ -909,10 +967,18 @@ export class BattleHUD {
         <div class="sb-field"><span>部署长度 (m)</span><input id="sb-sp-d" type="number" min="600" max="7000" step="100" value="${dVal}" style="width:76px" /></div>
       `;
     } else if (brush.tool === 'preset_ship') {
+      const formList = Object.values(NAVAL_FORMATIONS);
       detailHtml = `
+        <div class="sb-field"><span>编队阵型</span>
+          <select id="sb-nav-form">
+            ${formList
+              .map((f) => `<option value="${f.id}" ${brush.navalFormation === f.id ? 'selected' : ''}>${f.label}</option>`)
+              .join('')}
+          </select>
+        </div>
         <div class="sb-field" style="flex-direction:column;align-items:stretch;gap:4px">
-          <span>选择舰船（点击海域放置）</span>
-          <div style="display:flex;flex-direction:column;gap:4px;max-height:190px;overflow-y:auto;padding-right:2px">
+          <span>选择舰船</span>
+          <div style="display:flex;flex-direction:column;gap:4px;max-height:175px;overflow-y:auto;padding-right:2px">
             ${SHIP_CATALOG.map(
               (s) =>
                 `<button class="dep-item ${brush.presetShipClassId === s.classId ? 'selected' : ''}" data-sb-ship="${s.classId}" style="padding:4px 8px;font-size:11.5px">
@@ -922,6 +988,7 @@ export class BattleHUD {
             ).join('')}
           </div>
         </div>
+        <div class="sb-tip" style="margin:2px 0 0">按住左键拖拽定航向 · 按 R 微调 · Shift 连续放置 · 右键/ESC 返回</div>
       `;
     } else if (brush.tool === 'garrison') {
       detailHtml = `
@@ -958,13 +1025,17 @@ export class BattleHUD {
                 </select>
               </div>`
         }
+        <div class="sb-tip" style="margin:2px 0 0">单击放单兵 · 按住拉线展开 · R 翻转/微调 · Shift 连续放置</div>
       `;
     }
 
     const showFleetPicker = ['island', 'battery', 'airfield', 'fortification', 'garrison', 'preset_ship'].includes(brush.tool);
 
     this.sandboxPanelEl.innerHTML = `
-      <div class="sb-title">🛠 沙盒地图编辑器</div>
+      <div class="sb-title-row">
+        <div class="sb-title">🛠 沙盒地图编辑器</div>
+        <button type="button" class="ctrl-btn sb-settings-btn" id="sb-settings-btn" title="按键与镜头操控设置">⚙ 设置</button>
+      </div>
       <div class="sb-stats">${statsSummary}</div>
       ${statusMsg ? `<div class="sb-toast">${statusMsg}</div>` : ''}
       <div style="display:flex;gap:4px;margin:4px 0 6px;flex-wrap:wrap">
@@ -997,22 +1068,17 @@ export class BattleHUD {
         }
         ${detailHtml}
         ${
+          brush.tool === 'battery' ||
+          (brush.tool === 'fortification' && brush.fortType !== 'trench' && brush.fortPlaceMode === 'freehand') ||
+          brush.tool === 'airfield'
+            ? `<div class="sb-tip" style="margin:2px 0 0">按住左键拖拽定朝向 · R 微调 · Shift 连续放置 · 右键/ESC 返回</div>`
+            : ''
+        }
+        ${
           es.selectedLabel
             ? `<div style="margin-top:6px;padding:6px 8px;background:rgba(15,23,42,0.58);border:1px solid rgba(56,189,248,0.28);border-radius:6px">
                 <div style="font-size:12px;font-weight:700;color:#fde68a">${es.selectedLabel}</div>
                 ${es.selectedDetail ? `<div style="font-size:11px;color:#93c5fd;margin-top:2px">${es.selectedDetail}</div>` : ''}
-              </div>`
-            : ''
-        }
-        ${
-          brush.tool === 'battery' ||
-          (brush.tool === 'fortification' && brush.fortType !== 'trench') ||
-          brush.tool === 'garrison' ||
-          brush.tool === 'preset_ship' ||
-          (brush.tool === 'airfield' && es.selectedCanRotate)
-            ? `<div class="sb-field" style="margin-top:4px">
-                <span>朝向 (<span id="sb-hdg-val">${Math.round(brush.placementHeadingDeg)}</span>°)</span>
-                <input id="sb-hdg-slider" type="range" min="0" max="360" step="1" value="${Math.round(brush.placementHeadingDeg)}" style="width:118px" />
               </div>`
             : ''
         }
@@ -1132,13 +1198,87 @@ export class BattleHUD {
         this.showSandboxPanel(brush, statsSummary, undefined, mapPresetName);
       });
     }
-    bind('sb-isl-r', (v) => (brush.islandRadius = Math.max(300, Math.min(1500, Number(v) || 640))));
-    bind('sb-isl-h', (v) => (brush.islandHeight = Math.max(15, Math.min(260, Number(v) || 36))));
-    bind('sb-isl-bh', (v) => (brush.islandBeachHeadingDeg = Math.max(-180, Math.min(180, Math.round(Number(v) || 0)))), true);
+    const bindLiveIslandSlider = (
+      id: string,
+      applyVal: (n: number) => void,
+      labelId?: string,
+      suffix = '',
+      pairNumId?: string
+    ) => {
+      const el = this.sandboxPanelEl.querySelector(`#${id}`) as HTMLInputElement | null;
+      if (!el) return;
+      el.addEventListener('input', () => {
+        const n = Number(el.value);
+        applyVal(n);
+        if (labelId) {
+          const lb = this.sandboxPanelEl.querySelector(`#${labelId}`);
+          if (lb) lb.textContent = `${Math.round(n)}${suffix}`;
+        }
+        if (pairNumId) {
+          const numEl = this.sandboxPanelEl.querySelector(`#${pairNumId}`) as HTMLInputElement | null;
+          if (numEl) numEl.value = String(Math.round(n));
+        }
+        if (this.callbacks.onSandboxIslandLiveUpdate) {
+          this.callbacks.onSandboxIslandLiveUpdate();
+        } else {
+          this.callbacks.onSandboxBrushChanged();
+        }
+      });
+      el.addEventListener('change', () => {
+        applyVal(Number(el.value));
+        this.callbacks.onSandboxBrushChanged();
+      });
+    };
+
+    bind('sb-isl-r', (v) => {
+      brush.islandRadius = Math.max(300, Math.min(1500, Math.round(Number(v) || 640)));
+      const rng = this.sandboxPanelEl.querySelector('#sb-isl-r-rng') as HTMLInputElement | null;
+      if (rng) rng.value = String(brush.islandRadius);
+    });
+    bindLiveIslandSlider(
+      'sb-isl-r-rng',
+      (n) => (brush.islandRadius = Math.max(300, Math.min(1500, Math.round(n || 640)))),
+      undefined,
+      '',
+      'sb-isl-r'
+    );
+    bind('sb-isl-h', (v) => {
+      brush.islandHeight = Math.max(15, Math.min(260, Math.round(Number(v) || 36)));
+      const rng = this.sandboxPanelEl.querySelector('#sb-isl-h-rng') as HTMLInputElement | null;
+      if (rng) rng.value = String(brush.islandHeight);
+    });
+    bindLiveIslandSlider(
+      'sb-isl-h-rng',
+      (n) => (brush.islandHeight = Math.max(15, Math.min(260, Math.round(n || 36)))),
+      undefined,
+      '',
+      'sb-isl-h'
+    );
+    bindLiveIslandSlider(
+      'sb-isl-bh',
+      (n) => (brush.islandBeachHeadingDeg = Math.max(-180, Math.min(180, Math.round(n || 0)))),
+      'sb-isl-bh-val',
+      '°'
+    );
     bind('sb-isl-bc', (v) => (brush.islandBeachCount = (Math.max(1, Math.min(3, Number(v) || 2)) as 1 | 2 | 3)));
-    bind('sb-isl-bw', (v) => (brush.islandBeachWidthDeg = Math.max(15, Math.min(60, Math.round(Number(v) || 32)))));
-    bind('sb-isl-cl', (v) => (brush.islandCliffRatio = Math.max(0, Math.min(100, Math.round(Number(v) || 0)))));
-    bind('sb-isl-rf', (v) => (brush.islandReefCoverage = Math.max(0, Math.min(100, Math.round(Number(v) || 0)))));
+    bindLiveIslandSlider(
+      'sb-isl-bw',
+      (n) => (brush.islandBeachWidthDeg = Math.max(15, Math.min(60, Math.round(n || 32)))),
+      'sb-isl-bw-val',
+      '°'
+    );
+    bindLiveIslandSlider(
+      'sb-isl-cl',
+      (n) => (brush.islandCliffRatio = Math.max(0, Math.min(100, Math.round(n || 0)))),
+      'sb-isl-cl-val',
+      '%'
+    );
+    bindLiveIslandSlider(
+      'sb-isl-rf',
+      (n) => (brush.islandReefCoverage = Math.max(0, Math.min(100, Math.round(n || 0)))),
+      'sb-isl-rf-val',
+      '%'
+    );
     bind(
       'sb-bat-model',
       (v) => {
@@ -1231,6 +1371,7 @@ export class BattleHUD {
       });
     });
     bind('sb-aa-m', (v) => (brush.aaModelId = v as AAGunModelId));
+    bind('sb-nav-form', (v) => (brush.navalFormation = v as NavalFormationId));
     bind('sb-gu-t', (v) => (brush.groundType = v as GroundUnitType), true);
     bind('sb-tank-m', (v) => (brush.tankModelId = v as TankModelId));
     bind('sb-art-m', (v) => (brush.artModelId = v as ArtilleryModelId));
@@ -1291,6 +1432,7 @@ export class BattleHUD {
     this.sandboxPanelEl.querySelector('#sb-play-direct')?.addEventListener('click', () => this.callbacks.onSandboxPlay(false));
     this.sandboxPanelEl.querySelector('#sb-preset-btn')?.addEventListener('click', () => this.callbacks.onSandboxEditPreset());
     this.sandboxPanelEl.querySelector('#sb-save-export-btn')?.addEventListener('click', () => this.callbacks.onSandboxSaveOrExport());
+    this.sandboxPanelEl.querySelector('#sb-settings-btn')?.addEventListener('click', () => this.callbacks.onOpenSettingsModal());
     this.sandboxPanelEl.querySelector('#sb-exit-btn')?.addEventListener('click', () => this.callbacks.onSandboxCancel());
   }
 
@@ -1313,7 +1455,8 @@ export class BattleHUD {
     amphibSummary?: AmphibiousSummary,
     selectableUnits: SelectableUnitInfo[] = [],
     amphibShips: AmphibiousShipHudInfo[] = [],
-    controllableFleet: FleetSide | 'both' | null = null
+    controllableFleet: FleetSide | 'both' | null = null,
+    selectedIds?: Set<string>
   ): void {
     this.latestSelectableUnits = selectableUnits;
     this.latestFocusedId = focusedShipId;
@@ -1362,8 +1505,8 @@ export class BattleHUD {
     const amphibA = amphibShips.filter((a) => a.fleet === 'teamA');
     const amphibB = amphibShips.filter((a) => a.fleet === 'teamB');
     const compact = teamA.length + amphibA.length > 1 || teamB.length + amphibB.length > 1;
-    this.syncFleetColumn(this.fleetACol, teamA, amphibA, focusedShipId, compact, 'A', controllableFleet);
-    this.syncFleetColumn(this.fleetBCol, teamB, amphibB, focusedShipId, compact, 'B', controllableFleet);
+    this.syncFleetColumn(this.fleetACol, teamA, amphibA, focusedShipId, compact, 'A', controllableFleet, selectedIds);
+    this.syncFleetColumn(this.fleetBCol, teamB, amphibB, focusedShipId, compact, 'B', controllableFleet, selectedIds);
 
     this.xrayPanel.update(teamA, teamB);
 
@@ -1389,7 +1532,8 @@ export class BattleHUD {
     focusedShipId: string | null,
     compact: boolean,
     sideKey: 'A' | 'B',
-    controllableFleet: FleetSide | 'both' | null
+    controllableFleet: FleetSide | 'both' | null,
+    selectedIds?: Set<string>
   ): void {
     const rosterKey =
       ships.map((s) => s.config.id).join(',') +
@@ -1456,33 +1600,67 @@ export class BattleHUD {
     }
 
     for (const ship of ships) {
-      this.updateShipCardInPlace(ship, ship.config.id === focusedShipId);
+      const isFriendly =
+        controllableFleet === null || controllableFleet === 'both' || ship.config.fleet === controllableFleet;
+      this.updateShipCardInPlace(
+        ship,
+        ship.config.id === focusedShipId || selectedIds?.has(ship.config.id) === true,
+        isFriendly
+      );
     }
     for (const as of amphibShips) {
+      const isFriendly =
+        controllableFleet === null || controllableFleet === 'both' || as.fleet === controllableFleet;
       const canControl = controllableFleet === 'both' || controllableFleet === as.fleet;
-      this.updateAmphibCardInPlace(as, as.unitId === focusedShipId, canControl);
+      this.updateAmphibCardInPlace(
+        as,
+        as.unitId === focusedShipId || selectedIds?.has(as.unitId) === true,
+        canControl,
+        isFriendly
+      );
     }
   }
 
-  private updateAmphibCardInPlace(as: AmphibiousShipHudInfo, focused: boolean, canControl: boolean): void {
+  private updateAmphibCardInPlace(
+    as: AmphibiousShipHudInfo,
+    focused: boolean,
+    canControl: boolean,
+    isFriendly: boolean
+  ): void {
     const ref = this.amphibCardCache.get(as.unitId);
     if (!ref) return;
     ref.el.classList.toggle('ship-card-focused', focused);
     ref.el.classList.toggle('ship-card-sunk', !as.alive);
 
     const hpPct = Math.round(as.hpRatio * 100);
-    ref.subEl.textContent = `舰体 ${hpPct}% · 待投 ${as.craftRemaining}/${as.maxCraftSlots}`;
+    ref.subEl.textContent = isFriendly
+      ? `舰体 ${hpPct}% · 待投 ${as.craftRemaining}/${as.maxCraftSlots}`
+      : `舰体 ${hpPct}%`;
     ref.barFillEl.style.width = `${hpPct}%`;
     ref.barFillEl.style.background = hpPct > 55 ? '#38bdf8' : hpPct > 25 ? '#f59e0b' : '#ef4444';
 
+    if (!isFriendly) {
+      // Enemy amphibious carrier: observable status ONLY (zero control badge, zero target island leak!)
+      const enemyState = !as.alive ? '已沉没' : as.moving ? `航行中 ${as.speedKt.toFixed(1)} kt` : '锚泊';
+      ref.statusRowEl.innerHTML = `<span class="badge">${enemyState}</span>`;
+      ref.actionsRowEl.innerHTML = '';
+      return;
+    }
+
+    const statusBadge = getTacticalStatusDisplay(as.controlMode, {
+      moving: as.moving,
+      isAmphibiousAssault: as.assaultActive,
+      isAmphibiousCarrier: true,
+    });
     const stateTag = !as.alive
       ? '已沉没'
+      : as.autoLaunching
+      ? `放艇 ${as.launchedCraftCount}/${as.initialCraftCount}`
       : as.moving
-      ? `机动中 ${as.speedKt.toFixed(1)} kt`
+      ? `航速 ${as.speedKt.toFixed(1)} kt`
       : '待命';
-    const targetTag = as.targetIslandName ? `<span class="badge" style="color:#67e8f9">目标：${as.targetIslandName}</span>` : '';
     const nextTag = as.nextCraftLabel ? `下一波：${as.nextCraftLabel}` : '已投完';
-    ref.statusRowEl.innerHTML = `<span class="badge">${stateTag}</span>${targetTag}<span class="badge">${nextTag}</span>`;
+    ref.statusRowEl.innerHTML = `<span class="ctrl-badge ${statusBadge.cssClass}">${statusBadge.shortLabel}</span><span class="badge">${stateTag}</span><span class="badge">${nextTag}</span>`;
 
     if (canControl && as.alive && as.craftRemaining > 0) {
       ref.actionsRowEl.innerHTML = `
@@ -1498,7 +1676,7 @@ export class BattleHUD {
     }
   }
 
-  private updateShipCardInPlace(ship: Battleship, focused: boolean): void {
+  private updateShipCardInPlace(ship: Battleship, focused: boolean, isFriendly: boolean): void {
     const ref = this.cardCache.get(ship.config.id);
     if (!ref) return;
 
@@ -1519,10 +1697,24 @@ export class BattleHUD {
           : '沉没'
         : ship.statusState === 'mission_kill'
         ? '丧失战斗力'
-        : ship.tacticalState;
+        : isFriendly
+        ? ship.tacticalState
+        : '作战中';
 
     const badges: string[] = [];
-    badges.push(`<span class="badge">${statusLabel}</span>`);
+    let primaryBadgeText = '';
+    if (isFriendly && !ship.isSinking()) {
+      const statusBadge = getTacticalStatusDisplay(ship.controlState.mode, {
+        moving: ship.controlState.waypoints.length > 0,
+        hasAttackTarget: !!ship.controlState.attackTargetId,
+        hasBattleLineHeading: ship.controlState.desiredFinalHeading !== null,
+      });
+      primaryBadgeText = statusBadge.shortLabel;
+      badges.push(`<span class="ctrl-badge ${statusBadge.cssClass}">${statusBadge.shortLabel}</span>`);
+    }
+    if (statusLabel && statusLabel !== primaryBadgeText) {
+      badges.push(`<span class="badge">${statusLabel}</span>`);
+    }
     badges.push(`<span class="badge">${ship.getSpeedKnots().toFixed(1)} kt</span>`);
     if (stab.activeFireCount > 0) badges.push(`<span class="badge badge-fire">🔥 ×${stab.activeFireCount}</span>`);
     if (stab.floodedCompartmentCount > 0) badges.push(`<span class="badge badge-flood">🌊 ×${stab.floodedCompartmentCount}</span>`);

@@ -56,6 +56,14 @@ export const BIOME_DEFAULT_TERRAIN_GEN: Record<
   },
 };
 
+export interface OceanBathymetryPayload {
+  texture: THREE.DataTexture;
+  minX: number;
+  minZ: number;
+  spanX: number;
+  spanZ: number;
+}
+
 export function createDefaultTerrainGen(
   biome: IslandSpec['biome'],
   seed = 1945,
@@ -65,6 +73,39 @@ export function createDefaultTerrainGen(
     ...BIOME_DEFAULT_TERRAIN_GEN[biome],
     seed,
     beachHeadingDeg,
+  };
+}
+
+/**
+ * Legacy save compatibility helper:
+ * - Silently strips deprecated `beachRatio` from older map saves
+ * - Fills any missing `terrainGen` fields with biome defaults
+ */
+export function normalizeIslandTerrainGen(isl: IslandSpec): void {
+  if (!isl.terrainGen) return;
+  const def = BIOME_DEFAULT_TERRAIN_GEN[isl.biome] ?? BIOME_DEFAULT_TERRAIN_GEN.volcanic_black;
+  const raw = isl.terrainGen as IslandTerrainGenConfig & { beachRatio?: number };
+  const validShapes: IslandShapePreset[] = ['porkchop', 'crescent_atoll', 'elongated_ridge', 'bay_peninsula'];
+  const shape = validShapes.includes(raw.shape) ? raw.shape : def.shape;
+  const rawCount = Number(raw.beachCount);
+  const beachCount: 1 | 2 | 3 = rawCount === 1 || rawCount === 2 || rawCount === 3 ? rawCount : def.beachCount;
+
+  isl.terrainGen = {
+    shape,
+    seed: Number.isFinite(raw.seed) ? Math.round(raw.seed) : 1945,
+    beachHeadingDeg: Number.isFinite(raw.beachHeadingDeg)
+      ? THREE.MathUtils.clamp(Math.round(raw.beachHeadingDeg), -180, 180)
+      : -90,
+    beachCount,
+    beachWidthDeg: Number.isFinite(raw.beachWidthDeg)
+      ? THREE.MathUtils.clamp(Math.round(raw.beachWidthDeg), 15, 60)
+      : def.beachWidthDeg,
+    cliffRatio: Number.isFinite(raw.cliffRatio)
+      ? THREE.MathUtils.clamp(Math.round(raw.cliffRatio), 0, 100)
+      : def.cliffRatio,
+    reefCoverage: Number.isFinite(raw.reefCoverage)
+      ? THREE.MathUtils.clamp(Math.round(raw.reefCoverage), 0, 100)
+      : def.reefCoverage,
   };
 }
 
@@ -161,7 +202,16 @@ export class IslandTerrainManager {
   private coastlineOverlayGroup = new THREE.Group();
   private coastlineOverlayVisible = false;
   private islands: IslandSpec[] = [];
+  private islandGroups = new Map<string, THREE.Group>();
   private airfieldGroups = new Map<string, THREE.Group>();
+  private onBathymetryChanged?: (payload: OceanBathymetryPayload | null) => void;
+
+  public setBathymetryListener(cb: (payload: OceanBathymetryPayload | null) => void): void {
+    this.onBathymetryChanged = cb;
+    if (this.islands.length > 0) {
+      this.emitBathymetry();
+    }
+  }
 
   private static disposeObject(obj: THREE.Object3D): void {
     obj.traverse((child) => {
@@ -190,9 +240,35 @@ export class IslandTerrainManager {
     this.clear();
     this.islands = map.islands;
     for (const isl of this.islands) {
+      normalizeIslandTerrainGen(isl);
       this.buildIslandMesh(isl);
     }
     this.rebuildCoastlineOverlay();
+    this.emitBathymetry();
+  }
+
+  /**
+   * Smooth single-island incremental rebuild for live slider dragging:
+   * disposes ONLY the target island's GPU resources, regenerates its mesh & reef rocks,
+   * and updates seafloor bathymetry & coastline passability ribbons with zero memory leaks.
+   */
+  public rebuildSingleIsland(isl: IslandSpec): void {
+    normalizeIslandTerrainGen(isl);
+    const oldGroup = this.islandGroups.get(isl.id);
+    if (oldGroup) {
+      this.root.remove(oldGroup);
+      IslandTerrainManager.disposeObject(oldGroup);
+      this.islandGroups.delete(isl.id);
+    }
+    const idx = this.islands.findIndex((i) => i.id === isl.id);
+    if (idx >= 0) this.islands[idx] = isl;
+    else this.islands.push(isl);
+
+    this.buildIslandMesh(isl);
+    if (this.coastlineOverlayVisible) {
+      this.rebuildCoastlineOverlay();
+    }
+    this.emitBathymetry();
   }
 
   public clear(): void {
@@ -206,14 +282,107 @@ export class IslandTerrainManager {
       this.coastlineOverlayGroup.remove(child);
       IslandTerrainManager.disposeObject(child);
     }
+    this.islandGroups.clear();
     this.airfieldGroups.clear();
     this.islands = [];
+    this.onBathymetryChanged?.(null);
+  }
+
+  /**
+   * Bakes a lightweight 256x256 world-space seafloor bathymetry texture (R=depth, G=reef, B=biome)
+   * covering all islands + offshore reef shelves for the depth-aware ocean fragment shader.
+   */
+  private emitBathymetry(): void {
+    if (!this.onBathymetryChanged) return;
+    if (this.islands.length === 0) {
+      this.onBathymetryChanged(null);
+      return;
+    }
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const isl of this.islands) {
+      const pad = Math.max(isl.avoidRadius * 1.65, 900);
+      if (isl.x - pad < minX) minX = isl.x - pad;
+      if (isl.x + pad > maxX) maxX = isl.x + pad;
+      if (isl.z - pad < minZ) minZ = isl.z - pad;
+      if (isl.z + pad > maxZ) maxZ = isl.z + pad;
+    }
+    const spanX = Math.max(400, maxX - minX);
+    const spanZ = Math.max(400, maxZ - minZ);
+    const res = 256;
+    const data = new Uint8Array(res * res * 4);
+
+    for (let iz = 0; iz < res; iz++) {
+      const v = iz / (res - 1);
+      const wz = minZ + v * spanZ;
+      for (let ix = 0; ix < res; ix++) {
+        const u = ix / (res - 1);
+        const wx = minX + u * spanX;
+
+        let bestH = -22;
+        let bestReef = 0;
+        let biomeCode = 128; // 0 = volcanic, 128 = rocky, 255 = tropical
+
+        for (let k = 0; k < this.islands.length; k++) {
+          const isl = this.islands[k];
+          const dx = wx - isl.x;
+          const dz = wz - isl.z;
+          const maxR = isl.avoidRadius * 1.68;
+          if (dx * dx + dz * dz > maxR * maxR) continue;
+
+          if (isl.terrainGen) {
+            const ev = this.evalProceduralIsland(isl, wx, wz);
+            if (ev.height > bestH) {
+              bestH = ev.height;
+              biomeCode = isl.biome === 'tropical' ? 255 : isl.biome === 'volcanic_black' ? 0 : 128;
+            }
+            if (ev.reefStrength > bestReef && ev.dInlandMeters < 4) {
+              bestReef = ev.reefStrength;
+              biomeCode = isl.biome === 'tropical' ? 255 : isl.biome === 'volcanic_black' ? 0 : 128;
+            }
+          } else {
+            const lh = this.getTerrainHeight(wx, wz);
+            if (lh > bestH) {
+              bestH = lh;
+              biomeCode = isl.biome === 'tropical' ? 255 : isl.biome === 'volcanic_black' ? 0 : 128;
+            }
+          }
+        }
+
+        const off = (iz * res + ix) * 4;
+        const normH = THREE.MathUtils.clamp((bestH + 22) / 26, 0, 1);
+        data[off] = Math.round(normH * 255);
+        data[off + 1] = Math.round(THREE.MathUtils.clamp(bestReef, 0, 1) * 255);
+        data[off + 2] = biomeCode;
+        data[off + 3] = 255;
+      }
+    }
+
+    const texture = new THREE.DataTexture(data, res, res, THREE.RGBAFormat);
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.wrapS = THREE.ClampToEdgeWrapping;
+    texture.wrapT = THREE.ClampToEdgeWrapping;
+    texture.needsUpdate = true;
+
+    this.onBathymetryChanged({ texture, minX, minZ, spanX, spanZ });
   }
 
   public updateAirfieldHeading(airfieldId: string, headingRad: number): boolean {
     const g = this.airfieldGroups.get(airfieldId);
     if (!g) return false;
     g.rotation.y = headingRad;
+    return true;
+  }
+
+  public updateAirfieldPosition(airfieldId: string, x: number, z: number): boolean {
+    const g = this.airfieldGroups.get(airfieldId);
+    if (!g) return false;
+    const groundY = this.getTerrainHeight(x, z);
+    g.position.set(x, groundY + 0.6, z);
     return true;
   }
 
@@ -381,7 +550,10 @@ export class IslandTerrainManager {
     const dSeawardMeters = -dInlandMeters;
 
     // 1. Beach Sector Weight (strictly from beachCount, beachHeadingDeg, beachWidthDeg — zero conflict!)
-    let beachFactor = this.getBeachFactorForAngle(theta, gen);
+    // Taper angular sector weight smoothly near island center (r < 0.32R) to eliminate any atan2 polar seam!
+    const rNormCenter = Math.hypot(dx, dz) / R;
+    const polarSafeMask = gen.shape === 'crescent_atoll' ? 1.0 : smoothstep(0.14, 0.36, rNormCenter);
+    let beachFactor = this.getBeachFactorForAngle(theta, gen) * polarSafeMask;
     if (gen.shape === 'crescent_atoll') {
       // On crescent atolls, primary beach faces the sheltered inner lagoon mouth; gently favor inner lagoon within beach arcs
       const lagoonCenterDir = normalizeAngleRad(THREE.MathUtils.degToRad(gen.beachHeadingDeg) + Math.PI);
@@ -398,81 +570,76 @@ export class IslandTerrainManager {
       1 - cliffProb + 0.16,
       (ridgeNoise + 1) * 0.5 + cliffProb * 0.28 + isCrescentOuterCoast * 0.12
     );
-    const cliffStrength = (1 - beachFactor) * THREE.MathUtils.clamp(cliffProb * cliffNoiseGate + (1 - beachFactor) * cliffProb * 0.25, 0, 1);
+    const cliffStrength =
+      (1 - beachFactor) *
+      polarSafeMask *
+      THREE.MathUtils.clamp(cliffProb * cliffNoiseGate + (1 - beachFactor) * cliffProb * 0.25, 0, 1);
 
     // 3. Elevation Profile
     let h = -18;
     if (dInlandMeters >= 0) {
-      // ===== A. THREE-STAGE BEACH PROFILE (for landing beach sectors) =====
-      // Scale stage lengths proportionally if local island arm is narrower than 150m, keeping Stage 1 slope strictly <= 8°!
+      // Shared continuous interior elevation (zero angular discontinuity across island center!)
       const stageScale = THREE.MathUtils.clamp(availInlandDepth / 150, 0.62, 1.0);
-      const L1 = 40 * stageScale; // Stage 1: Beach landing apron (0 .. 40m), slope 4°~7.5° -> rises 0m .. 4.0m
-      const L2 = 100 * stageScale; // Stage 2: Coastal flat / beachhead depth (40m .. 100m), slope 0°~2.5° -> 4.0m .. 6.2m
+      const L1 = 40 * stageScale; // Stage 1: Beach apron (0..40m), slope 4°~8° -> 0m..4.0m
+      const L2 = 100 * stageScale; // Stage 2: Coastal flat (40..100m), slope 0°~3° -> 4.0m..6.2m
+      const s1Peak = 4.0 * stageScale;
+      const s2Top = s1Peak + 2.2 * stageScale;
 
-      const s1Peak = 4.0 * stageScale; // tan^-1(4.0 / 40) = 5.71° (right inside 4°~8°!)
-      const s2Top = s1Peak + 2.2 * stageScale; // tan^-1(2.2 / 60) = 2.10° (right inside 0°~3°!)
+      const effectiveMaxH =
+        gen.shape === 'crescent_atoll'
+          ? Math.min(maxH, 28 + (maxH - 28) * 0.72)
+          : maxH;
+      const sharedInteriorH = Math.max(
+        s2Top + 2.5,
+        peakElev * effectiveMaxH + ridgeNoise * Math.min(12, effectiveMaxH * 0.08) + fineNoise * 1.5
+      );
 
-      // Smooth C1-like blend between Stage 1 (apron) and Stage 2 (flat terrace)
+      // ===== A. THREE-STAGE BEACH PROFILE (for landing beach sectors) =====
       const t1 = THREE.MathUtils.clamp(dInlandMeters / L1, 0, 1);
       const t2 = THREE.MathUtils.clamp((dInlandMeters - L1) / Math.max(10, L2 - L1), 0, 1);
       const hStage12 =
         dInlandMeters < L1
-          ? s1Peak * (t1 * (1.12 - 0.12 * t1)) // ~6.4° at waterline softening smoothly to ~5.0° at 40m
+          ? s1Peak * (t1 * (1.12 - 0.12 * t1))
           : s1Peak + (s2Top - s1Peak) * (t2 * (0.6 + 0.4 * smoothstep(0, 1, t2)));
+      const stage3Blend = smoothstep(L2, L2 + Math.max(95, availInlandDepth * 0.65), dInlandMeters);
+      const hBeachProfile = THREE.MathUtils.lerp(hStage12, sharedInteriorH, stage3Blend);
 
-      // Stage 3: Inland mountain ascent (d_inland >= L2) via smoothstep up to asymmetric peak
-      const effectiveMaxH =
-        gen.shape === 'crescent_atoll'
-          ? Math.min(maxH, 28 + (maxH - 28) * 0.72) // keep crescent saddles low while letting localized peak rise naturally
-          : maxH;
-      const mountainTargetH = Math.max(
-        s2Top,
-        peakElev * effectiveMaxH + ridgeNoise * Math.min(12, effectiveMaxH * 0.08) + fineNoise * 1.4
-      );
-      const stage3Blend = smoothstep(L2, L2 + Math.max(90, availInlandDepth * 0.75), dInlandMeters);
-      const hBeachProfile = THREE.MathUtils.lerp(hStage12, mountainTargetH, stage3Blend);
-
-      // ===== B. NON-BEACH COASTAL PROFILE (Steep 30°~50° Cliffs vs 14°~19° Moderate Rocky Shore) =====
-      // High cliffStrength -> rapid rise 0m -> 28..44m in ~38m (~36°~49° steep cliff wall!)
-      // Low cliffStrength (when cliffRatio is low) -> moderate 14°~18° rocky bank (0m -> 11m in ~40m)
-      const cliffRiseDist = THREE.MathUtils.lerp(52, 34, cliffStrength);
-      const cliffWallH = THREE.MathUtils.lerp(
-        Math.min(13.5, effectiveMaxH * 0.45),
-        Math.max(22, Math.min(44, effectiveMaxH * 0.62)),
+      // ===== B. NON-BEACH COASTAL PROFILE (Steep 30°~55° Cliffs converging smoothly into shared interior) =====
+      const cliffRiseDist = THREE.MathUtils.lerp(52, 32, cliffStrength);
+      const cliffRimH = THREE.MathUtils.lerp(
+        Math.min(14, effectiveMaxH * 0.35),
+        Math.max(20, Math.min(36, effectiveMaxH * 0.48)),
         cliffStrength
       );
-      const cliffRamp = smoothstep(0, cliffRiseDist, dInlandMeters);
-      const inlandMountainNonBeach = Math.max(
-        cliffWallH,
-        peakElev * effectiveMaxH + ridgeNoise * Math.min(14, effectiveMaxH * 0.09) + fineNoise * 2.2
-      );
-      const hCliffProfile = THREE.MathUtils.lerp(
-        cliffWallH * cliffRamp,
-        inlandMountainNonBeach,
-        smoothstep(cliffRiseDist * 0.75, cliffRiseDist + 100, dInlandMeters)
-      );
+      const cliffRamp = 1 - Math.exp(-dInlandMeters / (cliffRiseDist * 0.40));
+      const cliffCoastalH = Math.max(cliffRimH, Math.min(sharedInteriorH, cliffRimH + 14)) * cliffRamp;
+      const cliffToInterior = smoothstep(cliffRiseDist * 0.8, cliffRiseDist + 115, dInlandMeters);
+      const hCliffProfile = THREE.MathUtils.lerp(cliffCoastalH, sharedInteriorH, cliffToInterior);
 
-      // Blend smoothly between non-beach cliff profile and 3-stage beach profile
-      h = THREE.MathUtils.lerp(hCliffProfile, hBeachProfile, beachFactor);
-
-      // Extra user-sculpted peaks added manually via SandboxEditor island tool (index >= 1)
-      for (let i = 1; i < isl.peaks.length; i++) {
-        const pk = isl.peaks[i];
-        const px = x - (isl.x + pk.dx);
-        const pz = z - (isl.z + pk.dz);
-        const normSq = (px * px) / (pk.radiusX * pk.radiusX) + (pz * pz) / (pk.radiusZ * pk.radiusZ);
-        if (normSq < 2.6) {
-          const contrib = pk.height * Math.exp(-normSq * 1.45);
-          h = Math.max(h, -18 + contrib + (h > -16 ? Math.min(contrib, h + 18) * 0.22 : 0));
-        }
-      }
+      // Blend coastal profiles smoothly; deep inland both converge to sharedInteriorH with zero seam!
+      const coastalBlendWeight = beachFactor * (1 - smoothstep(L2 + 40, L2 + 170, dInlandMeters) * 0.35);
+      h = THREE.MathUtils.lerp(hCliffProfile, hBeachProfile, THREE.MathUtils.clamp(coastalBlendWeight, 0, 1));
     } else {
-      // ===== C. SEAWARD BATHYMETRY (Shallow Beach Slope vs Steep Cliff Drop-off) =====
-      // Beach offshore gently slopes from 0m to -6.5m over 75m (~5° seabed, matching Stage 1 slope cleanly!)
-      const hSeaBeach = -7.5 * smoothstep(0, 85, dSeawardMeters) - 10.5 * smoothstep(85, 210, dSeawardMeters);
-      // Cliff offshore plunges rapidly from 0m to -18m within 35m
+      // ===== C. SEAWARD BATHYMETRY (Deep Approach Channel in front of Beaches vs Steep Cliff Drop-off) =====
+      // Beach offshore gently slopes near waterline then drops below -6.5m by 55m seaward,
+      // carving an unmistakable dark-blue deep-water approach channel straight through offshore reef shelves!
+      const hSeaBeach = -7.8 * smoothstep(0, 58, dSeawardMeters) - 10.2 * smoothstep(58, 185, dSeawardMeters);
+      // Cliff offshore plunges rapidly from 0m to -18m within 38m
       const hSeaCliff = -18.0 * smoothstep(0, 38, dSeawardMeters);
       h = THREE.MathUtils.lerp(hSeaCliff, hSeaBeach, beachFactor);
+    }
+
+    // Extra user-sculpted peaks (index >= 1) evaluated continuously across land & sea (NO vertical discontinuity at dInland = 0!)
+    for (let i = 1; i < isl.peaks.length; i++) {
+      const pk = isl.peaks[i];
+      const px = x - (isl.x + pk.dx);
+      const pz = z - (isl.z + pk.dz);
+      const normSq = (px * px) / (pk.radiusX * pk.radiusX) + (pz * pz) / (pk.radiusZ * pk.radiusZ);
+      if (normSq < 2.6) {
+        const contrib = pk.height * Math.exp(-normSq * 1.45);
+        const peakH = -18 + contrib + (h > -16 ? Math.min(contrib, h + 18) * 0.18 : 0);
+        if (peakH > h) h = peakH;
+      }
     }
 
     // 4. Offshore Shallow Coral Reef Shelf (60m ~ 150m seaward, depth -4.0m ~ -0.5m)
@@ -539,9 +706,8 @@ export class IslandTerrainManager {
         }
       }
 
-      // Flatten plateaus smoothly around ALL island airfields so concrete runways lie flat!
-      const allAfs = [...(isl.airfield ? [isl.airfield] : []), ...(isl.airfields ?? [])];
-      for (const af of allAfs) {
+      // Flatten plateaus smoothly around ALL island airfields so concrete runways lie flat! (zero-allocation hot path)
+      const applyAirfieldFlatten = (af: { x: number; z: number; heading: number; length: number }) => {
         const ax = x - af.x;
         const az = z - af.z;
         const cos = Math.cos(-af.heading);
@@ -555,6 +721,12 @@ export class IslandTerrainManager {
           const blend = 1 - THREE.MathUtils.clamp(edgeDist / 95, 0, 1);
           const smooth = blend * blend * (3 - 2 * blend);
           h = THREE.MathUtils.lerp(h, 34, smooth);
+        }
+      };
+      if (isl.airfield) applyAirfieldFlatten(isl.airfield);
+      if (isl.airfields) {
+        for (let ai = 0; ai < isl.airfields.length; ai++) {
+          applyAirfieldFlatten(isl.airfields[ai]);
         }
       }
 
@@ -597,18 +769,67 @@ export class IslandTerrainManager {
   }
 
   /**
-   * Evaluates inland bluff blockage directly behind shoreline point `(x, z)` along positive terrain gradient.
+   * Densely probes the inland terrain profile behind shoreline point `(x, z)` (every 6m out to 60m + ±25° fan)
+   * so narrow cliffs, airfield bluffs, or extra-peak walls can NEVER be stepped over or misclassified as green beaches!
    */
-  private sampleInlandWallSlopeDeg(x: number, z: number): number {
-    const gx = this.getTerrainHeight(x + 8, z) - this.getTerrainHeight(x - 8, z);
-    const gz = this.getTerrainHeight(x, z + 8) - this.getTerrainHeight(x, z - 8);
-    const len = Math.hypot(gx, gz);
-    if (len < 1e-4) return 0;
+  private sampleInlandCoastalProfile(
+    x: number,
+    z: number,
+    h0: number,
+    host: IslandSpec
+  ): { maxSlopeDeg: number; maxChordSlopeDeg: number; maxHeightWithin36m: number } {
+    let gx = this.getTerrainHeight(x + 10, z) - this.getTerrainHeight(x - 10, z);
+    let gz = this.getTerrainHeight(x, z + 10) - this.getTerrainHeight(x, z - 10);
+    let len = Math.hypot(gx, gz);
+    if (len < 0.25) {
+      gx = this.getTerrainHeight(x + 24, z) - this.getTerrainHeight(x - 24, z);
+      gz = this.getTerrainHeight(x, z + 24) - this.getTerrainHeight(x, z - 24);
+      len = Math.hypot(gx, gz);
+    }
+    if (len < 0.15) {
+      gx = host.x - x;
+      gz = host.z - z;
+      len = Math.hypot(gx, gz) || 1;
+    }
     const inX = gx / len;
     const inZ = gz / len;
-    const s1 = this.getTerrainSlopeDeg(x + inX * 18, z + inZ * 18, 7);
-    const s2 = this.getTerrainSlopeDeg(x + inX * 36, z + inZ * 36, 7);
-    return Math.max(s1, s2);
+
+    const baseH = Math.max(0, h0);
+    let maxSlopeDeg = this.getTerrainSlopeDeg(x, z, 4);
+    let maxChordSlopeDeg = 0;
+    let maxHeightWithin36m = baseH;
+
+    // Dense 6m steps inland from 6m to 60m along primary inward normal
+    for (let d = 6; d <= 60; d += 6) {
+      const px = x + inX * d;
+      const pz = z + inZ * d;
+      const ph = this.getTerrainHeight(px, pz);
+      const localS = this.getTerrainSlopeDeg(px, pz, 4);
+      if (localS > maxSlopeDeg) maxSlopeDeg = localS;
+      if (d <= 36 && ph > maxHeightWithin36m) maxHeightWithin36m = ph;
+      if (d >= 12 && ph > baseH) {
+        const chordDeg = THREE.MathUtils.radToDeg(Math.atan((ph - baseH) / d));
+        if (chordDeg > maxChordSlopeDeg) maxChordSlopeDeg = chordDeg;
+      }
+    }
+
+    // Also probe ±25° side rays at 18m & 36m so angled cliff corners never slip through
+    const cos25 = 0.9063;
+    const sin25 = 0.4226;
+    for (const sign of [-1, 1]) {
+      const rx = inX * cos25 - inZ * sin25 * sign;
+      const rz = inX * sin25 * sign + inZ * cos25;
+      for (const d of [18, 36]) {
+        const px = x + rx * d;
+        const pz = z + rz * d;
+        const ph = this.getTerrainHeight(px, pz);
+        const s = this.getTerrainSlopeDeg(px, pz, 5);
+        if (s > maxSlopeDeg) maxSlopeDeg = s;
+        if (ph > maxHeightWithin36m) maxHeightWithin36m = ph;
+      }
+    }
+
+    return { maxSlopeDeg, maxChordSlopeDeg, maxHeightWithin36m };
   }
 
   /**
@@ -653,7 +874,7 @@ export class IslandTerrainManager {
           speedMultiplier: 0.45,
           biome: host.biome,
           islandId: host.id,
-          reason: '外海浅水暗礁盘（普通登陆艇航速大幅降低）',
+          reason: '浅水暗礁',
         };
       }
       if (h < -2.2) {
@@ -679,24 +900,25 @@ export class IslandTerrainManager {
       };
     }
 
-    // Coastal strip classification strictly from real terrain geometry + offshore reef state
+    // Coastal strip classification strictly from dense real terrain geometry + offshore reef state
     const isCoastalBand = h >= -2.2 && h <= 14.0;
     if (isCoastalBand) {
-      const inlandWallSlope = this.sampleInlandWallSlopeDeg(x, z);
-      const effSlope = Math.max(slopeDeg, inlandWallSlope * 0.88);
+      const prof = this.sampleInlandCoastalProfile(x, z, h, host);
+      const peakSlope = Math.max(slopeDeg, prof.maxSlopeDeg);
+      const effSlope = Math.max(peakSlope, prof.maxChordSlopeDeg);
       const seawardReef = this.sampleSeawardReef(host, x, z);
 
-      // 1. RED: actual slope > 20° or immediate inland cliff wall (> 24°)
-      if (slopeDeg > 20 || inlandWallSlope > 24) {
+      // 1. RED: actual slope > 20°, OR steep inland cliff rise
+      if (peakSlope > 20 || prof.maxChordSlopeDeg > 16 || prof.maxHeightWithin36m > 11.5) {
         return {
           kind: 'cliff',
           elevation: h,
-          slopeDeg,
+          slopeDeg: peakSlope,
           passable: false,
           speedMultiplier: 0,
           biome: host.biome,
           islandId: host.id,
-          reason: `陡峭悬崖区（实测坡度 ${Math.round(Math.max(slopeDeg, inlandWallSlope))}°），禁止登陆`,
+          reason: '陡峭悬崖，不可登陆',
         };
       }
 
@@ -705,26 +927,26 @@ export class IslandTerrainManager {
         return {
           kind: 'reef',
           elevation: h,
-          slopeDeg,
+          slopeDeg: peakSlope,
           passable: true,
           speedMultiplier: seawardReef > 0.24 ? 0.45 : 0.68,
           biome: host.biome,
           islandId: host.id,
-          reason: seawardReef > 0.24 ? '前方存在浅水暗礁，通行受限' : `受限浅滩（坡度 ${Math.round(effSlope)}°）`,
+          reason: seawardReef > 0.24 ? '浅水暗礁' : '受限浅滩',
         };
       }
 
-      // 3. GREEN: actual slope < 12°, inland clear, and deep-water approach channel clear!
+      // 3. GREEN: actual slope < 12° across coastal approach AND deep-water channel clear
       const softVolcanic = host.biome === 'volcanic_black';
       return {
         kind: 'beach',
         elevation: h,
-        slopeDeg,
+        slopeDeg: peakSlope,
         passable: true,
         speedMultiplier: softVolcanic ? 0.82 : 1.0,
         biome: host.biome,
         islandId: host.id,
-        reason: softVolcanic ? '松软火山黑沙滩（可登陆）' : '平缓沙滩（可正常登陆）',
+        reason: '可登陆沙滩',
       };
     }
 
@@ -1056,15 +1278,15 @@ export class IslandTerrainManager {
           vec3 vegCol = mix(uGrassLowColor, uGrassHighColor, clamp(elevT, 0.0, 1.0));
           vegCol *= (0.94 + 0.10 * nFine);
 
-          // 2. Hard slope-locked sand beach: ONLY h < 8m AND slope < 12° (rapidly fades to 0 above 15°!)
-          float sandHeightMask = 1.0 - smoothstep(6.0 + nMacro * 1.1, 8.2 + nMacro * 1.1, h);
-          float sandSlopeMask = 1.0 - smoothstep(11.6 + nFine * 0.8, 14.8 + nFine * 0.8, slopeDeg);
+          // 2. Hard slope-locked sand beach: ONLY h < 8m AND slope < 12° (rapidly fades to 0 over 12°..15°!)
+          float sandHeightMask = 1.0 - smoothstep(6.2 + nMacro * 0.9, 8.0 + nMacro * 0.6, h);
+          float sandSlopeMask = 1.0 - smoothstep(11.8 + nFine * 0.6, 15.0 + nFine * 0.6, slopeDeg);
           float sandWeight = clamp(sandHeightMask * sandSlopeMask, 0.0, 1.0);
           float wetBand = 1.0 - smoothstep(-0.3, 1.05 + nFine * 0.25, h);
           vec3 sandCol = mix(uSandColor, uWetSandColor, wetBand) * (0.96 + 0.06 * nFine);
 
-          // 3. Hard rock/cliff override: ANY pixel with slope > 22° is forced to dark rock regardless of elevation!
-          float cliffMask = smoothstep(19.0 + nMacro * 1.4 + nFine * 0.9, 23.2 + nMacro * 1.4, slopeDeg);
+          // 3. Hard rock/cliff override: ANY pixel with slope > 22° is forced 100% dark rock regardless of elevation!
+          float cliffMask = smoothstep(18.5 + nMacro * 1.1 + nFine * 0.7, 22.0 + nMacro * 0.6, slopeDeg);
           float peakRockMask = smoothstep(max(26.0, uMaxHeight * 0.72), max(40.0, uMaxHeight * 0.96), h + nMacro * 8.0) * 0.72;
           float rockWeight = clamp(max(cliffMask, peakRockMask), 0.0, 1.0);
           float strata = sin(h * 0.75 + nMacro * 3.5) * 0.06;
@@ -1081,114 +1303,10 @@ export class IslandTerrainManager {
     return mat;
   }
 
-  /**
-   * Builds a translucent offshore turquoise shallow-water coral reef shelf overlay (60m ~ 150m seaward)
-   * visible on top of the opaque ocean surface, automatically carving dark deep-water approach channels in front of beaches!
-   */
-  private buildReefWaterOverlay(isl: IslandSpec): void {
-    if (!isl.terrainGen || isl.terrainGen.reefCoverage <= 2) return;
-
-    const size = isl.avoidRadius * 3.1;
-    const segs = 136;
-    const geo = new THREE.PlaneGeometry(size, size, segs, segs);
-    geo.rotateX(-Math.PI / 2);
-
-    const pos = geo.attributes.position;
-    const reefAttr = new Float32Array(pos.count);
-    let hasAnyReef = false;
-
-    for (let i = 0; i < pos.count; i++) {
-      const wx = isl.x + pos.getX(i);
-      const wz = isl.z + pos.getZ(i);
-      const ev = this.evalProceduralIsland(isl, wx, wz);
-      // Only show shallow reef water outside the shoreline (dInlandMeters < 4m) where reefStrength > 0.08
-      if (ev.dInlandMeters < 6 && ev.reefStrength > 0.08 && ev.height < 0.25) {
-        const fadeShore = 1 - smoothstep(-2, 6, ev.dInlandMeters);
-        const val = THREE.MathUtils.clamp(ev.reefStrength * fadeShore, 0, 1);
-        reefAttr[i] = val;
-        if (val > 0.12) hasAnyReef = true;
-      } else {
-        reefAttr[i] = 0;
-      }
-    }
-
-    if (!hasAnyReef) {
-      geo.dispose();
-      return;
-    }
-
-    geo.setAttribute('aReef', new THREE.BufferAttribute(reefAttr, 1));
-
-    const shallowHex = isl.biome === 'tropical' ? 0x2dd4bf : isl.biome === 'volcanic_black' ? 0x2c7d86 : 0x348f96;
-    const foamHex = isl.biome === 'tropical' ? 0x99f6e4 : 0x86c5cc;
-
-    const mat = new THREE.ShaderMaterial({
-      transparent: true,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
-      uniforms: {
-        uShallowColor: { value: new THREE.Color(shallowHex) },
-        uFoamColor: { value: new THREE.Color(foamHex) },
-      },
-      vertexShader: `
-        attribute float aReef;
-        varying float vReef;
-        varying vec3 vWorldPos;
-        void main() {
-          vReef = aReef;
-          vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldPos = wp.xyz;
-          gl_Position = projectionMatrix * viewMatrix * wp;
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uShallowColor;
-        uniform vec3 uFoamColor;
-        varying float vReef;
-        varying vec3 vWorldPos;
-
-        float rHash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-        }
-        float rNoise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          vec2 u = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(rHash(i), rHash(i + vec2(1.0, 0.0)), u.x),
-            mix(rHash(i + vec2(0.0, 1.0)), rHash(i + vec2(1.0, 1.0)), u.x),
-            u.y
-          );
-        }
-
-        void main() {
-          if (vReef < 0.04) discard;
-          float n1 = rNoise(vWorldPos.xz * 0.032);
-          float n2 = rNoise(vWorldPos.xz * 0.11);
-          float coralMottle = n1 * 0.65 + n2 * 0.35;
-          float intensity = smoothstep(0.06, 0.72, vReef * (0.75 + 0.45 * coralMottle));
-          float surfHighlight = smoothstep(0.62, 0.92, vReef * (0.65 + 0.55 * n2));
-          vec3 col = mix(uShallowColor, uFoamColor, surfHighlight * 0.52);
-          // Subtle darker coral heads inside the turquoise shelf
-          col *= (0.84 + 0.24 * coralMottle);
-          float alpha = clamp(intensity * 0.62, 0.0, 0.68);
-          if (alpha < 0.02) discard;
-          gl_FragColor = vec4(col, alpha);
-        }
-      `,
-    });
-
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(isl.x, 1.25, isl.z);
-    mesh.renderOrder = 2;
-    this.root.add(mesh);
-  }
-
   private buildIslandMesh(isl: IslandSpec): void {
+    const islandGroup = new THREE.Group();
     const size = isl.avoidRadius * 2.95;
-    // High-resolution terrain grid (192x192 -> ~9m spacing) for crisp coastal transitions & smooth 3-stage beaches
+    // High-resolution terrain grid (192x192 -> ~9m spacing) for crisp coastal transitions & smooth beaches
     const segs = 192;
     const geo = new THREE.PlaneGeometry(size, size, segs, segs);
     geo.rotateX(-Math.PI / 2);
@@ -1209,10 +1327,7 @@ export class IslandTerrainManager {
     mesh.position.set(isl.x, 0, isl.z);
     mesh.receiveShadow = true;
     mesh.castShadow = true;
-    this.root.add(mesh);
-
-    // Offshore shallow turquoise coral reef shelf with deep-water approach channels
-    this.buildReefWaterOverlay(isl);
+    islandGroup.add(mesh);
 
     // Scatter 3D exposed jagged coral reef rocks & surf rings strictly inside outer reef shelves (never in beach channels!)
     if (isl.terrainGen && isl.terrainGen.reefCoverage >= 10) {
@@ -1249,12 +1364,12 @@ export class IslandTerrainManager {
             rk.rotation.y = ang;
             rk.castShadow = true;
             rk.receiveShadow = true;
-            this.root.add(rk);
+            islandGroup.add(rk);
 
             const ring = new THREE.Mesh(surfGeo, surfMat);
             ring.scale.setScalar(sc * 1.15);
             ring.position.set(rx, 1.32, rz);
-            this.root.add(ring);
+            islandGroup.add(ring);
             break;
           }
         }
@@ -1264,11 +1379,14 @@ export class IslandTerrainManager {
     // Build visual Airfield Runway, Hangars & Control Tower for all airfields on island
     const allAfs = [...(isl.airfield ? [isl.airfield] : []), ...(isl.airfields ?? [])];
     for (const af of allAfs) {
-      this.buildAirfieldVisual(af);
+      this.buildAirfieldVisual(af, islandGroup);
     }
+
+    this.islandGroups.set(isl.id, islandGroup);
+    this.root.add(islandGroup);
   }
 
-  private buildAirfieldVisual(af: NonNullable<IslandSpec['airfield']>): void {
+  private buildAirfieldVisual(af: NonNullable<IslandSpec['airfield']>, parentGroup: THREE.Group): void {
     const g = new THREE.Group();
     const groundY = this.getTerrainHeight(af.x, af.z);
     g.position.set(af.x, groundY + 0.6, af.z);
@@ -1305,6 +1423,6 @@ export class IslandTerrainManager {
     g.add(towerCab);
 
     this.airfieldGroups.set(af.id, g);
-    this.root.add(g);
+    parentGroup.add(g);
   }
 }

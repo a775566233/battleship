@@ -1,9 +1,13 @@
 import * as THREE from 'three';
+import { OceanBathymetryPayload } from './IslandTerrain';
 
 export class OceanEnvironment {
   public readonly oceanMesh: THREE.Mesh;
   public readonly skyMesh: THREE.Mesh;
   public readonly sunDirection = new THREE.Vector3(0.55, 0.28, -0.78).normalize();
+
+  private fallbackBathymetryTex: THREE.DataTexture;
+  private activeBathymetryTex: THREE.DataTexture | null = null;
 
   private oceanUniforms: {
     uTime: { value: number };
@@ -14,6 +18,9 @@ export class OceanEnvironment {
     uShallowColor: { value: THREE.Color };
     uFogColor: { value: THREE.Color };
     uFogDensity: { value: number };
+    uBathymetryMap: { value: THREE.DataTexture };
+    uBathymetryBounds: { value: THREE.Vector4 };
+    uHasBathymetry: { value: number };
   };
 
   constructor(scene: THREE.Scene) {
@@ -98,6 +105,9 @@ export class OceanEnvironment {
     const oceanGeo = new THREE.PlaneGeometry(46000, 46000, 220, 220);
     oceanGeo.rotateX(-Math.PI / 2);
 
+    this.fallbackBathymetryTex = new THREE.DataTexture(new Uint8Array([0, 0, 128, 255]), 1, 1, THREE.RGBAFormat);
+    this.fallbackBathymetryTex.needsUpdate = true;
+
     this.oceanUniforms = {
       uTime: { value: 0 },
       uSunDir: { value: this.sunDirection.clone() },
@@ -107,6 +117,9 @@ export class OceanEnvironment {
       uShallowColor: { value: new THREE.Color(0x184361) },
       uFogColor: { value: fogColor.clone() },
       uFogDensity: { value: 0.000052 },
+      uBathymetryMap: { value: this.fallbackBathymetryTex },
+      uBathymetryBounds: { value: new THREE.Vector4(0, 0, 1, 1) },
+      uHasBathymetry: { value: 0 },
     };
 
     const oceanMat = new THREE.ShaderMaterial({
@@ -143,9 +156,26 @@ export class OceanEnvironment {
         uniform vec3 uShallowColor;
         uniform vec3 uFogColor;
         uniform float uFogDensity;
+        uniform sampler2D uBathymetryMap;
+        uniform vec4 uBathymetryBounds;
+        uniform float uHasBathymetry;
 
         varying vec3 vWorldPos;
         varying float vWaveHeight;
+
+        float oHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float oNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(oHash(i), oHash(i + vec2(1.0, 0.0)), u.x),
+            mix(oHash(i + vec2(0.0, 1.0)), oHash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
 
         vec3 getNormal(vec2 p, float t) {
           float eps = 1.6;
@@ -187,10 +217,45 @@ export class OceanEnvironment {
           float heightMix = smoothstep(-1.8, 2.1, vWaveHeight);
           vec3 waterColor = mix(uDeepColor, uShallowColor, heightMix * 0.65);
 
-          float diff = max(dot(N, L), 0.0);
-          waterColor *= (0.62 + diff * 0.55);
+          float shallowFactor = 0.0;
+          float reefFactor = 0.0;
+          float shoreFoam = 0.0;
+          if (uHasBathymetry > 0.5) {
+            vec2 buv = (vWorldPos.xz - uBathymetryBounds.xy) * uBathymetryBounds.zw;
+            if (buv.x >= 0.0 && buv.x <= 1.0 && buv.y >= 0.0 && buv.y <= 1.0) {
+              vec4 bathy = texture2D(uBathymetryMap, buv);
+              float bedY = mix(-22.0, 4.0, bathy.r);
+              float waterDepth = max(0.0, -bedY);
+              float reefMask = bathy.g;
+              float biomeT = bathy.b; // 0 = volcanic, 0.5 = rocky, 1.0 = tropical
 
-          vec3 color = mix(waterColor, uSkyColor, fresnel * 0.72);
+              // Depth-aware coastal color ramp: deep blue (>6m, including beach approach channels) -> aqua/turquoise shallow & reef
+              shallowFactor = 1.0 - smoothstep(0.4, 6.2, waterDepth);
+              reefFactor = clamp(reefMask * (1.0 - smoothstep(0.6, 5.2, waterDepth)), 0.0, 1.0);
+
+              float nCoral = oNoise(vWorldPos.xz * 0.038) * 0.65 + oNoise(vWorldPos.xz * 0.12) * 0.35;
+              vec3 coastalShallowCol = mix(vec3(0.11, 0.36, 0.44), vec3(0.14, 0.58, 0.62), biomeT);
+              vec3 reefTurquoiseCol = mix(vec3(0.15, 0.54, 0.58), vec3(0.16, 0.80, 0.72), biomeT);
+              reefTurquoiseCol *= (0.86 + 0.26 * nCoral);
+
+              waterColor = mix(waterColor, coastalShallowCol, shallowFactor * 0.72);
+              waterColor = mix(waterColor, reefTurquoiseCol, smoothstep(0.06, 0.65, reefFactor) * 0.86);
+
+              // Subtle animated shoreline surf & reef crest foam
+              float surfWave = sin(waterDepth * 2.6 - uTime * 2.3 + nCoral * 3.0) * 0.5 + 0.5;
+              float nearShore = (1.0 - smoothstep(0.15, 2.2, waterDepth)) * smoothstep(0.0, 0.12, waterDepth + 0.15);
+              float reefCrest = smoothstep(0.52, 0.88, reefFactor * (0.65 + 0.5 * nCoral));
+              shoreFoam = clamp(nearShore * (0.45 + 0.45 * surfWave) + reefCrest * 0.38, 0.0, 0.85);
+            }
+          }
+
+          float diff = max(dot(N, L), 0.0);
+          waterColor *= (0.66 + diff * 0.50);
+
+          // Slightly reduce Fresnel sky glare over shallow reefs so turquoise reefs & dark-blue channels stay crystal-clear overhead
+          float fresnelAtten = 1.0 - max(shallowFactor * 0.35, reefFactor * 0.52);
+          vec3 color = mix(waterColor, uSkyColor, fresnel * 0.72 * fresnelAtten);
+          color = mix(color, vec3(0.86, 0.94, 0.96), shoreFoam * 0.52);
 
           // Sun specular glitter
           vec3 H = normalize(L + V);
@@ -215,6 +280,27 @@ export class OceanEnvironment {
     this.oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
     this.oceanMesh.receiveShadow = true;
     scene.add(this.oceanMesh);
+  }
+
+  public setBathymetry(payload: OceanBathymetryPayload | null): void {
+    if (this.activeBathymetryTex && this.activeBathymetryTex !== payload?.texture) {
+      this.activeBathymetryTex.dispose();
+      this.activeBathymetryTex = null;
+    }
+    if (!payload) {
+      this.oceanUniforms.uBathymetryMap.value = this.fallbackBathymetryTex;
+      this.oceanUniforms.uHasBathymetry.value = 0;
+      return;
+    }
+    this.activeBathymetryTex = payload.texture;
+    this.oceanUniforms.uBathymetryMap.value = payload.texture;
+    this.oceanUniforms.uBathymetryBounds.value.set(
+      payload.minX,
+      payload.minZ,
+      1 / Math.max(1, payload.spanX),
+      1 / Math.max(1, payload.spanZ)
+    );
+    this.oceanUniforms.uHasBathymetry.value = 1;
   }
 
   public update(time: number, centerPos?: THREE.Vector3): void {

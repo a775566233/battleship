@@ -290,9 +290,11 @@ export function stepProjectile(p: Projectile, dt: number): void {
   p.mesh.lookAt(lookTarget);
 }
 
-/** Utility: wrap angle to [-PI, PI] */
+/** Utility: wrap angle to [-PI, PI] in O(1) with NaN/Infinity guard */
 export function normalizeAngle(a: number): number {
-  while (a > Math.PI) a -= Math.PI * 2;
-  while (a < -Math.PI) a += Math.PI * 2;
-  return a;
+  if (!Number.isFinite(a)) return 0;
+  const twoPi = Math.PI * 2;
+  let wrapped = ((a + Math.PI) % twoPi + twoPi) % twoPi - Math.PI;
+  if (wrapped < -Math.PI) wrapped += twoPi;
+  return wrapped;
 }

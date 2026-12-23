@@ -10,7 +10,7 @@ import {
   ShipClassId,
 } from '../types';
 import { AIRCRAFT_CATALOG, getAircraftModel } from './aircraft';
-import { SHIP_CATALOG } from './ships';
+import { SHIP_CATALOG, createShipConfig } from './ships';
 import {
   AA_GUN_CATALOG,
   AAGunModelId,
@@ -59,9 +59,12 @@ export interface DeployedShipEntry {
   z: number;
   heading: number;
   cost: number;
+  hangarCapacity?: number;
   aircraftLoadout: AircraftLoadoutEntry[];
   activePackageId?: string;
   isPreset?: boolean;
+  /** Free aircraft budget credit from sandbox-configured preset carrier loadout */
+  presetAirCost?: number;
 }
 
 export type DeployableLandKind =
@@ -320,6 +323,33 @@ export function getCoastalBatteryCost(caliberOrModelId: number | CoastalBatteryM
 export const AIRFIELD_BASE_COST = 520;
 export const DEFAULT_AIRFIELD_CAPACITY = 36;
 
+export function getCarrierHangarCapacity(classId: ShipClassId): number {
+  const cfg = createShipConfig(classId, 'teamA', 0);
+  if (!cfg.airWing) return 0;
+  const aw = cfg.airWing;
+  const d = aw.diveBomberReserve ?? Math.ceil(aw.totalAircraft * 0.55);
+  const t = aw.torpBomberReserve ?? Math.max(0, aw.totalAircraft - d);
+  const f = aw.fighterReserve ?? 0;
+  return Math.max(12, f + d + t);
+}
+
+export function getDefaultCarrierLoadout(classId: ShipClassId): AircraftLoadoutEntry[] {
+  const cfg = createShipConfig(classId, 'teamA', 0);
+  if (!cfg.airWing) return [];
+  const aw = cfg.airWing;
+  const f = aw.fighterReserve ?? 0;
+  const d = aw.diveBomberReserve ?? Math.ceil(aw.totalAircraft * 0.55);
+  const t = aw.torpBomberReserve ?? Math.max(0, aw.totalAircraft - d);
+  const fId: AircraftModelId = aw.fighterModelId ?? (cfg.nation === '日本' ? 'a6m2' : cfg.nation === '英国' ? 'seafire' : 'f6f');
+  const dId: AircraftModelId = aw.diveBomberModelId ?? (cfg.nation === '日本' ? 'd3a' : cfg.nation === '英国' ? 'barracuda' : 'sbd');
+  const tId: AircraftModelId = aw.torpBomberModelId ?? (cfg.nation === '日本' ? 'b5n' : cfg.nation === '英国' ? 'swordfish' : 'tbf');
+  const out: AircraftLoadoutEntry[] = [];
+  if (f > 0) out.push({ modelId: fId, count: f });
+  if (d > 0) out.push({ modelId: dId, count: d });
+  if (t > 0) out.push({ modelId: tId, count: t });
+  return out;
+}
+
 export function getLoadoutTotalCount(entries?: AircraftLoadoutEntry[]): number {
   if (!entries || entries.length === 0) return 0;
   let total = 0;
@@ -360,7 +390,7 @@ export function getCraftEntryCost(entry: LoadedCraftEntry): number {
 export function getSidePlanCost(plan: SideDeploymentPlan): number {
   let sum = 0;
   for (const s of plan.ships) {
-    sum += s.cost + getLoadoutCost(s.aircraftLoadout);
+    sum += s.cost + Math.max(0, getLoadoutCost(s.aircraftLoadout) - (s.presetAirCost ?? 0));
   }
   for (const l of plan.landUnits) {
     sum += l.cost + getLoadoutCost(l.aircraftLoadout);
@@ -584,19 +614,26 @@ export function generateAIDeployment(
     );
   };
 
-  // Pre-include sandbox preset ships belonging to this side (free, exact positions!)
+  // Pre-include sandbox preset ships belonging to this side (free, exact positions & sandbox carrier hangar!)
   const pool = eco.allowedFactions[fleet];
   for (const ps of mapCfg.presetShips ?? []) {
     if (ps.fleet !== fleet) continue;
     const meta = SHIP_CATALOG.find((s) => s.classId === ps.classId);
+    const cvCap = meta?.category === 'CV' ? getCarrierHangarCapacity(ps.classId) : 0;
     let pkgEntries: AircraftLoadoutEntry[] = [];
-    if (meta?.category === 'CV' && budget >= 600) {
-      const pkg = AIR_WING_PACKAGES.find(
-        (p) => p.target === 'carrier' && (pool === 'both' || p.faction === pool) && getLoadoutCost(p.entries) <= budget
-      );
-      if (pkg) {
-        pkgEntries = pkg.entries.map((e) => ({ ...e }));
-        budget -= getLoadoutCost(pkg.entries);
+    let presetAirCost = 0;
+    if (meta?.category === 'CV') {
+      if (ps.aircraftLoadout !== undefined) {
+        pkgEntries = clampLoadoutToCapacity(ps.aircraftLoadout, cvCap);
+        presetAirCost = getLoadoutCost(pkgEntries);
+      } else if (budget >= 600) {
+        const pkg = AIR_WING_PACKAGES.find(
+          (p) => p.target === 'carrier' && (pool === 'both' || p.faction === pool) && getLoadoutCost(p.entries) <= budget
+        );
+        if (pkg) {
+          pkgEntries = clampLoadoutToCapacity(pkg.entries, cvCap);
+          budget -= getLoadoutCost(pkgEntries);
+        }
       }
     }
     ships.push({
@@ -606,8 +643,10 @@ export function generateAIDeployment(
       z: ps.z,
       heading: ps.heading,
       cost: 0,
+      hangarCapacity: cvCap > 0 ? cvCap : undefined,
       aircraftLoadout: pkgEntries,
       isPreset: true,
+      presetAirCost,
     });
   }
 

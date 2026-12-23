@@ -36,6 +36,7 @@ import {
   getAllowedShipsForSide,
   getAllowedTanksForSide,
   getArtilleryCost,
+  getCarrierHangarCapacity,
   getCoastalBatteryCost,
   getEconomyForMap,
   getFortCost,
@@ -80,6 +81,8 @@ import {
 import { BattleConfig } from '../config/battleConfig';
 import { MAP_CATALOG } from '../config/maps';
 import { SHIP_CATALOG } from '../config/ships';
+import { NAVAL_FORMATIONS, NavalFormationId } from '../sandbox/SandboxEntityRegistry';
+import { UnitControlMode, getTacticalStatusDisplay } from '../simulation/UnitControlState';
 
 export interface PresetSelection {
   name: string;
@@ -136,6 +139,7 @@ export interface OnlinePanelsCallbacks {
   ) => void;
   onJoinOnlineRoom: (room: PVPRoomSummary, myFleet: FleetSide) => void;
   onOpenConfigFromMenu: () => void;
+  onOpenSettingsFromMenu?: () => void;
 }
 
 const ALL_CATS: Array<{ id: ShipCategory; name: string }> = [
@@ -160,11 +164,14 @@ export class OnlinePanels {
   private rtsAiBtnEl: HTMLButtonElement | null = null;
   private rtsClrBtnEl: HTMLButtonElement | null = null;
   private rtsDeployBtnEl: HTMLButtonElement | null = null;
+  private rtsStrikeBtnEl: HTMLButtonElement | null = null;
+  private rtsCtrlBadgeEl: HTMLElement | null = null;
   private rtsCallbacks: {
     onSelectAll: () => void;
     onResumeAI: () => void;
     onClearSelect: () => void;
     onDeployCraft?: () => void;
+    onAirStrike?: () => void;
   } | null = null;
   private toastEl: HTMLElement;
   private toastTimer: number | null = null;
@@ -282,6 +289,7 @@ export class OnlinePanels {
           <div class="title-secondary-bar">
             <button class="title-sec-btn" id="menu-saves-btn">💾 存档与存档码</button>
             <button class="title-sec-btn" id="menu-config-btn">⚙ 战场预设</button>
+            <button class="title-sec-btn" id="menu-settings-btn">🎛 操控设置</button>
             <button class="title-sec-btn" id="menu-account-sec-btn">👤 账号与服务器</button>
           </div>
         </div>
@@ -315,6 +323,9 @@ export class OnlinePanels {
     this.hostEl.querySelector('#menu-config-btn')?.addEventListener('click', () => {
       this.closeModal();
       this.callbacks.onOpenConfigFromMenu();
+    });
+    this.hostEl.querySelector('#menu-settings-btn')?.addEventListener('click', () => {
+      this.callbacks.onOpenSettingsFromMenu?.();
     });
     this.hostEl.querySelector('#menu-server-btn')?.addEventListener('click', () => {
       this.openAccountModal(backToMenu, '← 返回主菜单');
@@ -2797,6 +2808,8 @@ export class OnlinePanels {
     selectedHeadingDeg?: number | null;
     selectedArcInfo?: string | null;
     onSetHeadingDeg?: (deg: number) => void;
+    formationId?: NavalFormationId;
+    onSetFormation?: (id: NavalFormationId) => void;
     onApplyPackage: (pkgId: string) => void;
     onAdjustAircraft: (modelId: string, delta: number) => void;
     onAutoDeploy: () => void;
@@ -2835,7 +2848,17 @@ export class OnlinePanels {
         const cat = getShipCategory(s.classId);
         catCounts[cat] = (catCounts[cat] || 0) + 1;
       }
-      bodyHtml = shipIds
+      const curFormation: NavalFormationId = opts.formationId ?? 'single';
+      const formBar = `
+        <div style="display:flex;gap:4px;margin-bottom:6px;flex-wrap:wrap">
+          ${(Object.keys(NAVAL_FORMATIONS) as NavalFormationId[])
+            .map(
+              (fid) =>
+                `<button type="button" class="ctrl-btn ${curFormation === fid ? 'active' : ''}" data-dep-form="${fid}" style="flex:1;padding:3px 6px;font-size:11px">${NAVAL_FORMATIONS[fid].label}</button>`
+            )
+            .join('')}
+        </div>`;
+      bodyHtml = formBar + shipIds
         .map((id) => {
           const meta = SHIP_CATALOG.find((s) => s.classId === id)!;
           const cost = getShipCost(id);
@@ -2939,7 +2962,7 @@ export class OnlinePanels {
           label: SHIP_CATALOG.find((m) => m.classId === c.classId)?.nameCn || c.classId,
           kind: 'carrier' as const,
           loadout: c.aircraftLoadout ?? [],
-          capacity: null,
+          capacity: c.hangarCapacity ?? getCarrierHangarCapacity(c.classId),
           activePackageId: c.activePackageId,
         })),
         ...airfields.map((a) => ({
@@ -3214,6 +3237,9 @@ export class OnlinePanels {
         opts.onAddCargoToCraft(activeAShipId, el.dataset.loadCargo!, item);
       })
     );
+    this.deployPanelEl.querySelectorAll('[data-dep-form]').forEach((b) =>
+      b.addEventListener('click', () => opts.onSetFormation?.((b as HTMLElement).dataset.depForm as NavalFormationId))
+    );
     this.deployPanelEl.querySelectorAll('[data-buy-ship]').forEach((b) =>
       b.addEventListener('click', () => opts.onStartBuyShip((b as HTMLElement).dataset.buyShip as ShipClassId))
     );
@@ -3307,8 +3333,14 @@ export class OnlinePanels {
     modeLabel: string;
     selectedCount: number;
     selectedNames: string[];
+    primaryControlMode?: UnitControlMode | null;
+    primaryStatusLabel?: string | null;
+    primaryStatusClass?: string | null;
     canDeployCraft?: boolean;
+    canAirStrike?: boolean;
+    airStrikeActive?: boolean;
     onDeployCraft?: () => void;
+    onAirStrike?: () => void;
     onSelectAll: () => void;
     onResumeAI: () => void;
     onClearSelect: () => void;
@@ -3318,6 +3350,7 @@ export class OnlinePanels {
       onResumeAI: opts.onResumeAI,
       onClearSelect: opts.onClearSelect,
       onDeployCraft: opts.onDeployCraft,
+      onAirStrike: opts.onAirStrike,
     };
 
     if (!opts.visible) {
@@ -3331,32 +3364,44 @@ export class OnlinePanels {
       this.rtsBarInitialized = true;
       this.rtsBarEl.innerHTML = `
         <span class="rts-mode-pill" id="rts-mode-pill"></span>
+        <span class="ctrl-badge ctrl-ai" id="rts-ctrl-badge" style="display:none">自主作战</span>
         <span class="rts-sel-info" id="rts-sel-info"></span>
-        <span class="rts-hint">WASD移动视角 · 左键框选 · 右键移动/集火/登陆岛屿</span>
+        <span class="rts-hint">左键框选 · 右键机动/拖拽列阵/集火 · Shift排航路 · Alt全局态势</span>
         <div style="display:flex;gap:6px">
-          <button class="ctrl-btn" id="rts-deploy-btn" style="padding:3px 8px;font-size:11.5px;display:none;border-color:#fbbf24;color:#fde68a">投放登陆 (F)</button>
+          <button class="ctrl-btn" id="rts-strike-btn" style="padding:3px 8px;font-size:11.5px;display:none;border-color:#38bdf8;color:#bae6fd">✈ 航空打击 (G)</button>
+          <button class="ctrl-btn" id="rts-deploy-btn" style="padding:3px 8px;font-size:11.5px;display:none;border-color:#fbbf24;color:#fde68a">投放登陆 (L)</button>
           <button class="ctrl-btn" id="rts-all-btn" style="padding:3px 8px;font-size:11.5px">全选 (Ctrl+A)</button>
-          <button class="ctrl-btn" id="rts-ai-btn" style="padding:3px 8px;font-size:11.5px">恢复AI (Z)</button>
+          <button class="ctrl-btn" id="rts-ai-btn" style="padding:3px 8px;font-size:11.5px">直属指挥 (Z)</button>
           <button class="ctrl-btn" id="rts-clr-btn" style="padding:3px 8px;font-size:11.5px">取消 (Esc)</button>
         </div>
       `;
       this.rtsModePillEl = this.rtsBarEl.querySelector('#rts-mode-pill');
+      this.rtsCtrlBadgeEl = this.rtsBarEl.querySelector('#rts-ctrl-badge');
       this.rtsSelInfoEl = this.rtsBarEl.querySelector('#rts-sel-info');
+      this.rtsStrikeBtnEl = this.rtsBarEl.querySelector('#rts-strike-btn');
       this.rtsDeployBtnEl = this.rtsBarEl.querySelector('#rts-deploy-btn');
       this.rtsAiBtnEl = this.rtsBarEl.querySelector('#rts-ai-btn');
       this.rtsClrBtnEl = this.rtsBarEl.querySelector('#rts-clr-btn');
 
-      this.rtsDeployBtnEl?.addEventListener('click', () => {
+      this.rtsStrikeBtnEl?.addEventListener('click', (e) => {
+        (e.currentTarget as HTMLElement).blur();
+        this.rtsCallbacks?.onAirStrike?.();
+      });
+      this.rtsDeployBtnEl?.addEventListener('click', (e) => {
+        (e.currentTarget as HTMLElement).blur();
         this.rtsCallbacks?.onDeployCraft?.();
       });
 
-      this.rtsBarEl.querySelector('#rts-all-btn')?.addEventListener('click', () => {
+      this.rtsBarEl.querySelector('#rts-all-btn')?.addEventListener('click', (e) => {
+        (e.currentTarget as HTMLElement).blur();
         this.rtsCallbacks?.onSelectAll();
       });
-      this.rtsAiBtnEl?.addEventListener('click', () => {
+      this.rtsAiBtnEl?.addEventListener('click', (e) => {
+        (e.currentTarget as HTMLElement).blur();
         this.rtsCallbacks?.onResumeAI();
       });
-      this.rtsClrBtnEl?.addEventListener('click', () => {
+      this.rtsClrBtnEl?.addEventListener('click', (e) => {
+        (e.currentTarget as HTMLElement).blur();
         this.rtsCallbacks?.onClearSelect();
       });
     }
@@ -3368,23 +3413,55 @@ export class OnlinePanels {
       this.rtsModePillEl.textContent = opts.modeLabel;
     }
 
+    if (this.rtsCtrlBadgeEl) {
+      if (opts.selectedCount > 0 && opts.primaryControlMode) {
+        const fallback = getTacticalStatusDisplay(opts.primaryControlMode);
+        const label = opts.primaryStatusLabel ?? fallback.shortLabel;
+        const cls = opts.primaryStatusClass ?? fallback.cssClass;
+        this.rtsCtrlBadgeEl.style.display = 'inline-block';
+        this.rtsCtrlBadgeEl.className = `ctrl-badge ${cls}`;
+        this.rtsCtrlBadgeEl.textContent = label;
+      } else {
+        this.rtsCtrlBadgeEl.style.display = 'none';
+      }
+    }
+
     const selTxt =
       opts.selectedCount > 0
-        ? `已选 <strong>${opts.selectedCount}</strong> 艘（${opts.selectedNames.slice(0, 3).join('、')}${opts.selectedNames.length > 3 ? '...' : ''}）`
-        : '左键点击己方战舰选中（Shift多选）';
+        ? `已选 <strong>${opts.selectedCount}</strong> 个单位（${opts.selectedNames.slice(0, 3).join('、')}${opts.selectedNames.length > 3 ? '...' : ''}）`
+        : '左键点选单位或兵牌（Shift多选 · 双击同型）';
     if (this.rtsSelInfoEl && this.rtsSelInfoEl.innerHTML !== selTxt) {
       this.rtsSelInfoEl.innerHTML = selTxt;
     }
 
     const disabled = opts.selectedCount === 0;
+    if (this.rtsStrikeBtnEl) {
+      const wantDisplay = opts.canAirStrike ? 'inline-block' : 'none';
+      if (this.rtsStrikeBtnEl.style.display !== wantDisplay) {
+        this.rtsStrikeBtnEl.style.display = wantDisplay;
+      }
+      this.rtsStrikeBtnEl.classList.toggle('active', !!opts.airStrikeActive);
+      this.rtsStrikeBtnEl.textContent = opts.airStrikeActive ? '✈ 选择空袭目标 (Esc取消)' : '✈ 航空打击 (G)';
+    }
     if (this.rtsDeployBtnEl) {
       const wantDisplay = opts.canDeployCraft ? 'inline-block' : 'none';
       if (this.rtsDeployBtnEl.style.display !== wantDisplay) {
         this.rtsDeployBtnEl.style.display = wantDisplay;
       }
     }
-    if (this.rtsAiBtnEl && this.rtsAiBtnEl.disabled !== disabled) {
-      this.rtsAiBtnEl.disabled = disabled;
+    if (this.rtsAiBtnEl) {
+      if (this.rtsAiBtnEl.disabled !== disabled) {
+        this.rtsAiBtnEl.disabled = disabled;
+      }
+      const btnText =
+        opts.primaryControlMode === 'MANUAL_LOCKED'
+          ? '恢复自主作战 (Z)'
+          : opts.primaryControlMode === 'MANUAL_TEMP'
+          ? '转入自主作战 (Z)'
+          : '直属指挥 (Z)';
+      if (this.rtsAiBtnEl.textContent !== btnText) {
+        this.rtsAiBtnEl.textContent = btnText;
+      }
     }
     if (this.rtsClrBtnEl && this.rtsClrBtnEl.disabled !== disabled) {
       this.rtsClrBtnEl.disabled = disabled;

@@ -15,6 +15,8 @@ export interface AmphibiousShipSpec {
   id: AmphibiousShipClassId;
   nameCn: string;
   shortTag: string;
+  /** Capability tag identifying amphibious assault carriers (default MANUAL_LOCKED + threat-avoiding beachhead launch) */
+  isAmphibiousCarrier: true;
   cost: number;
   length: number;
   beam: number;
@@ -66,6 +68,7 @@ export const AMPHIBIOUS_SHIP_CATALOG: Record<AmphibiousShipClassId, AmphibiousSh
     id: 'apa_transport',
     nameCn: '攻击运输舰 (APA)',
     shortTag: '仅步兵艇',
+    isAmphibiousCarrier: true,
     cost: 420,
     length: 148,
     beam: 20,
@@ -83,6 +86,7 @@ export const AMPHIBIOUS_SHIP_CATALOG: Record<AmphibiousShipClassId, AmphibiousSh
     id: 'lsd_dock',
     nameCn: '船坞登陆舰 (LSD)',
     shortTag: '步兵+坦克/两栖车',
+    isAmphibiousCarrier: true,
     cost: 680,
     length: 140,
     beam: 22,
@@ -100,6 +104,7 @@ export const AMPHIBIOUS_SHIP_CATALOG: Record<AmphibiousShipClassId, AmphibiousSh
     id: 'lst_tank',
     nameCn: '坦克登陆舰 (LST)',
     shortTag: '坦克/火炮/两栖车',
+    isAmphibiousCarrier: true,
     cost: 620,
     length: 102,
     beam: 16,

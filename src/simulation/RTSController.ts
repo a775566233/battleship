@@ -3,13 +3,13 @@ import { FleetSide, RTSOrder, SelectableUnitInfo, ShipClassId, ShipDeploymentPos
 import { Battleship } from './Battleship';
 import { DEPLOY_ZONES, DeployZoneBox, isInsideDeploymentZone } from '../services/StorageManager';
 import { SHIP_CATALOG } from '../config/ships';
+import { UnitControlMode } from './UnitControlState';
 
 /**
  * RTS Command & Zone-Restricted Pre-Battle Deployment 3D Controller
- * - In Sandbox & PVP battle modes: manages unit selection rings, 3D move waypoints, course lines,
- *   and focus-fire target reticles.
- * - In Deployment phase (PVP & Sandbox unit placement): renders strict Red/Blue faction deployment zones,
- *   movable 3D ship ghosts with heading arrows, and rejects out-of-zone deployment attempts!
+ * - In Sandbox & PVP battle modes: manages unit selection rings, multi-segment Shift waypoint polylines,
+ *   battle-line drag previews, command ripples, island assault highlights, and focus-fire target reticles.
+ * - In Deployment phase: renders strict Red/Blue faction deployment zones.
  */
 export interface TacticalOrderLine {
   id: string;
@@ -17,6 +17,20 @@ export interface TacticalOrderLine {
   kind: 'move' | 'attack' | 'assault';
   from: THREE.Vector3;
   to: THREE.Vector3;
+  waypoints?: THREE.Vector3[];
+}
+
+export interface BattleLineSlot {
+  x: number;
+  z: number;
+  heading: number;
+}
+
+interface CommandRipple {
+  mesh: THREE.Mesh;
+  age: number;
+  maxAge: number;
+  baseRadius: number;
 }
 
 export class RTSController {
@@ -29,10 +43,15 @@ export class RTSController {
   public selectedUnitIds = new Set<string>();
   private selectionRings = new Map<string, THREE.Mesh>();
   private unitSelectionRings = new Map<string, THREE.Mesh>();
-  private waypointMarkers = new Map<string, { ring: THREE.Mesh; line: THREE.Line }>();
+  private waypointMarkers = new Map<string, { group: THREE.Group; line: THREE.Line; rings: THREE.Mesh[] }>();
   private attackLines = new Map<string, THREE.Line>();
   private extraOrderMarkers = new Map<string, { ring: THREE.Mesh; line: THREE.Line; kind: string }>();
   private targetReticles = new Map<string, THREE.Mesh>();
+  private battleLinePreviewGroup = new THREE.Group();
+  private islandHoverGroup = new THREE.Group();
+  private lastHoverIslandKey = '';
+  private commandRipples: CommandRipple[] = [];
+  private lastVisualTime = 0;
 
   // Deployment Editor state
   public deploymentActive = false;
@@ -50,6 +69,10 @@ export class RTSController {
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.scene.add(this.rtsRoot);
+    this.rtsRoot.add(this.battleLinePreviewGroup);
+    this.rtsRoot.add(this.islandHoverGroup);
+    this.battleLinePreviewGroup.visible = false;
+    this.islandHoverGroup.visible = false;
     this.scene.add(this.deployRoot);
     this.deployRoot.add(this.zoneGroup);
     this.deployRoot.visible = false;
@@ -122,7 +145,8 @@ export class RTSController {
     shipIds: string[],
     order: RTSOrder,
     allShips: Battleship[],
-    allowedFleet: FleetSide | 'both'
+    allowedFleet: FleetSide | 'both',
+    append = false
   ): number {
     const byId = new Map(allShips.map((s) => [s.config.id, s]));
     const targets: Battleship[] = [];
@@ -136,27 +160,38 @@ export class RTSController {
 
     if (order.kind === 'stop') {
       for (const s of targets) {
-        s.rtsMoveTarget = null;
-        s.rtsAttackTargetId = null;
+        s.controlState.clearOrders();
+        if (s.controlState.mode === 'MANUAL_TEMP') {
+          s.controlState.mode = 'AI_AUTO';
+        }
       }
       return targets.length;
     }
 
     if (order.kind === 'move' && order.targetPos) {
-      // Spread multi-ship formation offsets cleanly around clicked destination so ships don't pile onto one dot!
+      if (!Number.isFinite(order.targetPos.x) || !Number.isFinite(order.targetPos.z)) return 0;
+      // Spread multi-ship formation offsets cleanly around clicked destination so ships don't pile onto one dot
       const spacing = 220;
       const half = ((targets.length - 1) * spacing) * 0.5;
       targets.forEach((s, i) => {
-        const dx = order.targetPos!.x - s.position.x;
-        const dz = order.targetPos!.z - s.position.z;
-        const len = Math.hypot(dx, dz) || 1;
-        const perpX = dz / len;
-        const perpZ = -dx / len;
+        const refX = append && s.controlState.waypoints.length > 0
+          ? s.controlState.waypoints[s.controlState.waypoints.length - 1].x
+          : s.position.x;
+        const refZ = append && s.controlState.waypoints.length > 0
+          ? s.controlState.waypoints[s.controlState.waypoints.length - 1].z
+          : s.position.z;
+        const dx = order.targetPos!.x - refX;
+        const dz = order.targetPos!.z - refZ;
+        const len = Math.hypot(dx, dz);
+        const perpX = len > 1e-4 ? dz / len : 0;
+        const perpZ = len > 1e-4 ? -dx / len : 1;
         const off = i * spacing - half;
-        s.rtsMoveTarget = new THREE.Vector3(
-          order.targetPos!.x + perpX * off,
-          0,
-          order.targetPos!.z + perpZ * off
+        s.controlState.issueMoveOrder(
+          {
+            x: order.targetPos!.x + perpX * off,
+            z: order.targetPos!.z + perpZ * off,
+          },
+          append
         );
       });
       return targets.length;
@@ -164,7 +199,7 @@ export class RTSController {
 
     if ((order.kind === 'attack_ship' || order.kind === 'air_strike') && order.targetShipId) {
       for (const s of targets) {
-        s.rtsAttackTargetId = order.targetShipId;
+        s.controlState.issueAttackOrder(order.targetShipId, append);
       }
       return targets.length;
     }
@@ -172,15 +207,256 @@ export class RTSController {
     return 0;
   }
 
+  public toggleControlModeForShips(
+    shipIds: string[],
+    allShips: Battleship[],
+    allowedFleet: FleetSide | 'both'
+  ): Array<{ id: string; label: string; mode: UnitControlMode }> {
+    const byId = new Map(allShips.map((s) => [s.config.id, s]));
+    const changed: Array<{ id: string; label: string; mode: UnitControlMode }> = [];
+    for (const id of shipIds) {
+      const sh = byId.get(id);
+      if (!sh || sh.isSinking()) continue;
+      if (allowedFleet !== 'both' && sh.config.fleet !== allowedFleet) continue;
+      const mode = sh.controlState.toggleWithKey();
+      changed.push({ id: sh.config.id, label: sh.config.nameCn, mode });
+    }
+    return changed;
+  }
+
+  /**
+   * Computes naval battle-line slots along the drag segment [start -> end] with bow/broadside heading
+   * aligned perpendicular to the line (or along drag direction when count === 1).
+   */
+  public computeBattleLineSlots(
+    start: THREE.Vector3,
+    end: THREE.Vector3,
+    count: number
+  ): BattleLineSlot[] {
+    const dx = end.x - start.x;
+    const dz = end.z - start.z;
+    const dragLen = Math.hypot(dx, dz);
+    if (count <= 1) {
+      const heading = dragLen > 5 ? Math.atan2(dx, dz) : 0;
+      return [{ x: start.x, z: start.z, heading }];
+    }
+    const dirX = dragLen > 1 ? dx / dragLen : 1;
+    const dirZ = dragLen > 1 ? dz / dragLen : 0;
+    // Heading along the line of battle (column / battle-line bearing)
+    const lineHeading = Math.atan2(dirX, dirZ);
+    const minSpacing = 210;
+    const span = Math.max(dragLen, minSpacing * (count - 1));
+    const slots: BattleLineSlot[] = [];
+    for (let i = 0; i < count; i++) {
+      const t = count <= 1 ? 0 : i / (count - 1);
+      slots.push({
+        x: start.x + dirX * (t * span),
+        z: start.z + dirZ * (t * span),
+        heading: lineHeading,
+      });
+    }
+    return slots;
+  }
+
+  /**
+   * Assigns ships to battle-line slots using minimal-distance greedy matching so ships don't cross paths.
+   */
+  public applyFormationOrderToShips(
+    shipIds: string[],
+    slots: BattleLineSlot[],
+    allShips: Battleship[],
+    allowedFleet: FleetSide | 'both',
+    append = false
+  ): number {
+    const byId = new Map(allShips.map((s) => [s.config.id, s]));
+    const targets: Battleship[] = [];
+    for (const id of shipIds) {
+      const sh = byId.get(id);
+      if (!sh || sh.isSinking()) continue;
+      if (allowedFleet !== 'both' && sh.config.fleet !== allowedFleet) continue;
+      targets.push(sh);
+    }
+    if (targets.length === 0 || slots.length === 0) return 0;
+
+    const remainingSlots = slots.map((sl, idx) => ({ sl, idx }));
+    for (const s of targets) {
+      if (remainingSlots.length === 0) break;
+      let bestI = 0;
+      let bestD = Infinity;
+      const refX = append && s.controlState.waypoints.length > 0
+        ? s.controlState.waypoints[s.controlState.waypoints.length - 1].x
+        : s.position.x;
+      const refZ = append && s.controlState.waypoints.length > 0
+        ? s.controlState.waypoints[s.controlState.waypoints.length - 1].z
+        : s.position.z;
+      for (let i = 0; i < remainingSlots.length; i++) {
+        const d = Math.hypot(remainingSlots[i].sl.x - refX, remainingSlots[i].sl.z - refZ);
+        if (d < bestD) {
+          bestD = d;
+          bestI = i;
+        }
+      }
+      const chosen = remainingSlots.splice(bestI, 1)[0].sl;
+      s.controlState.issueMoveOrder(
+        { x: chosen.x, z: chosen.z, desiredHeading: chosen.heading },
+        append
+      );
+    }
+    return targets.length;
+  }
+
+  private static disposeGroupChildren(group: THREE.Group): void {
+    while (group.children.length > 0) {
+      const c = group.children.pop()!;
+      group.remove(c);
+      c.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.geometry) mesh.geometry.dispose();
+        const mat = mesh.material;
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+        else if (mat) mat.dispose();
+      });
+    }
+  }
+
+  public showBattleLinePreview(start: THREE.Vector3, end: THREE.Vector3, count: number): BattleLineSlot[] {
+    RTSController.disposeGroupChildren(this.battleLinePreviewGroup);
+    const slots = this.computeBattleLineSlots(start, end, Math.max(1, count));
+    if (slots.length >= 2) {
+      const linePts = [
+        new THREE.Vector3(slots[0].x, 2.8, slots[0].z),
+        new THREE.Vector3(slots[slots.length - 1].x, 2.8, slots[slots.length - 1].z),
+      ];
+      const spine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(linePts),
+        new THREE.LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.75 })
+      );
+      this.battleLinePreviewGroup.add(spine);
+    }
+
+    for (const sl of slots) {
+      const g = new THREE.Group();
+      g.position.set(sl.x, 2.6, sl.z);
+      g.rotation.y = sl.heading;
+
+      // Translucent ship-silhouette diamond
+      const hullShape = new THREE.Shape();
+      hullShape.moveTo(0, 70);
+      hullShape.lineTo(18, 22);
+      hullShape.lineTo(15, -62);
+      hullShape.lineTo(-15, -62);
+      hullShape.lineTo(-18, 22);
+      hullShape.closePath();
+      const hullGeo = new THREE.ShapeGeometry(hullShape);
+      hullGeo.rotateX(Math.PI / 2);
+      const hullMesh = new THREE.Mesh(
+        hullGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0x34d399,
+          transparent: true,
+          opacity: 0.34,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        })
+      );
+      g.add(hullMesh);
+
+      // Bow heading arrow
+      const arrow = new THREE.Mesh(
+        new THREE.ConeGeometry(16, 40, 4),
+        new THREE.MeshBasicMaterial({ color: 0xfef08a, transparent: true, opacity: 0.88 })
+      );
+      arrow.rotation.x = Math.PI / 2;
+      arrow.position.set(0, 1.5, 92);
+      g.add(arrow);
+
+      // Broadside firing tick marks (left & right)
+      const tickGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(-42, 1, 0),
+        new THREE.Vector3(-22, 1, 0),
+        new THREE.Vector3(22, 1, 0),
+        new THREE.Vector3(42, 1, 0),
+      ]);
+      const ticks = new THREE.LineSegments(
+        tickGeo,
+        new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.72 })
+      );
+      g.add(ticks);
+
+      this.battleLinePreviewGroup.add(g);
+    }
+
+    this.battleLinePreviewGroup.visible = true;
+    return slots;
+  }
+
+  public hideBattleLinePreview(): void {
+    this.battleLinePreviewGroup.visible = false;
+  }
+
+  public spawnCommandRipple(pos: THREE.Vector3, kind: 'move' | 'attack' | 'assault' = 'move'): void {
+    const col = kind === 'attack' ? 0xef4444 : kind === 'assault' ? 0x22d3ee : 0x34d399;
+    const baseRadius = kind === 'assault' ? 55 : 28;
+    const geo = new THREE.RingGeometry(baseRadius * 0.78, baseRadius, 28);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      color: col,
+      transparent: true,
+      opacity: 0.92,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(pos.x, Math.max(2.2, pos.y + 1.4), pos.z);
+    this.rtsRoot.add(mesh);
+    this.commandRipples.push({ mesh, age: 0, maxAge: 0.75, baseRadius });
+  }
+
+  public showIslandAssaultHighlight(island: { x: number; z: number; avoidRadius: number } | null): void {
+    const key = island ? `${Math.round(island.x)}:${Math.round(island.z)}:${Math.round(island.avoidRadius)}` : '';
+    if (key === this.lastHoverIslandKey) return;
+    this.lastHoverIslandKey = key;
+    RTSController.disposeGroupChildren(this.islandHoverGroup);
+    if (!island) {
+      this.islandHoverGroup.visible = false;
+      return;
+    }
+    const r = Math.max(180, island.avoidRadius * 1.02);
+    const ringGeo = new THREE.RingGeometry(r * 0.94, r, 48);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ring = new THREE.Mesh(
+      ringGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x22d3ee,
+        transparent: true,
+        opacity: 0.72,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    ring.position.set(island.x, 3.5, island.z);
+    this.islandHoverGroup.add(ring);
+    this.islandHoverGroup.visible = true;
+  }
+
   public updateRTSVisuals(
     allShips: Battleship[],
     battleTime: number,
     enabled: boolean,
     allUnits: SelectableUnitInfo[] = [],
-    extraOrderLines: TacticalOrderLine[] = []
+    extraOrderLines: TacticalOrderLine[] = [],
+    viewerFleet: FleetSide | 'both' = 'both',
+    hoveredUnitId: string | null = null,
+    showAllFriendlyRoutes = false
   ): void {
     this.rtsRoot.visible = enabled && !this.deploymentActive;
     if (!this.rtsRoot.visible) return;
+
+    const isFriendly = (fleet: FleetSide): boolean =>
+      viewerFleet === 'both' || fleet === viewerFleet;
+    const shouldShowRoute = (id: string, fleet: FleetSide): boolean =>
+      isFriendly(fleet) &&
+      (showAllFriendlyRoutes || this.selectedUnitIds.has(id) || hoveredUnitId === id);
 
     const aliveIds = new Set<string>();
     const focusedTargets = new Set<string>();
@@ -283,54 +559,99 @@ export class RTSController {
       ring.scale.set(pulse, 1, pulse);
     }
 
-    // 2. Waypoint rings & course lines for ships with active rtsMoveTarget
-    for (const [id, wp] of this.waypointMarkers.entries()) {
-      const s = shipMap.get(id);
-      if (!s || s.isSinking() || !s.rtsMoveTarget) {
-        this.rtsRoot.remove(wp.ring);
-        this.rtsRoot.remove(wp.line);
-        this.waypointMarkers.delete(id);
+    // 0. Animate expanding command ripples
+    const visDt = Math.min(0.1, Math.max(0.001, battleTime - this.lastVisualTime));
+    this.lastVisualTime = battleTime;
+    for (let i = this.commandRipples.length - 1; i >= 0; i--) {
+      const rip = this.commandRipples[i];
+      rip.age += visDt;
+      const t = rip.age / rip.maxAge;
+      if (t >= 1) {
+        this.rtsRoot.remove(rip.mesh);
+        rip.mesh.geometry.dispose();
+        (rip.mesh.material as THREE.Material).dispose();
+        this.commandRipples.splice(i, 1);
+      } else {
+        const sc = 0.6 + t * 2.2;
+        rip.mesh.scale.set(sc, 1, sc);
+        (rip.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.9;
       }
     }
+
+    // 2. Multi-segment Shift Waypoint polylines & node rings (ONLY for friendly ships when selected, hovered, or Alt held!)
+    const activeWpShipIds = new Set<string>();
     for (const s of allShips) {
       if (s.isSinking()) continue;
+      if (!shouldShowRoute(s.config.id, s.config.fleet)) continue;
       if (s.rtsAttackTargetId && aliveIds.has(s.rtsAttackTargetId)) {
         focusedTargets.add(s.rtsAttackTargetId);
       }
-      if (!s.rtsMoveTarget) continue;
-      let wp = this.waypointMarkers.get(s.config.id);
-      if (!wp) {
-        const rGeo = new THREE.RingGeometry(22, 34, 24);
-        rGeo.rotateX(-Math.PI / 2);
-        const col = s.config.fleet === 'teamA' ? 0xfbbf24 : 0x38bdf8;
-        const ring = new THREE.Mesh(
-          rGeo,
-          new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false })
-        );
-        const lineGeo = new THREE.BufferGeometry().setFromPoints([
-          new THREE.Vector3(),
-          new THREE.Vector3(),
-        ]);
+      const wps = s.controlState.waypoints;
+      if (wps.length === 0) continue;
+      activeWpShipIds.add(s.config.id);
+
+      let wpObj = this.waypointMarkers.get(s.config.id);
+      const col = s.config.fleet === 'teamA' ? 0xfbbf24 : 0x38bdf8;
+      if (!wpObj || wpObj.rings.length !== wps.length) {
+        if (wpObj) {
+          this.rtsRoot.remove(wpObj.group);
+          wpObj.line.geometry.dispose();
+          for (const r of wpObj.rings) r.geometry.dispose();
+        }
+        const group = new THREE.Group();
+        const pts: THREE.Vector3[] = [new THREE.Vector3(s.position.x, 3.0, s.position.z)];
+        const rings: THREE.Mesh[] = [];
+        for (let i = 0; i < wps.length; i++) {
+          const isFinal = i === wps.length - 1;
+          const rGeo = new THREE.RingGeometry(isFinal ? 20 : 12, isFinal ? 32 : 20, 22);
+          rGeo.rotateX(-Math.PI / 2);
+          const ring = new THREE.Mesh(
+            rGeo,
+            new THREE.MeshBasicMaterial({
+              color: col,
+              transparent: true,
+              opacity: isFinal ? 0.88 : 0.65,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            })
+          );
+          group.add(ring);
+          rings.push(ring);
+          pts.push(new THREE.Vector3(wps[i].x, 3.0, wps[i].z));
+        }
+        const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
         const line = new THREE.Line(
           lineGeo,
-          new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.65 })
+          new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.72 })
         );
-        this.rtsRoot.add(ring);
-        this.rtsRoot.add(line);
-        wp = { ring, line };
-        this.waypointMarkers.set(s.config.id, wp);
+        group.add(line);
+        this.rtsRoot.add(group);
+        wpObj = { group, line, rings };
+        this.waypointMarkers.set(s.config.id, wpObj);
       }
-      wp.ring.position.set(s.rtsMoveTarget.x, 1.8, s.rtsMoveTarget.z);
-      const posAttr = wp.line.geometry.getAttribute('position') as THREE.BufferAttribute;
+
+      const posAttr = wpObj.line.geometry.getAttribute('position') as THREE.BufferAttribute;
       posAttr.setXYZ(0, s.position.x, 3.0, s.position.z);
-      posAttr.setXYZ(1, s.rtsMoveTarget.x, 3.0, s.rtsMoveTarget.z);
+      for (let i = 0; i < wps.length; i++) {
+        wpObj.rings[i].position.set(wps[i].x, 1.8, wps[i].z);
+        posAttr.setXYZ(i + 1, wps[i].x, 3.0, wps[i].z);
+      }
       posAttr.needsUpdate = true;
     }
+    for (const [id, wp] of this.waypointMarkers.entries()) {
+      if (!activeWpShipIds.has(id)) {
+        this.rtsRoot.remove(wp.group);
+        wp.line.geometry.dispose();
+        for (const r of wp.rings) r.geometry.dispose();
+        this.waypointMarkers.delete(id);
+      }
+    }
 
-    // 3. Focus-fire target reticles AND crimson attack lines (Rusted Warfare style)
+    // 3. Focus-fire target reticles AND crimson attack lines (STRICTLY friendly selected / hovered / Alt held!)
     const activeAttackLineIds = new Set<string>();
     for (const s of allShips) {
       if (s.isSinking() || !s.rtsAttackTargetId || !aliveIds.has(s.rtsAttackTargetId)) continue;
+      if (!shouldShowRoute(s.config.id, s.config.fleet)) continue;
       const target = shipMap.get(s.rtsAttackTargetId);
       if (!target) continue;
       const key = s.config.id;
@@ -358,15 +679,26 @@ export class RTSController {
       }
     }
 
-    // 4. Extra tactical order lines (ground units, landing craft, amphibious ships, aircraft)
+    // 4. Extra tactical order lines (STRICTLY friendly units when selected / hovered / Alt held — ZERO enemy route leakage!)
     const activeExtraIds = new Set<string>();
     for (const ol of extraOrderLines) {
-      // Show for selected units or amphibious assault lines so landing routes stay crystal clear
-      if (!this.selectedUnitIds.has(ol.id) && ol.kind !== 'assault') continue;
+      if (!shouldShowRoute(ol.id, ol.fleet)) continue;
       activeExtraIds.add(ol.id);
       const col = ol.kind === 'attack' ? 0xef4444 : ol.kind === 'assault' ? 0x22d3ee : 0x34d399;
+      const pts: THREE.Vector3[] = [
+        new THREE.Vector3(ol.from.x, Math.max(3.0, ol.from.y + 2.0), ol.from.z),
+      ];
+      if (ol.waypoints && ol.waypoints.length > 0) {
+        for (const w of ol.waypoints) {
+          pts.push(new THREE.Vector3(w.x, Math.max(3.0, w.y + 2.0), w.z));
+        }
+      } else {
+        pts.push(new THREE.Vector3(ol.to.x, Math.max(3.0, ol.to.y + 2.0), ol.to.z));
+      }
+
       let m = this.extraOrderMarkers.get(ol.id);
-      if (m && m.kind !== ol.kind) {
+      const curCount = m ? (m.line.geometry.getAttribute('position') as THREE.BufferAttribute).count : 0;
+      if (m && (m.kind !== ol.kind || curCount !== pts.length)) {
         this.rtsRoot.remove(m.ring);
         this.rtsRoot.remove(m.line);
         m.ring.geometry.dispose();
@@ -381,7 +713,7 @@ export class RTSController {
           rGeo,
           new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false })
         );
-        const lGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+        const lGeo = new THREE.BufferGeometry().setFromPoints(pts);
         const line = new THREE.Line(
           lGeo,
           new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.72 })
@@ -394,8 +726,9 @@ export class RTSController {
       const pulse = 1 + Math.sin(battleTime * 5.5) * 0.1;
       m.ring.scale.set(pulse, 1, pulse);
       const posAttr = m.line.geometry.getAttribute('position') as THREE.BufferAttribute;
-      posAttr.setXYZ(0, ol.from.x, Math.max(3.0, ol.from.y + 2.0), ol.from.z);
-      posAttr.setXYZ(1, ol.to.x, Math.max(3.0, ol.to.y + 2.0), ol.to.z);
+      for (let k = 0; k < pts.length; k++) {
+        posAttr.setXYZ(k, pts[k].x, pts[k].y, pts[k].z);
+      }
       posAttr.needsUpdate = true;
     }
     for (const [id, m] of this.extraOrderMarkers.entries()) {
@@ -689,8 +1022,9 @@ export class RTSController {
     for (const m of this.selectionRings.values()) this.rtsRoot.remove(m);
     this.selectionRings.clear();
     for (const wp of this.waypointMarkers.values()) {
-      this.rtsRoot.remove(wp.ring);
-      this.rtsRoot.remove(wp.line);
+      this.rtsRoot.remove(wp.group);
+      wp.line.geometry.dispose();
+      for (const r of wp.rings) r.geometry.dispose();
     }
     this.waypointMarkers.clear();
     for (const m of this.targetReticles.values()) this.rtsRoot.remove(m);
